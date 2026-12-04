@@ -1,0 +1,6 @@
+{
+  "name": "TdyQuiz",
+  "description": "Ứng dụng web giảng dạy, học tập và kiểm tra trắc nghiệm TdyQuiz (Demo MVP).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

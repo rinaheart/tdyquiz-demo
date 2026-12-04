@@ -1,0 +1,299 @@
+export type UserRole = 'teacher' | 'student';
+
+export type AccessStatus = 'pending' | 'active' | 'blocked';
+
+export type AuthResolutionStatus = AccessStatus | 'unregistered';
+
+export type Difficulty = 'easy' | 'medium' | 'hard';
+
+export type AttemptStatus = 'in_progress' | 'submitted';
+
+export interface DemoClass {
+  id: string;
+  code: string;
+  name: string;
+  academicYear: string;
+  description: string;
+}
+
+export interface AppUser {
+  id: string;
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  role: UserRole;
+  accessStatus: AccessStatus;
+  classIds: string[];
+}
+
+export interface AuthSession {
+  email: string;
+  status: AuthResolutionStatus;
+  user: AppUser | null;
+  signedInAt: string;
+}
+
+export interface AllowlistEntry {
+  id: string;
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  classId: string;
+  role: UserRole;
+  status: AccessStatus;
+  createdAt: string;
+  approvedAt: string | null;
+  approvedBy: string | null;
+}
+
+export interface AllowlistInput {
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  classId: string;
+  role?: UserRole;
+  status?: AccessStatus;
+}
+
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AccessRequest {
+  id: string;
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  requestedClassId: string;
+  status: AccessRequestStatus;
+  createdAt: string;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+  note?: string;
+}
+
+export interface CreateAccessRequestInput {
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  requestedClassId: string;
+  note?: string;
+}
+
+export interface Topic {
+  id: string;
+  courseId: string;
+  chapterId: string;
+  lessonId: string;
+  title: string;
+  description: string;
+  estimatedMinutes: number;
+}
+
+export interface TopicWithStats extends Topic {
+  courseTitle: string;
+  chapterTitle: string;
+  lessonTitle: string;
+  questionCounts: {
+    total: number;
+    easy: number;
+    medium: number;
+    hard: number;
+  };
+  completedAttemptsCount: number;
+  bestScorePercent: number | null;
+  inProgressAttemptId: string | null;
+  isStudied: boolean;
+}
+
+export interface Lesson {
+  id: string;
+  title: string;
+  summary: string;
+  topics: Topic[];
+}
+
+export interface Chapter {
+  id: string;
+  title: string;
+  order: number;
+  lessons: Lesson[];
+}
+
+export interface Course {
+  id: string;
+  code: string;
+  title: string;
+  description: string;
+  instructorName: string;
+  allowedClassIds: string[];
+  chapters: Chapter[];
+}
+
+export interface QuestionOption {
+  id: string;
+  text: string;
+}
+
+/**
+ * Bank question model (server-side / internal mock store only).
+ * Never send `correctOptionId` or `explanation` inside StudentQuestionPayload during an active attempt.
+ */
+export interface Question {
+  id: string;
+  topicId: string;
+  difficulty: Difficulty;
+  stem: string;
+  options: QuestionOption[];
+  correctOptionId: string;
+  explanation: string;
+}
+
+/**
+ * Sanitized question payload sent to student during an in-progress attempt.
+ */
+export interface StudentQuestionPayload {
+  id: string;
+  topicId: string;
+  difficulty: Difficulty;
+  stem: string;
+  options: QuestionOption[];
+}
+
+export interface QuizConfig {
+  questionCount: number;
+  ratios: Record<Difficulty, number>;
+  passThresholdPercent: number;
+}
+
+export interface DifficultyAllocation {
+  easy: number;
+  medium: number;
+  hard: number;
+}
+
+export interface DifficultyShortage {
+  difficulty: Difficulty;
+  required: number;
+  available: number;
+}
+
+export interface Attempt {
+  id: string;
+  userId: string;
+  topicId: string;
+  questionIds: string[];
+  /** Preserves deterministic option ordering for each question across reloads */
+  optionOrders: Record<string, string[]>;
+  flaggedQuestionIds: string[];
+  config: QuizConfig;
+  status: AttemptStatus;
+  startedAt: string;
+  submittedAt: string | null;
+}
+
+export interface AttemptResponse {
+  attemptId: string;
+  questionId: string;
+  selectedOptionId: string | null;
+  revision: number;
+  savedAt: string;
+}
+
+export interface StartAttemptInput {
+  topicId: string;
+  config?: Partial<QuizConfig>;
+  forceNew?: boolean;
+}
+
+export interface ActiveAttemptPayload {
+  attempt: Attempt;
+  topic: Topic;
+  courseTitle: string;
+  questions: StudentQuestionPayload[];
+  responses: Record<string, AttemptResponse>;
+}
+
+export interface SaveResponseInput {
+  attemptId: string;
+  questionId: string;
+  selectedOptionId: string | null;
+  clientRevision: number;
+}
+
+export interface SaveResponseResult {
+  applied: boolean;
+  stale: boolean;
+  response: AttemptResponse;
+}
+
+export interface GradedQuestionItem {
+  questionId: string;
+  difficulty: Difficulty;
+  stem: string;
+  options: QuestionOption[];
+  selectedOptionId: string | null;
+  correctOptionId: string;
+  isCorrect: boolean;
+  explanation: string;
+}
+
+export interface AttemptResultPayload {
+  attemptId: string;
+  userId: string;
+  topicId: string;
+  topicTitle: string;
+  courseTitle: string;
+  totalQuestions: number;
+  correctCount: number;
+  incorrectCount: number;
+  unansweredCount: number;
+  scorePercent: number;
+  passThresholdPercent: number;
+  passed: boolean;
+  startedAt: string;
+  submittedAt: string;
+  items: GradedQuestionItem[];
+}
+
+export interface AttemptHistoryRow {
+  attemptId: string;
+  userId: string;
+  topicId: string;
+  topicTitle: string;
+  courseTitle: string;
+  status: AttemptStatus;
+  totalQuestions: number;
+  answeredCount: number;
+  correctCount: number | null;
+  scorePercent: number | null;
+  passed: boolean | null;
+  startedAt: string;
+  submittedAt: string | null;
+}
+
+export interface StudentDashboardSummary {
+  accessibleCoursesCount: number;
+  accessibleTopicsCount: number;
+  completedAttemptsCount: number;
+  averageScorePercent: number | null;
+  inProgressAttempts: AttemptHistoryRow[];
+  recentAttempts: AttemptHistoryRow[];
+  activeTopics: TopicWithStats[];
+}
+
+export interface TeacherDashboardSummary {
+  classesCount: number;
+  totalStudentsCount: number;
+  activeAccountsCount: number;
+  blockedAccountsCount: number;
+  pendingRequestsCount: number;
+  topicsCount: number;
+  totalDemoAttemptsCount: number;
+  submittedDemoAttemptsCount: number;
+}
+
+export interface BulkEmailParseResult {
+  validEmails: string[];
+  duplicateInInput: string[];
+  duplicateInAllowlist: string[];
+  invalidLines: string[];
+}

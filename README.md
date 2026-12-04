@@ -1,11 +1,82 @@
-<div align="center">
+# TdyQuiz — Demo MVP (Giai đoạn A)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Ứng dụng web giảng dạy, học tập và kiểm tra trắc nghiệm **TdyQuiz** (giao diện Tiếng Việt, thiết kế Mobile-first · Responsive), xây dựng theo chiến lược **Demo-first · Backend-agnostic · Free-tier-only**.
 
-  <h1>Built with AI Studio</h2>
+- **Domain mục tiêu (Production):** `https://quiz.tdy.io.vn`
+- **Giai đoạn hiện tại:** Giai đoạn A — Demo MVP hoạt động hoàn toàn trên trình duyệt bằng `MockAuthService`, `MockDataService` và `LocalStorage` (không yêu cầu Supabase, Firebase, Google OAuth Client, Backend server hay API key).
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## 1. Công nghệ sử dụng
 
-</div>
+- **Frontend:** React 19, TypeScript (`strict: true`), Vite 8
+- **Styling:** Tailwind CSS v4 (Font `Be Vietnam Pro` + `JetBrains Mono`)
+- **Routing:** React Router v7 (`react-router-dom`)
+- **Icons:** `lucide-react`
+- **Persistence (Demo):** LocalStorage có namespace và version (`tdyquiz:demo:v1:*`)
+- **Testing:** Node Test Runner (`node:test`) chạy qua `tsx` cho unit/service tests
+
+---
+
+## 2. Cài đặt & Chạy Local
+
+```bash
+# Cài đặt dependencies
+npm install
+
+# Chạy môi trường phát triển (cổng 3000)
+npm run dev
+
+# Kiểm tra TypeScript (strict)
+npm run lint
+
+# Chạy toàn bộ unit & service tests
+npm test
+
+# Build bản production
+npm run build
+```
+
+---
+
+## 3. Tài khoản Demo mặc định
+
+| Email | Vai trò | Trạng thái | Mục đích kiểm thử |
+|---|---|---|---|
+| `teacher@example.test` | Giảng viên | `active` | Quản lý Accept List, thêm hàng loạt, duyệt yêu cầu, Reset Demo Data |
+| `sv01@example.test` | Sinh viên (`YK24A`) | `active` | Đầy đủ quyền học tập, làm bài, autosave, reload, xem lịch sử mẫu |
+| `sv02@example.test` | Sinh viên (`YK24B`) | `active` | Kiểm tra tách biệt lịch sử giữa hai sinh viên |
+| `sv03@example.test` | Sinh viên (`YK24A`) | `pending` | Kiểm tra màn hình chờ giảng viên phê duyệt |
+| `sv04@example.test` | Sinh viên (`DD25A`) | `blocked` | Kiểm tra màn hình tài khoản bị khóa |
+| `newstudent@example.test` | Chưa có trong Accept List | `unregistered` | Kiểm tra luồng gửi yêu cầu quyền truy cập mới rồi để Giảng viên duyệt |
+
+---
+
+## 4. Khôi phục dữ liệu Demo (Reset Demo Data)
+
+Bạn có thể nhấn nút **Reset Demo Data** (có hộp thoại xác nhận) tại:
+- Trang Đăng nhập (`/login`)
+- Trang Tổng quan Giảng viên (`/teacher`)
+
+Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, các bài làm (attempts), câu trả lời đã lưu và lịch sử về trạng thái mẫu ban đầu.
+
+---
+
+## 5. Giới hạn bảo mật của Demo Mode & Các phần chưa tích hợp
+
+> **Lưu ý quan trọng:** Đây là bản **Demo MVP** nhằm kiểm thử luồng nghiệp vụ và trải nghiệm người dùng.
+
+1. **Không phải xác thực Google thật:** Đăng nhập Google đang được mô phỏng qua chọn email; hệ thống không xác minh danh tính Google, không lưu mật khẩu thật và không lưu Google OAuth token.
+2. **Bảo vệ đáp án ở mức mô phỏng:** Tuy `StudentQuestionPayload` đã tách `correctOptionId` và `explanation` ra khỏi payload gửi lên UI khi đang làm bài, toàn bộ ngân hàng câu hỏi mẫu vẫn nằm trong bundle client (`src/data/seed/questions.ts`). Trong phiên bản Production, ngân hàng câu hỏi và chấm điểm bắt buộc phải nằm phía server/RPC.
+3. **Phân quyền ở mức client:** Route guard và kiểm tra role/accessStatus trong `MockDataService` chỉ mô phỏng hành vi nghiệp vụ. Phiên bản Production bắt buộc enforce bằng RLS/Backend authorization.
+4. **Chưa tích hợp Production:** Chưa kết nối Supabase, Firebase, Cloudflare D1, Google OAuth Client hay DNS production `quiz.tdy.io.vn`. Xem chi tiết đánh giá và lộ trình chuyển đổi trong thư mục `docs/`.
+
+---
+
+## 6. Tài liệu kèm theo
+
+- [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md) — Tổng quan dự án, phạm vi MVP và các giả định.
+- [`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) — Kịch bản trình diễn & hướng dẫn kiểm thử A–G.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Kiến trúc hiện tại (Backend-agnostic service layer) và ranh giới bảo mật.
+- [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — Mô hình dữ liệu domain và khóa LocalStorage.
+- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu Giai đoạn B: So sánh Free-tier (Supabase, Firebase, Cloudflare) và đề xuất kiến trúc Production.
