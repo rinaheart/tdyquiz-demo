@@ -168,13 +168,15 @@ test('Read-only resolution of pre-provisioned app_users without inserting user_i
   assert.equal(blockedQueries.length, 2);
 });
 
-test('Supports email change when firebaseUid is unchanged and detects email conflict fail-closed', async () => {
-  // 1. Email changed in token, no conflict in app_users -> resolves by firebaseUid without mutating DB email
-  const { db: noConflictDb } = createReadOnlyFakeD1({
+test('Supports email change when firebaseUid is unchanged, preserves historical provider_email, and detects email or UID conflicts fail-closed', async () => {
+  // 1. Same UID, email changed in token, no conflict in app_users (both provider_email and user_email are old email)
+  // -> resolves by firebaseUid without mutating DB email (2 SELECT queries: by firebase_uid + conflict check)
+  const { db: noConflictDb, queries: noConflictQueries } = createReadOnlyFakeD1({
     onFirst: (sql) => {
       if (sql.includes('FROM user_identities ui')) {
         return sampleJoinedRow({
           user_id: 'usr-stable-1',
+          identity_provider_email: 'old.email@campus.edu.vn',
           user_email: 'old.email@campus.edu.vn',
         });
       }
@@ -192,14 +194,40 @@ test('Supports email change when firebaseUid is unchanged and detects email conf
   assert.equal(resolved.status, 'active');
   assert.equal(resolved.user?.id, 'usr-stable-1');
   assert.equal(resolved.user?.email, 'old.email@campus.edu.vn');
+  assert.equal(noConflictQueries.length, 2);
 
-  // 2. Email changed in token, but another app_users row already owns new.email@campus.edu.vn -> fail-closed
+  // 2. Same UID, historical provider_email in user_identities is old email while app_users.email already matches new token email
+  // -> resolves cleanly in 1 SELECT query with 0 DB writes
+  const { db: historicalProviderEmailDb, queries: historicalQueries } = createReadOnlyFakeD1({
+    onFirst: (sql) => {
+      if (sql.includes('FROM user_identities ui')) {
+        return sampleJoinedRow({
+          user_id: 'usr-stable-1',
+          identity_provider_email: 'original.link.email@campus.edu.vn',
+          user_email: 'new.email@campus.edu.vn',
+        });
+      }
+      return null;
+    },
+  });
+
+  const historicalReader = createD1AccountStateReader(historicalProviderEmailDb);
+  const resolvedHistorical = await historicalReader.findByIdentity(
+    sampleIdentity({ normalizedEmail: 'new.email@campus.edu.vn' }),
+  );
+  assert.equal(resolvedHistorical.status, 'active');
+  assert.equal(resolvedHistorical.user?.id, 'usr-stable-1');
+  assert.equal(resolvedHistorical.user?.email, 'new.email@campus.edu.vn');
+  assert.equal(historicalQueries.length, 1);
+
+  // 3. Same UID, email changed in token, but another app_users row already owns new.email@campus.edu.vn -> fail-closed
   const loggedCodes: AccountStateErrorCode[] = [];
   const { db: conflictDb } = createReadOnlyFakeD1({
     onFirst: (sql) => {
       if (sql.includes('FROM user_identities ui')) {
         return sampleJoinedRow({
           user_id: 'usr-stable-1',
+          identity_provider_email: 'old.email@campus.edu.vn',
           user_email: 'old.email@campus.edu.vn',
         });
       }
@@ -225,7 +253,7 @@ test('Supports email change when firebaseUid is unchanged and detects email conf
   );
   assert.deepEqual(loggedCodes, ['AUTH_IDENTITY_EMAIL_CONFLICT']);
 
-  // 3. Unlinked UID attempts to resolve a pre-provisioned email already linked to a different firebase_uid
+  // 4. Different UID, same email: unlinked UID attempts to resolve an app_users email already linked to a different firebase_uid -> fail-closed
   const { db: preLinkedConflictDb } = createReadOnlyFakeD1({
     onFirst: (sql) => {
       if (sql.includes('FROM user_identities ui')) return null;
@@ -300,6 +328,8 @@ test('Fails closed when database returns missing or corrupt user/identity column
     sampleJoinedRow({ user_system_role: 'admin' }), // invalid role
     sampleJoinedRow({ user_account_status: 'suspended' }), // invalid status
     sampleJoinedRow({ user_email: 'UPPERCASE@EXAMPLE.TEST' }), // unnormalized DB email
+    sampleJoinedRow({ identity_provider_email: 'UNNORMALIZED@EXAMPLE.TEST' }), // unnormalized provider_email
+    sampleJoinedRow({ identity_provider_email: 'not-an-email' }), // invalid provider_email
     sampleJoinedRow({ identity_provider: 'password' }), // invalid provider
   ];
 

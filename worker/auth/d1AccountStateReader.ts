@@ -233,11 +233,25 @@ function toAccountStateRecord(user: ValidatedAppUserRow): AccountStateRecord {
 /**
  * Pure read-only D1 AccountStateReader for `GET /api/auth/session`.
  *
- * Security & Purity invariants (Phase B.1.1):
+ * Security, Purity & Identity Resolution invariants (Phase B.1.1 & B.1.1.1):
  * - Executes SELECT queries only (`db.prepare(...).bind(...).first()`).
  * - Never executes INSERT, UPDATE, DELETE, or `db.batch()`.
- * - Never creates candidate users, links `user_identities`, promotes Owner,
- *   writes `system_settings`, or appends `audit_logs`.
+ * - Never creates candidate users, links `user_identities`, synchronizes email changes,
+ *   promotes Owner, writes `system_settings`, or appends `audit_logs`.
+ * - Primary identity key is `user_identities.firebase_uid` (immutable Firebase `sub` claim).
+ * - `user_identities.provider_email` records the verified Google email at the time the identity link
+ *   was established (or last explicitly synchronized via a write endpoint), whereas
+ *   `identity.normalizedEmail` is the current verified email claim inside the live Firebase ID Token.
+ * - Because a user's Google Workspace email/alias may change while their `firebase_uid` remains
+ *   unchanged, `findByIdentity` does NOT require `ui.provider_email === identity.normalizedEmail`.
+ *   Instead:
+ *   1. It validates that `ui.provider_email` and `u.email` stored in D1 are both well-formed,
+ *      canonical normalized emails.
+ *   2. If `identity.normalizedEmail` differs from `u.email`, it executes `CHECK_EMAIL_CONFLICT_SQL`
+ *      to ensure no other `app_users` record owns `identity.normalizedEmail` (failing closed with
+ *      `AUTH_IDENTITY_EMAIL_CONFLICT` if another account owns that email).
+ *   3. It resolves the session to the existing `app_users` record without mutating `u.email` or
+ *      `ui.provider_email` during `GET /api/auth/session`.
  */
 export function createD1AccountStateReader(
   db: D1DatabaseLike,
@@ -272,6 +286,9 @@ export function createD1AccountStateReader(
           byUidRow.identity_user_id.trim().length === 0 ||
           byUidRow.identity_provider !== 'google.com' ||
           byUidRow.identity_firebase_uid !== identity.firebaseUid ||
+          typeof byUidRow.identity_provider_email !== 'string' ||
+          normalizeEmail(byUidRow.identity_provider_email) !== byUidRow.identity_provider_email ||
+          !isValidEmail(byUidRow.identity_provider_email) ||
           (byUidRow.identity_email_verified !== 1 && byUidRow.identity_email_verified !== true)
         ) {
           failClosed(
@@ -294,6 +311,8 @@ export function createD1AccountStateReader(
 
         // If the verified token email differs from the stored app_users.email,
         // verify that the new email does not collide with another app_users record.
+        // Note: GET /api/auth/session is read-only and intentionally does not update
+        // app_users.email or user_identities.provider_email.
         if (validatedUser.email !== normalizedEmail) {
           const conflictingUser = await db
             .prepare(CHECK_EMAIL_CONFLICT_SQL)

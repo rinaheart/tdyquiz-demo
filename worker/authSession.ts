@@ -29,9 +29,13 @@ export interface VerifiedTokenIdentity {
 /**
  * Canonical identity contract passed to AccountStateReader.
  *
- * Identity resolution prioritizes `firebaseUid` (immutable Firebase `sub` mapped
- * via `user_identities.firebase_uid -> app_users.id`), paired with verified
- * `normalizedEmail` (`trim().toLowerCase()`) per `(firebase_uid, normalized_email) -> app_users.id`.
+ * Identity resolution policy (Phase B.1.1.1):
+ * - `firebaseUid` (immutable Firebase `sub` mapped via `user_identities.firebase_uid -> app_users.id`)
+ *   is the primary identity key.
+ * - `normalizedEmail` (`trim().toLowerCase()`) is the current verified email claim from the Firebase ID Token.
+ * - For already-linked `firebaseUid` rows, if `normalizedEmail` differs from `app_users.email`,
+ *   read-only resolution succeeds only when `normalizedEmail` does not collide with another `app_users` record
+ *   (fail-closed on conflict), and never mutates `app_users.email` or `user_identities.provider_email` during GET.
  */
 export interface NormalizedTokenIdentity {
   firebaseUid: string;
@@ -64,6 +68,16 @@ export type AccountStateRecord =
       user: null;
     };
 
+/**
+ * HTTP response payload for `GET /api/auth/session`.
+ *
+ * Privacy & security contract (Option B for blocked accounts — Phase B.1.1.1):
+ * - `status: 'active'`: `user` contains the full `SessionUserProfile`.
+ * - `status: 'pending'`: `user` contains the pending `SessionUserProfile` (or `null` if pre-profile).
+ * - `status: 'blocked'`: `user` is always redacted to `null` in the HTTP response to avoid
+ *   exposing internal profile attributes (`id`, `studentCode`, `role`, `classIds`) to a blocked session.
+ * - `status: 'unregistered'`: `user` is always `null`.
+ */
 export interface AuthSessionResponseBody {
   email: string;
   status: AuthResolutionStatus;
@@ -315,7 +329,10 @@ export function createAuthSessionHandler(deps: AuthSessionDependencies) {
     const payload: AuthSessionResponseBody = {
       email: normalizedIdentity.normalizedEmail,
       status: accountState.status,
-      user: accountState.status === 'unregistered' ? null : accountState.user,
+      user:
+        accountState.status === 'unregistered' || accountState.status === 'blocked'
+          ? null
+          : accountState.user,
     };
 
     return jsonSessionResponse(payload, 200);

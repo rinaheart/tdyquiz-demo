@@ -133,9 +133,11 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 - [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode, lộ trình 10 Vertical Slices và **Kế hoạch Kiểm thử Hiệu năng (50 / 100 / 150 concurrent users — trạng thái `PENDING`)**.
 - [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải cho quy mô ~300 sinh viên.
 
-### Tài liệu Triển khai & Kiểm thử Backend Foundation (Giai đoạn B.1 — Slice 0, Slice 1A & Phase B.1.1)
+### Tài liệu Triển khai & Kiểm thử Backend Foundation (Giai đoạn B.1 — Slice 0, Slice 1A, Phase B.1.1 & Phase B.1.1.1)
 - [`docs/SLICE_0_1_HARDENING_REPORT.md`](docs/SLICE_0_1_HARDENING_REPORT.md) — Báo cáo Hardening Slice 0 (Windows `cmd.exe` spawn, xác minh dọn dẹp tiến trình `taskkill` / POSIX process group, kết quả GitHub Actions Run #8 PASS trên cả Ubuntu & Windows) và chuẩn hóa contract Auth Session.
 - [`docs/SLICE_1A_AUTH_RUNTIME_REPORT.md`](docs/SLICE_1A_AUTH_RUNTIME_REPORT.md) — Báo cáo triển khai & nghiệm thu Phase B.1 / Slice 1A (Firebase ID Token Verifier dùng `jose`, JWKS cache & key rotation, migration D1 `0001_auth_core.sql` cho 4 bảng core + 5 triggers, `D1AccountStateReader`, `OwnerBootstrap` kèm bộ kiểm thử tích hợp trên D1 local).
-- [`docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md`](docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md) — **Báo cáo Hardening Bảo mật Runtime Xác thực & Chuẩn hóa Owner Bootstrap (Phase B.1.1)** (loại bỏ hoàn toàn side effect khỏi `GET /api/auth/session`, tách riêng endpoint `POST /api/auth/bootstrap-owner` có kiểm tra toàn vẹn định danh `user_identities`, bỏ sàn `60s` giả tạo trong `parseCacheControlMaxAgeMs()`, cho phép làm mới xoay khóa `kid` lần đầu ngay lập tức không gây false `401`, và vượt qua toàn bộ 17 kịch bản kiểm thử tích hợp D1 local `H1-01` → `H1-17`).
+- [`docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md`](docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md) — Báo cáo Hardening Bảo mật Runtime Xác thực & Chuẩn hóa Owner Bootstrap (Phase B.1.1, đã xác minh CI trên GitHub Actions Run #10 tại commit `48d26eb3e8f59721421c87f1eb531d108c42f03a`).
+- [`docs/PHASE_B1_1_1_CONSISTENCY_FIX_REPORT.md`](docs/PHASE_B1_1_1_CONSISTENCY_FIX_REPORT.md) — **Báo cáo Hoàn thiện Tính Nhất quán Auth Contract & Cache-Control (Phase B.1.1.1)** (bổ sung xử lý `Cache-Control: no-cache` → TTL `0`, xử lý xoay khóa `kid` đồng thời khi đang tải `cache-miss` ban đầu, chốt chính sách thay đổi email trên `firebase_uid` bất biến & ngữ nghĩa `provider_email`, thống nhất contract Option B `status: 'blocked', user: null` cho `GET /api/auth/session`, và đồng bộ toàn bộ bằng chứng kiểm thử với GitHub Actions Run #10).
+
 
 

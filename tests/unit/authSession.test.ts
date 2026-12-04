@@ -372,7 +372,11 @@ test('Consistent per-user fixtures resolve active, pending, blocked, and unregis
     const body = (await res.json()) as Record<string, unknown>;
     assert.equal(body.email, item.expectedNormalized.normalizedEmail, item.name);
     assert.equal(body.status, item.record.status, item.name);
-    assert.deepEqual(body.user, item.record.user, item.name);
+    const expectedHttpUser =
+      item.record.status === 'blocked' || item.record.status === 'unregistered'
+        ? null
+        : item.record.user;
+    assert.deepEqual(body.user, expectedHttpUser, item.name);
   }
 });
 

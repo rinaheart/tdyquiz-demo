@@ -126,13 +126,22 @@ Hồ sơ người dùng nội bộ của TdyQuiz.
   - `user_id` → `app_users(id)` (`ON DELETE CASCADE`)
 - **Columns:**
   - `provider` (`TEXT NOT NULL`) — Mặc định `'google.com'`.
-  - `firebase_uid` (`TEXT NOT NULL`) — Claim `sub` từ Firebase ID Token.
-  - `provider_email` (`TEXT NOT NULL`) — Email đã xác minh từ token.
+  - `firebase_uid` (`TEXT NOT NULL`) — Claim `sub` từ Firebase ID Token (**định danh chính bất biến — immutable primary identity**).
+  - `provider_email` (`TEXT NOT NULL`) — Email đã xác minh tại thời điểm tạo liên kết định danh hoặc lần đồng bộ tường minh gần nhất (luôn lưu dạng chuẩn hóa `trim().toLowerCase()`).
   - `email_verified` (`BOOLEAN / INTEGER NOT NULL`) — Phải bằng `true / 1`.
   - `linked_at` (`TIMESTAMP / TEXT NOT NULL`)
 - **Unique Constraints:**
   - `UQ_user_identities_firebase_uid UNIQUE (firebase_uid)`
   - `UQ_user_identities_user_provider UNIQUE (user_id, provider)`
+- **Chính sách Định danh & Thay đổi Email khi `firebase_uid` Không Đổi (Chốt tại Phase B.1.1.1):**
+  - `firebase_uid` là khóa định danh chính bất biến để phân giải `user_identities.firebase_uid -> app_users.id`.
+  - Phân biệt rõ 3 giá trị email: (1) `user_identities.provider_email` là email đã xác minh tại thời điểm liên kết/đồng bộ gần nhất; (2) `app_users.email` là email hồ sơ tài khoản hiện hành trong TdyQuiz; và (3) `token.email` (`identity.normalizedEmail`) là email đã xác minh hiện tại trong Firebase ID Token.
+  - Khi người dùng đã liên kết `firebase_uid` có email trên Google Workspace / Firebase thay đổi (`identity.normalizedEmail !== app_users.email`):
+    - `GET /api/auth/session` là endpoint **chỉ đọc 100% (`SELECT` only)** nên không yêu cầu `ui.provider_email === identity.normalizedEmail` và **không tự động cập nhật** `app_users.email` hay `user_identities.provider_email` trong request `GET`.
+    - Nếu email mới trong token chưa thuộc về bất kỳ bản ghi `app_users` nào khác (`SELECT id FROM app_users WHERE email = ?1 AND id != ?2`), phiên đăng nhập vẫn phân giải an toàn về đúng tài khoản `app_users` đã liên kết với `firebase_uid` đó.
+    - Nếu email mới trong token đã thuộc về một `app_users` khác, hệ thống lập tức **fail-closed** (`AUTH_IDENTITY_EMAIL_CONFLICT` → HTTP `500`).
+    - Ngược lại, một `firebase_uid` mới chưa liên kết không bao giờ được phép phân giải vào một `app_users` đã liên kết với `firebase_uid` khác (`AUTH_PREPROVISIONED_USER_ALREADY_LINKED` → HTTP `500`).
+  - Việc đồng bộ/cập nhật `app_users.email` và `user_identities.provider_email` (hoặc tạo liên kết `user_identities` lần đầu cho sinh viên/giảng viên thường) phải được thực hiện qua một endpoint ghi có chủ đích riêng (ví dụ `POST /api/auth/sync-profile` / `POST /api/auth/link-identity`) ở Slice 1B / Slice 2.
 
 ---
 

@@ -1146,7 +1146,7 @@ test('End-to-end local D1 read-only AccountStateReader + FirebaseTokenVerifier +
     const pendingBody = (await pendingRes.json()) as Record<string, unknown>;
     assert.equal(pendingBody.status, 'pending');
 
-    // 4. Blocked pre-provisioned user -> 200 with status: 'blocked' (Option A session inspection contract)
+    // 4. Blocked pre-provisioned user -> 200 with status: 'blocked', user: null (Option B blocked session contract)
     const blockedToken = await signToken({ email: 'sv04@example.test', uid: 'uid-real-sv04' });
     const blockedRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/session', {
@@ -1157,8 +1157,11 @@ test('End-to-end local D1 read-only AccountStateReader + FirebaseTokenVerifier +
       { tokenVerifier: verifier, accountStateReader: reader },
     );
     assert.equal(blockedRes.status, 200);
-    const blockedBody = (await blockedRes.json()) as Record<string, unknown>;
-    assert.equal(blockedBody.status, 'blocked');
+    assert.deepEqual(await blockedRes.json(), {
+      email: 'sv04@example.test',
+      status: 'blocked',
+      user: null,
+    });
 
     // 5. Unknown user -> 200 with status: 'unregistered', user: null
     const unknownToken = await signToken({ email: 'stranger@example.test', uid: 'uid-stranger' });
@@ -1177,7 +1180,74 @@ test('End-to-end local D1 read-only AccountStateReader + FirebaseTokenVerifier +
       user: null,
     });
 
-    // 6. Direct D1AccountStateReader assertions for StaleAuthTimeError and email conflict on real D1
+    // 6. Group B3 on real local D1:
+    // (a) Same UID ('uid-real-sv01'), email changed in token ('sv01.renamed@example.test'), no conflict in app_users
+    // -> resolves usr-sv01 cleanly with 200 active and does NOT mutate app_users.email or user_identities.provider_email
+    const renamedNoConflictToken = await signToken({
+      email: '  SV01.Renamed@Example.Test ',
+      uid: 'uid-real-sv01',
+    });
+    const renamedRes = await handleApiRequest(
+      new Request('http://localhost:8787/api/auth/session', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${renamedNoConflictToken}` },
+      }),
+      env,
+      { tokenVerifier: verifier, accountStateReader: reader },
+    );
+    assert.equal(renamedRes.status, 200);
+    const renamedBody = (await renamedRes.json()) as Record<string, unknown>;
+    assert.equal(renamedBody.email, 'sv01.renamed@example.test');
+    assert.equal(renamedBody.status, 'active');
+    assert.equal((renamedBody.user as { id: string }).id, 'usr-sv01');
+    assert.equal((renamedBody.user as { email: string }).email, 'sv01@example.test');
+
+    const storedAfterRenameGet = await db
+      .prepare(
+        `SELECT u.email AS user_email, ui.provider_email AS provider_email
+         FROM app_users u
+         INNER JOIN user_identities ui ON ui.user_id = u.id
+         WHERE u.id = 'usr-sv01'`,
+      )
+      .first<{ user_email: string; provider_email: string }>();
+    assert.deepEqual(storedAfterRenameGet, {
+      user_email: 'sv01@example.test',
+      provider_email: 'sv01@example.test',
+    });
+
+    // (b) Same UID ('uid-real-sv01'), email changed in token to 'sv03@example.test' (owned by usr-sv03)
+    // -> fails closed with HTTP 500
+    const renamedConflictToken = await signToken({
+      email: 'sv03@example.test',
+      uid: 'uid-real-sv01',
+    });
+    const renamedConflictRes = await handleApiRequest(
+      new Request('http://localhost:8787/api/auth/session', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${renamedConflictToken}` },
+      }),
+      env,
+      { tokenVerifier: verifier, accountStateReader: reader },
+    );
+    assert.equal(renamedConflictRes.status, 500);
+
+    // (c) Different UID ('uid-impostor-sv01'), same email ('sv01@example.test' already linked to 'uid-real-sv01')
+    // -> fails closed with HTTP 500 and never resolves into usr-sv01
+    const differentUidSameEmailToken = await signToken({
+      email: 'sv01@example.test',
+      uid: 'uid-impostor-sv01',
+    });
+    const differentUidRes = await handleApiRequest(
+      new Request('http://localhost:8787/api/auth/session', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${differentUidSameEmailToken}` },
+      }),
+      env,
+      { tokenVerifier: verifier, accountStateReader: reader },
+    );
+    assert.equal(differentUidRes.status, 500);
+
+    // 7. Direct D1AccountStateReader assertions for StaleAuthTimeError and email conflict on real D1
     await assert.rejects(
       () =>
         reader.findByIdentity({

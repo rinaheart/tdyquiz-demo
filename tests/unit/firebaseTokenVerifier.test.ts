@@ -127,38 +127,47 @@ function createJwksFetch(
   }) as typeof globalThis.fetch;
 }
 
-test('parseCacheControlMaxAgeMs strictly respects upstream max-age (3600, 300, 60, 10, 0), no-store, fallback, and max cap', () => {
+test('parseCacheControlMaxAgeMs strictly respects no-cache, no-store, max-age (3600, 300, 60, 10, 0), fallback, and max cap', () => {
   const bounds = {
     defaultMaxAgeMs: 600_000, // 10m fallback when header is absent/malformed
     maxMaxAgeMs: 21_600_000, // 6h upper bound
   };
 
-  // Explicit upstream max-age values (never artificially inflated above upstream)
+  // 1-4. no-cache directives (case-insensitive, standalone or combined with max-age) -> TTL 0
+  assert.equal(parseCacheControlMaxAgeMs('no-cache', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('No-Cache', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('public, no-cache', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=3600, no-cache', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('PUBLIC, NO-CACHE, max-age=3600', bounds), 0);
+
+  // 5. no-store directive always forces 0 TTL even if max-age is present
+  assert.equal(parseCacheControlMaxAgeMs('no-store', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=3600, no-store', bounds), 0);
+
+  // 6-7. Explicit upstream max-age values (0, 10, 60, 300, 3600 — never artificially inflated above upstream)
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=0', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('max-age=0, must-revalidate', bounds), 0);
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=10', bounds), 10_000);
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=60', bounds), 60_000);
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=300', bounds), 300_000);
   assert.equal(
     parseCacheControlMaxAgeMs('public, max-age=3600, must-revalidate', bounds),
     3_600_000,
   );
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=300', bounds), 300_000);
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=60', bounds), 60_000);
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=10', bounds), 10_000);
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=0', bounds), 0);
-  assert.equal(parseCacheControlMaxAgeMs('max-age=0, must-revalidate', bounds), 0);
 
-  // no-store directive always forces 0 TTL even if max-age is present
-  assert.equal(parseCacheControlMaxAgeMs('no-store', bounds), 0);
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=3600, no-store', bounds), 0);
-
-  // Local upper bound cap
-  assert.equal(parseCacheControlMaxAgeMs('public, max-age=999999', bounds), 21_600_000);
-
-  // Missing or malformed Cache-Control uses fallback TTL
+  // 8. Missing Cache-Control uses fallback TTL (10 minutes)
   assert.equal(parseCacheControlMaxAgeMs(null, bounds), 600_000);
   assert.equal(parseCacheControlMaxAgeMs('', bounds), 600_000);
+
+  // 9. Malformed Cache-Control uses fallback TTL (10 minutes)
   assert.equal(parseCacheControlMaxAgeMs('public, must-revalidate', bounds), 600_000);
   assert.equal(parseCacheControlMaxAgeMs('public, max-age=abc', bounds), 600_000);
   assert.equal(parseCacheControlMaxAgeMs('public, max-age=-10', bounds), 600_000);
   assert.equal(parseCacheControlMaxAgeMs('public, max-age=12.5', bounds), 600_000);
   assert.equal(parseCacheControlMaxAgeMs('public, max-age=', bounds), 600_000);
+
+  // 10. Local upper bound cap (6 hours)
+  assert.equal(parseCacheControlMaxAgeMs('public, max-age=999999', bounds), 21_600_000);
 });
 
 test('Valid signed Firebase ID Token passes all 10 validation checks (11 fields/parameters)', async () => {
@@ -515,6 +524,34 @@ test('Respects short Cache-Control max-age=10 and max-age=0 at runtime and dedup
   assert.equal(fetchCount0, 1);
   await verifier0.verifyIdToken(tokenA);
   assert.equal(fetchCount0, 2);
+
+  // 3. no-cache (even with max-age=3600): concurrent requests in the same instant are single-flight deduplicated,
+  // but sequential requests never reuse the snapshot across requests
+  let fetchCountNoCache = 0;
+  const verifierNoCache = createFirebaseTokenVerifier({
+    firebaseProjectId: TEST_PROJECT_ID,
+    clock: () => BASE_NOW_MS,
+    fetch: (async () => {
+      fetchCountNoCache += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify({ keys: [keyA.publicJwk] }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'cache-control': 'public, max-age=3600, No-Cache',
+        },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  await Promise.all([
+    verifierNoCache.verifyIdToken(tokenA),
+    verifierNoCache.verifyIdToken(tokenA),
+  ]);
+  assert.equal(fetchCountNoCache, 1);
+
+  await verifierNoCache.verifyIdToken(tokenA);
+  assert.equal(fetchCountNoCache, 2);
 });
 
 test('Handles key rotation immediately without false 401, deduplicates concurrent unknown-kid fetches, and enforces cooldown against unknown-kid floods', async () => {
@@ -611,6 +648,71 @@ test('Handles key rotation immediately without false 401, deduplicates concurren
   const rotC = await verifier.verifyIdToken(tokenC);
   assert.equal(rotC.uid, 'firebase-uid-sv01');
   assert.equal(fetchCount, 4);
+});
+
+test('Prevents false 401 when newly rotated kid arrives while initial cache-miss fetch is already in flight, while keeping single-flight and cooldown bounds', async () => {
+  const { keyA, keyB, keyC } = await getTestKeys();
+  const currentTimeMs = BASE_NOW_MS;
+  let fetchCount = 0;
+
+  // Fetch #1 (initial cache-miss started by tokenA before rotation) returns only [keyA].
+  // While Fetch #1 is in flight, Google rotates to [keyA, keyB], so Fetch #2 (bounded rotation refresh) returns [keyA, keyB].
+  const verifier = createFirebaseTokenVerifier({
+    firebaseProjectId: TEST_PROJECT_ID,
+    clock: () => currentTimeMs,
+    cacheOptions: {
+      cooldownDurationMs: 30_000,
+    },
+    fetch: (async () => {
+      fetchCount += 1;
+      const callNumber = fetchCount;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const keysForCall =
+        callNumber === 1 ? [keyA.publicJwk] : [keyA.publicJwk, keyB.publicJwk];
+      return new Response(JSON.stringify({ keys: keysForCall }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'cache-control': 'public, max-age=3600',
+        },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  const tokenA = await signTestFirebaseJwt({
+    privateKey: keyA.privateKey,
+    header: { kid: keyA.kid },
+  });
+  const tokenB = await signTestFirebaseJwt({
+    privateKey: keyB.privateKey,
+    header: { kid: keyB.kid },
+  });
+  const tokenC = await signTestFirebaseJwt({
+    privateKey: keyC.privateKey,
+    header: { kid: keyC.kid },
+  });
+
+  // Start Request A (initiates initial cache-miss Fetch #1)
+  const promiseA = verifier.verifyIdToken(tokenA);
+  // Wait 5ms so Fetch #1 is definitely in-flight, then two concurrent requests with rotated keyB arrive
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const promiseB1 = verifier.verifyIdToken(tokenB);
+  const promiseB2 = verifier.verifyIdToken(tokenB);
+
+  const [resA, resB1, resB2] = await Promise.all([promiseA, promiseB1, promiseB2]);
+  assert.equal(resA.uid, 'firebase-uid-sv01');
+  assert.equal(resB1.uid, 'firebase-uid-sv01');
+  assert.equal(resB2.uid, 'firebase-uid-sv01');
+  // Fetch #1 was initial cache-miss; Fetch #2 was single-flight rotation refresh shared by B1 & B2
+  assert.equal(fetchCount, 2);
+
+  // Immediately sending another uncached kid (tokenC) while the 30s cooldown from Fetch #2 is active
+  // must NOT trigger Fetch #3 and must throw TokenVerifierInfrastructureError (500)
+  await assert.rejects(
+    () => verifier.verifyIdToken(tokenC),
+    (err: unknown) => err instanceof TokenVerifierInfrastructureError,
+  );
+  assert.equal(fetchCount, 2);
 });
 
 test('Classifies JWKS timeout, network failure, HTTP 5xx, and malformed JWKS as TokenVerifierInfrastructureError (500)', async () => {

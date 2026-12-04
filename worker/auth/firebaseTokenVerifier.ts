@@ -57,10 +57,13 @@ interface CachedJwksSnapshot {
 /**
  * Parses the HTTP `Cache-Control` response header to determine JWKS cache TTL in milliseconds.
  *
- * Security & HTTP compliance invariants (Phase B.1.1):
+ * Security & HTTP compliance invariants (Phase B.1.1 & B.1.1.1):
  * - Respects upstream `max-age=<seconds>` without enforcing any artificial minimum TTL above upstream.
- * - If `no-store` or `max-age=0` is present, returns `0` (do not cache across subsequent requests).
- * - Caps upstream `max-age` at `bounds.maxMaxAgeMs` (default 6 hours) to prevent indefinite stale key caching.
+ * - Because the verifier does not perform conditional revalidation (`If-None-Match` / `If-Modified-Since`)
+ *   before reusing a cached snapshot, both `no-store` and `no-cache` (case-insensitive) return `0` TTL
+ *   (do not cache across subsequent requests), taking precedence even if `max-age` is also present.
+ * - If `max-age=0` is present, returns `0`.
+ * - Caps upstream positive `max-age` at `bounds.maxMaxAgeMs` (default 6 hours) to prevent indefinite stale key caching.
  * - Uses `bounds.defaultMaxAgeMs` (default 10 minutes) strictly as a fallback when `Cache-Control` is absent
  *   or does not contain a valid non-negative integer `max-age` directive.
  */
@@ -91,7 +94,11 @@ export function parseCacheControlMaxAgeMs(
 
   for (const directive of directives) {
     const lower = directive.toLowerCase();
-    if (lower === 'no-store') {
+    if (
+      lower === 'no-store' ||
+      lower === 'no-cache' ||
+      lower.startsWith('no-cache=')
+    ) {
       return 0;
     }
 
@@ -205,13 +212,11 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
 
   let cachedSnapshot: CachedJwksSnapshot | null = null;
   let inFlightFetch: Promise<CachedJwksSnapshot> | null = null;
+  let inFlightReason: 'cache-miss' | 'rotation' | null = null;
   let lastRotationRefreshAtMs: number | null = null;
 
   async function fetchAndCacheJwks(reason: 'cache-miss' | 'rotation'): Promise<CachedJwksSnapshot> {
     if (inFlightFetch) {
-      if (reason === 'rotation') {
-        lastRotationRefreshAtMs = clock();
-      }
       return inFlightFetch;
     }
 
@@ -219,6 +224,7 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
       lastRotationRefreshAtMs = clock();
     }
 
+    inFlightReason = reason;
     const currentFetch = (async (): Promise<CachedJwksSnapshot> => {
       const controller = new AbortController();
       const timer = setTimeout(() => {
@@ -283,7 +289,7 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
         expiresAtMs: nowMs + ttlMs,
       };
 
-      // Only store snapshot across requests when ttlMs > 0 (respect max-age=0 / no-store)
+      // Only store snapshot across requests when ttlMs > 0 (respect max-age=0 / no-store / no-cache)
       cachedSnapshot = ttlMs > 0 ? snapshot : null;
       if (reason === 'rotation') {
         lastRotationRefreshAtMs = nowMs;
@@ -293,6 +299,7 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
     })().finally(() => {
       if (inFlightFetch === currentFetch) {
         inFlightFetch = null;
+        inFlightReason = null;
       }
     });
 
@@ -309,13 +316,25 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
     let snapshot = cachedSnapshot;
 
     if (!snapshot || nowMs >= snapshot.expiresAtMs) {
-      // Initial fetch or normal TTL expiration
+      // Check if a cache-miss fetch was ALREADY in flight before this token arrived.
+      // If a key rotation occurred while that pre-existing cache-miss fetch was in flight,
+      // the returned snapshot might predate this token's newly rotated kid.
+      const joinedPreExistingCacheMiss =
+        inFlightFetch !== null && inFlightReason === 'cache-miss';
+
       snapshot = await fetchAndCacheJwks('cache-miss');
-      if (!snapshot.knownKids.has(kid)) {
+      if (snapshot.knownKids.has(kid)) {
+        return snapshot.localKeyResolver(protectedHeader, tokenInput);
+      }
+
+      if (!joinedPreExistingCacheMiss) {
+        // This fetch was initiated at or after this token arrived (or was already a rotation fetch),
+        // so upstream JWKS was queried after the token was presented and confirmed the kid is absent.
         snapshot.confirmedUnknownKids.add(kid);
         throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
       }
-      return snapshot.localKeyResolver(protectedHeader, tokenInput);
+      // If we joined a pre-existing cache-miss fetch that did not contain `kid`, fall through
+      // to the bounded single-flight rotation refresh check below (at most 1 rotation refresh per cooldown).
     }
 
     if (!snapshot.knownKids.has(kid)) {
@@ -325,11 +344,24 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
         throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
       }
 
+      // If an in-flight cache-miss fetch is currently running (e.g. triggered by a concurrent request
+      // on TTL boundary), wait for it first before deciding whether a rotation refresh is needed.
+      if (inFlightFetch !== null && inFlightReason === 'cache-miss') {
+        snapshot = await inFlightFetch;
+        if (snapshot.knownKids.has(kid)) {
+          return snapshot.localKeyResolver(protectedHeader, tokenInput);
+        }
+        if (snapshot.confirmedUnknownKids.has(kid)) {
+          throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
+        }
+      }
+
+      const currentMs = clock();
       // Check whether an out-of-band rotation refresh is permitted or currently in-flight
       const canRefreshForRotation =
-        inFlightFetch !== null ||
+        (inFlightFetch !== null && inFlightReason === 'rotation') ||
         lastRotationRefreshAtMs === null ||
-        nowMs - lastRotationRefreshAtMs >= cooldownDurationMs;
+        currentMs - lastRotationRefreshAtMs >= cooldownDurationMs;
 
       if (canRefreshForRotation) {
         snapshot = await fetchAndCacheJwks('rotation');
