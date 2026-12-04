@@ -1,15 +1,14 @@
-# Lộ trình Chuyển đổi từ Demo MVP sang Production (`PRODUCTION_ROADMAP`)
+# Lộ trình Chuyển đổi sang Production & Kế hoạch Kiểm thử Hiệu năng (`PRODUCTION_ROADMAP`)
 
-**Dự án:** TdyQuiz — Phase B.0 Migration Strategy & Vertical Slices  
-**Ngày lập báo cáo:** `2026-12-04`  
+**Dự án:** TdyQuiz — Phase B.0.1 Migration Strategy, Vertical Slices & Performance Validation Plan  
+**Ngày cập nhật:** `2026-12-04`  
 **Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 trên `https://quiz.tdy.io.vn`.  
-**Trạng thái:** Kế hoạch triển khai theo từng lát cắt dọc (**Vertical Slices**) — **CHƯA triển khai code trong Phase B.0**.
+**Quy mô MVP thực tế:** 1 môn học (~10 bài × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
+**Trạng thái:** Kế hoạch triển khai và kiểm thử — **CHƯA triển khai code và CHƯA chạy load test trong Phase B.0.1**.
 
 ---
 
 ## 1. Chiến lược Chuyển đổi Không Phá vỡ Demo MVP (Non-Disruptive Migration Strategy)
-
-Để bảo đảm bản Demo MVP hiện có luôn chạy độc lập phục vụ trình diễn offline, kiểm thử UI nhanh và chạy CI mà không phụ thuộc kết nối mạng:
 
 1. **Giữ nguyên 100% `MockAuthService`, `MockDataService`, `MockDemoStore` và `src/data/seed/*`:**
    - Không xóa, không làm hỏng bất kỳ tính năng hay bộ unit test nào của Demo Mode.
@@ -19,79 +18,66 @@
    - `FirebaseAuthService` triển khai `IAuthService`: bọc Firebase Web SDK (`signInWithPopup` với `GoogleAuthProvider`), tự động lấy `idToken` và gọi `GET /api/auth/session` để phân giải trạng thái `active | pending | blocked | unregistered` từ server.
    - `ApiDataService` triển khai `IDataService`: thực hiện các lời gọi REST `/api/*` kèm header `Authorization: Bearer <firebase_id_token>`.
 4. **Chuyển đổi Linh hoạt qua Cấu hình tại `src/services/serviceFactory.ts`:**
-   - Dựa trên biến môi trường build-time `VITE_APP_MODE`:
-     - `VITE_APP_MODE=demo` (mặc định khi phát triển local và chạy unit test): khởi tạo `MockAuthService` + `MockDataService`, hiển thị `DemoModeBanner`.
-     - `VITE_APP_MODE=production` (khi build bản Production cho `quiz.tdy.io.vn`): khởi tạo `FirebaseAuthService` + `ApiDataService`, ẩn `DemoModeBanner`.
+   - `VITE_APP_MODE=demo` (mặc định khi phát triển local và chạy unit test): khởi tạo `MockAuthService` + `MockDataService`, hiển thị `DemoModeBanner`.
+   - `VITE_APP_MODE=production` (khi build bản Production cho `quiz.tdy.io.vn`): khởi tạo `FirebaseAuthService` + `ApiDataService`, ẩn `DemoModeBanner`.
 5. **Tách biệt Hoàn toàn Dữ liệu Seed Production và Dữ liệu Demo:**
    - Bộ seed Demo (`sv01@example.test`, `teacher@example.test`) chỉ dùng cho `MockDemoStore` và môi trường kiểm thử.
-   - Môi trường Production D1 khởi tạo bằng schema sạch, tài khoản Owner thực tế (`INITIAL_OWNER_EMAIL`), danh sách lớp thật và bộ ngân hàng câu hỏi học thuật được giảng viên kiểm duyệt.
+   - Môi trường Production D1 khởi tạo bằng schema sạch, tài khoản Owner thực tế (`INITIAL_OWNER_EMAIL` qua cơ chế One-Time Bootstrap), danh sách ~10 lớp thật và bộ ~500 câu hỏi của môn học.
 
 ---
 
 ## 2. Lộ trình 10 Lát cắt Dọc (Vertical Slices)
 
-Mỗi Vertical Slice được thiết kế khép kín từ **Database Schema → Worker API Endpoint → Service Adapter → Kiểm thử Tự động** và chỉ mở sang slice tiếp theo khi slice trước đã vượt qua kiểm thử.
-
 ### Giai đoạn B.1 — Production MVP Cốt lõi (Slices 1 → 8)
 
-#### Slice 1: Firebase Authentication + User Bootstrap (`/api/auth/*`)
-- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker, khởi tạo bảng `app_users` & `user_identities`, và tự động bootstrap tài khoản `INITIAL_OWNER_EMAIL` thành `system_role = 'owner'`.
+#### Slice 1: Firebase Authentication (10-Claim Verification) + One-Time Owner Bootstrap (`/api/auth/*`)
+- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **10 claims** (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, `firebase.sign_in_provider`), khởi tạo bảng `system_settings`, `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only), và thực thi **One-Time Owner Bootstrap** cho `INITIAL_OWNER_EMAIL` bằng atomic guard trên `system_settings.key = 'owner_bootstrapped'`.
 - **Phụ thuộc:** Người dùng phê duyệt ADR-001 và cung cấp `FIREBASE_PROJECT_ID` + `INITIAL_OWNER_EMAIL`.
 - **Kiểm thử nghiệm thu:**
-  - Token giả, hết hạn, sai `aud`/`iss` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
-  - Email khớp `INITIAL_OWNER_EMAIL` nhận đúng role `owner` và ghi `audit_logs`.
+  - Token giả, hết hạn, thiếu/sai `auth_time`, sai `aud`/`iss`, sai `kid`/`alg`, `sign_in_provider !== 'google.com'` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
+  - Email khớp `INITIAL_OWNER_EMAIL` nhận đúng role `owner` trong lần đầu tiên, ghi `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')`.
+  - Sau khi đã bootstrap, nếu quyền Owner của tài khoản đó bị thu hồi trong DB, đăng nhập lại bằng `INITIAL_OWNER_EMAIL` **không bao giờ tự động cấp lại quyền Owner**.
+  - Thử chạy lệnh `UPDATE` hoặc `DELETE` trên `audit_logs` bị SQLite trigger chặn ngay lập tức.
 
-#### Slice 2: Accept List + Class Membership & Access Requests (`/api/classes`, `/api/teacher/allowlist`, `/api/access-requests`)
-- **Mục tiêu:** Đưa toàn bộ luồng quản lý lớp học, thêm đơn lẻ / Bulk Add email vào `email_allowlist`, tự động ánh xạ sang `class_memberships` khi sinh viên đăng nhập, gửi yêu cầu truy cập và Giảng viên duyệt/từ chối/khóa tài khoản lên Cloudflare D1.
+#### Slice 2: Accept List + Class Membership (~10 lớp × ~30 SV) & Access Requests (`/api/classes`, `/api/teacher/allowlist`, `/api/access-requests`)
+- **Mục tiêu:** Đưa toàn bộ luồng quản lý ~10 lớp học, thêm đơn lẻ / Bulk Add email vào `email_allowlist`, tự động ánh xạ sang `class_memberships` khi sinh viên đăng nhập, gửi yêu cầu truy cập và Giảng viên duyệt/từ chối/khóa tài khoản lên Cloudflare D1.
 - **Phụ thuộc:** Slice 1.
 - **Kiểm thử nghiệm thu:**
   - Sinh viên trong `email_allowlist` đăng nhập lần đầu tự động chuyển sang `active` và vào đúng lớp.
-  - Sinh viên chưa có trong danh sách gửi yêu cầu → `pending` → Teacher duyệt → `active`.
-  - Tài khoản `blocked` bị thu hồi quyền ngay lập tức trên request tiếp theo (độ trễ 0 giây).
+  - Tài khoản bị chuyển sang `blocked` bị thu hồi quyền ngay lập tức trên request tiếp theo (độ trễ 0 giây dù Firebase ID Token vẫn còn hạn 1 giờ).
 
-#### Slice 3: Course / Chapter / Lesson / Topic Catalog (`/api/catalog`, `/api/topics`)
-- **Mục tiêu:** Phục vụ danh mục học tập 4 cấp từ D1 có kiểm tra quyền theo lớp (`class_memberships` ⋈ `course_classes`) và thống kê số lượng câu hỏi `published` theo độ khó của từng chủ đề.
+#### Slice 3: Course (1 Môn) / Chapter / Lesson / Topic (~10 Bài) Catalog (`/api/catalog`, `/api/topics`)
+- **Mục tiêu:** Phục vụ danh mục học tập của môn học từ D1 có kiểm tra quyền theo lớp (`class_memberships` ⋈ `course_classes`) và thống kê số lượng câu hỏi `published` theo độ khó của từng bài.
 - **Phụ thuộc:** Slice 2.
-- **Kiểm thử nghiệm thu:** Sinh viên chỉ xem được các khóa học được mở cho lớp của mình.
 
-#### Slice 4: Teacher Question Bank Management (`/api/teacher/questions`)
-- **Mục tiêu:** Cung cấp API và màn hình cho Giảng viên/Owner tạo, chỉnh sửa, lưu trữ (`archived`) và nhập hàng loạt (CSV/JSON) câu hỏi trắc nghiệm vào bảng `questions` & `question_options` kèm đánh số `version`.
+#### Slice 4: Teacher Question Bank Management — CRUD & CSV/JSON Import (~500 câu) (`/api/teacher/questions`)
+- **Mục tiêu (`DEC-04`):** Cung cấp API và màn hình cho Giảng viên/Owner tạo, chỉnh sửa, lưu trữ (`archived`) và **nhập hàng loạt qua định dạng CSV / JSON** cho ~500 câu hỏi trắc nghiệm (~50 câu/bài) vào bảng `questions` & `question_options` kèm đánh số `version`. *(Định dạng `.xlsx` để ở Phase B.2 trừ khi có yêu cầu nghiệp vụ bắt buộc).*
 - **Phụ thuộc:** Slice 3.
-- **Kiểm thử nghiệm thu:** Sinh viên gọi `/api/teacher/questions` bị chặn `403 Forbidden`; câu hỏi ở trạng thái `draft` hoặc `archived` không được đưa vào đề thi mới.
+- **Kiểm thử nghiệm thu:** Sinh viên gọi `/api/teacher/questions` bị chặn `403 Forbidden`; import CSV/JSON 50 câu/bài thông qua `db.batch()` hoàn tất trong 1 invocation mà không vượt giới hạn 50 queries/invocation của D1 Free.
 
 #### Slice 5: Server-Side Attempt Creation + Sanitized Student Payload (`POST /api/attempts/start`, `GET /api/attempts/:id`)
-- **Mục tiêu:** Sinh đề luyện tập phía server bằng thuật toán `allocateQuestionsByDifficulty` (30/50/20), kiểm tra thiếu câu hỏi (`InsufficientQuestionsError`), cố định thứ tự câu hỏi và thứ tự phương án vào `attempts` & `attempt_items` trong một D1 transaction, và chỉ trả về `StudentQuestionPayload`.
+- **Mục tiêu:** Sinh đề luyện tập phía server từ ~50 câu của bài bằng thuật toán `allocateQuestionsByDifficulty` (30/50/20), kiểm tra thiếu câu hỏi (`InsufficientQuestionsError`), cố định thứ tự câu hỏi và thứ tự phương án vào `attempts` & `attempt_items` trong một `db.batch()`, và chỉ trả về `StudentQuestionPayload`.
 - **Phụ thuộc:** Slice 3, Slice 4.
-- **Kiểm thử nghiệm thu:**
-  - Kiểm tra gói tin JSON trả về không chứa `correctOptionId` hay `explanation`.
-  - Nếu đã có bài `in_progress` cùng chủ đề, tự động khôi phục đúng bài đó (partial unique index `UQ_attempts_active_practice`).
 
 #### Slice 6: Monotonic Autosave + Flag + Reload Resume (`PUT /api/attempts/:id/responses`, `POST /api/attempts/:id/flag`)
 - **Mục tiêu:** Kết nối `AutosaveCoordinator` ở client với câu lệnh `INSERT ... ON CONFLICT DO UPDATE WHERE excluded.revision > attempt_responses.revision` trên D1; hỗ trợ đánh dấu câu hỏi và khôi phục hoàn chỉnh sau khi F5 hoặc đổi thiết bị.
 - **Phụ thuộc:** Slice 5.
-- **Kiểm thử nghiệm thu:**
-  - Gói tin có `clientRevision` thấp hơn hoặc bằng `revision` hiện có trả về `{ applied: false, stale: true }` mà không ghi đè đáp án mới.
-  - Khi mất mạng hoặc lỗi server, `AutosaveCoordinator` giữ lại `failedWrites` và chặn nộp bài cho tới khi retry thành công.
 
 #### Slice 7: Idempotent Server-Side Submit & Grading (`POST /api/attempts/:id/submit`)
 - **Mục tiêu:** Chấm điểm hoàn toàn trên Cloudflare Worker dựa trên `questions.correct_option_id` trong D1; áp dụng công thức chính xác `incorrect = total - correct - unanswered` và `100 * correct >= threshold * total`; chốt snapshot vào `attempt_results` và khóa `attempts.status = 'submitted'`.
 - **Phụ thuộc:** Slice 6.
-- **Kiểm thử nghiệm thu:**
-  - Gọi `submit` nhiều lần liên tiếp cho cùng `attemptId` trả về cùng một `AttemptResultPayload` mà không tạo bản ghi trùng lặp.
-  - Mọi lệnh `saveResponse` hoặc `toggleFlag` sau khi `submitted` đều bị từ chối.
 
-#### Slice 8: Result Review & Isolated Student History (`GET /api/attempts/:id/result`, `GET /api/attempts/history`)
-- **Mục tiêu:** Hiển thị kết quả chi tiết kèm giải thích tiếng Việt từ snapshot `attempt_results.graded_items_json` (chỉ tốn 1 D1 Row Read) và danh sách lịch sử làm bài cô lập chặt theo `verifiedUser.id`.
+#### Slice 8: Result Review, Isolated Student History & Backup Automation (`GET /api/attempts/:id/result`, `GET /api/attempts/history`)
+- **Mục tiêu:** Hiển thị kết quả chi tiết kèm giải thích tiếng Việt từ snapshot `attempt_results.graded_items_json` (chỉ tốn 1 D1 Row Read), lịch sử làm bài cô lập chặt theo `verifiedUser.id`, và thiết lập script sao lưu định kỳ `wrangler d1 export` + diễn tập khôi phục (Restore Drill).
 - **Phụ thuộc:** Slice 7.
-- **Kiểm thử nghiệm thu:** Sinh viên B truy cập `attemptId` của Sinh viên A nhận `403 Forbidden` (chống IDOR 100%).
 
 ---
 
-### Giai đoạn B.2 — Mở rộng Kiểm tra Tập trung & Vận hành (Slices 9 → 10)
+### Giai đoạn B.2 — Mở rộng Kiểm tra Tập trung, Import `.xlsx` & Vận hành (Slices 9 → 10)
 
-#### Slice 9: Exam Mode (`exam_sessions`)
-- **Mục tiêu:** Hỗ trợ đề kiểm tra theo lịch mở/đóng (`opens_at`, `closes_at`), giới hạn thời gian làm bài (`duration_minutes` + `expires_at`), giới hạn số lượt làm (`max_attempts`) và chính sách công bố đáp án (`after_close`).
-- **Phụ thuộc:** Slice 8.
+#### Slice 9: Exam Mode (`exam_sessions`) & Tùy chọn Import `.xlsx`
+- **Mục tiêu:** Hỗ trợ đề kiểm tra theo lịch mở/đóng (`opens_at`, `closes_at`), giới hạn thời gian làm bài (`duration_minutes` + `expires_at`), giới hạn số lượt làm (`max_attempts`), chính sách công bố đáp án (`after_close`), và bổ sung tiện ích đọc trực tiếp file `.xlsx` nếu giảng viên yêu cầu.
+- **Phụ thuộc:** Slice 8 + Kết quả kiểm thử hiệu năng ở Mục 3 đạt ngưỡng an toàn.
 
 #### Slice 10: Audit Trail UI & Operational Monitoring (`/api/owner/audit-logs`)
 - **Mục tiêu:** Màn hình tra cứu `audit_logs` dành cho Owner, công cụ xuất sao lưu dữ liệu lớp học/kết quả ra CSV/JSON và theo dõi ngưỡng sử dụng quota D1 hàng ngày.
@@ -99,18 +85,69 @@ Mỗi Vertical Slice được thiết kế khép kín từ **Database Schema →
 
 ---
 
-## 3. Chiến lược Kiểm thử & Tiêu chí Phát hành Production (Test Strategy & Release Criteria)
+## 3. Kế hoạch Kiểm thử Hiệu năng & Chịu tải Đồng thời (`Performance Validation Plan`)
 
-### 3.1. Ba Tầng Kiểm thử Bắt buộc
-1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, JWT claim validator) không phụ thuộc mạng.
-2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ ràng buộc khóa ngoại, partial unique index, monotonic revision upsert, idempotent submit và chống IDOR.
-3. **End-to-End Browser Verification (Playwright):** Kiểm thử toàn bộ kịch bản **Test A → Test G** trên giao diện thật và xác minh tab Network không rò rỉ đáp án khi đang làm bài.
+> **Nguyên tắc trung thực kỹ thuật:** Hệ thống **CHƯA được kiểm thử tải thực tế** ở giai đoạn thiết kế Phase B.0.1. Vì Cloudflare D1 xử lý tuần tự các truy vấn trên một single-threaded Durable Object và giới hạn **50 queries/Worker invocation** trên gói Free, chúng tôi **không tuyên bố trước rằng hệ thống đã chịu tải thành công 50–150 người dùng đồng thời**. Mọi đánh giá chịu tải phải dựa trên kết quả chạy kịch bản kiểm thử thực nghiệm dưới đây trong Phase B.1 (trước khi mở cho 10 lớp sinh viên sử dụng).
 
-### 3.2. Checklist Nghiệm thu Trước khi Mở Domain `https://quiz.tdy.io.vn` (Release Gate)
+### 3.1. Bối cảnh Quy mô Kiểm thử
+- Tổng quy mô: **~10 lớp × ~30 sinh viên = ~300 sinh viên**, **1 môn học (~10 bài × ~50 câu = ~500 câu)**.
+- Các mốc đồng thời cần kiểm chứng:
+  - **Mốc 1 — `50 Concurrent Users (50 CCU)`:** Tương ứng ~1,5–2 lớp cùng làm bài trắc nghiệm tại cùng một thời điểm.
+  - **Mốc 2 — `100 Concurrent Users (100 CCU)`:** Tương ứng ~3–4 lớp cùng làm bài đồng thời.
+  - **Mốc 3 — `150 Concurrent Users (150 CCU)`:** Tương ứng ~5 lớp (một nửa tổng số sinh viên toàn khóa) cùng ôn tập/kiểm tra đồng thời.
+
+### 3.2. Ba Kịch bản Kiểm thử Đồng thời Bắt buộc (Workload Scenarios)
+
+1. **Kịch bản P1 — Khởi tạo Đề Đồng thời (`Concurrent Start Attempt Burst`):**
+   - `N` sinh viên (`N ∈ {50, 100, 150}`) cùng gửi `POST /api/attempts/start` cho 1 bài học (rút ngẫu nhiên 10 câu từ 50 câu theo tỷ lệ 3/5/2 và ghi `attempts` + `attempt_items` qua `db.batch`) trong cửa sổ thời gian **5–10 giây**.
+2. **Kịch bản P2 — Autosave Đồng thời Liên tục (`Sustained Concurrent Autosave`):**
+   - `N` sinh viên đang làm bài cùng chọn đáp án với tần suất thực tế (mỗi sinh viên chọn 1 câu sau mỗi **8–15 giây**, có debounce 350ms ở client), tạo luồng `PUT /api/attempts/:id/responses` liên tục trong **5 phút** kèm các đợt burst khi nhiều sinh viên chuyển câu cùng lúc.
+3. **Kịch bản P3 — Nộp bài & Chấm điểm Đồng thời (`Concurrent Submit Burst`):**
+   - `N` sinh viên cùng bấm `POST /api/attempts/:id/submit` trong cửa sổ thời gian **5–10 giây** (kịch bản khắc nghiệt nhất thường gặp khi hết giờ làm bài trên lớp).
+
+### 3.3. Bộ Chỉ số Đo đạc Bắt buộc (Mandatory Metrics Table)
+
+Bảng dưới đây là mẫu thu thập số liệu bắt buộc khi chạy công cụ kiểm thử tải (`k6` hoặc script Node/Bun benchmark) trên môi trường Staging Worker + D1 trong Phase B.1. **Hiện tại tất cả ô kết quả được đánh dấu `PENDING (Chưa chạy)`:**
+
+| Kịch bản | Mốc tải (CCU) | Tổng Worker Requests | D1 `rows_read` | D1 `rows_written` | Queries / Invocation (Max <= 50) | Độ trễ `p50` (ms) | Độ trễ `p95` (ms) | Độ trễ `p99` (ms) | Tỷ lệ lỗi `Error Rate` (%) | Số lỗi `D1 Overloaded / Queue Timeout` | Trạng thái đo thực tế |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **P1: Start Attempt Burst** | 50 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P1: Start Attempt Burst** | 100 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P1: Start Attempt Burst** | 150 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P2: Concurrent Autosave** | 50 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P2: Concurrent Autosave** | 100 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P2: Concurrent Autosave** | 150 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P3: Submit Attempt Burst** | 50 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P3: Submit Attempt Burst** | 100 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+| **P3: Submit Attempt Burst** | 150 CCU | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | *PENDING* | **Chưa chạy (Phase B.1)** |
+
+### 3.4. Ngưỡng Chấp nhận (Pass/Fail Thresholds) & Phương án Xử lý nếu Nghẽn ở 100–150 CCU
+- **Tiêu chí Đạt (Pass Criteria):**
+  - `Error Rate` = **0%** (hoặc 100% lỗi tạm thời được `AutosaveCoordinator` ở client tự động retry thành công với backoff mà không mất bất kỳ câu trả lời nào).
+  - Số lỗi `D1 Overloaded` không hồi phục = **0**.
+  - Số queries trên mỗi Worker invocation <= **10 queries** (an toàn tuyệt đối dưới trần **50 queries/invocation** của gói Free).
+  - Độ trễ `p95` cho `saveResponse` <= **400 ms**; độ trễ `p95` cho `startAttempt` và `submitAttempt` <= **1.200 ms**.
+- **Biện pháp tối ưu nếu phát hiện nghẽn hàng đợi D1 ở mốc 150 CCU:**
+  1. Gộp danh sách `question_ids_json` và `option_orders_json` ngay trên dòng `attempts` để `startAttempt` chỉ cần **1 câu lệnh `INSERT` duy nhất** thay vì chèn 10 dòng `attempt_items`.
+  2. Tăng nhẹ thời gian debounce autosave ở client từ `350ms` lên `600–800ms` kèm exponential backoff jitter khi nhận HTTP `429 / 503`.
+  3. Cache danh mục môn học/bài học và bộ 50 câu hỏi nội bộ của từng bài trong bộ nhớ Worker / Cloudflare Cache API (TTL 60–300 giây) để thao tác `startAttempt` và `submitAttempt` **không phải đọc bảng `questions` từ D1**, giảm >80% tải đọc trên D1 trong giờ cao điểm.
+
+---
+
+## 4. Chiến lược Kiểm thử Chức năng & Tiêu chí Phát hành Production (Release Gate)
+
+### 4.1. Ba Tầng Kiểm thử Bắt buộc
+1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, 10-claim JWT validator) không phụ thuộc mạng.
+2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ ràng buộc khóa ngoại, partial unique index, one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
+3. **End-to-End Browser Verification (Playwright) & Load Test (50/100/150 CCU):** Kiểm thử toàn bộ kịch bản **Test A → Test G** trên giao diện thật, kiểm tra Restore Drill từ file backup `.sql`, và ghi nhận số liệu thực tế vào bảng Mục 3.3.
+
+### 4.2. Checklist Nghiệm thu Trước khi Mở Domain `https://quiz.tdy.io.vn` (Release Gate)
 - [ ] `bun run lint`, `bun run test`, `bun run build` đạt 100% trên CI.
 - [ ] Demo Mode (`VITE_APP_MODE=demo`) vẫn hoạt động độc lập, không bị ảnh hưởng bởi mã nguồn Production.
-- [ ] Đăng nhập Google qua Firebase Auth chỉ chấp nhận token hợp lệ có `email_verified === true`.
+- [ ] Xác minh Firebase ID Token kiểm tra đủ 10 claims (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, `firebase.sign_in_provider`).
+- [ ] One-Time Owner Bootstrap chỉ chạy đúng 1 lần khi chưa có `system_settings('owner_bootstrapped')`, không tự cấp lại quyền sau khi đã thu hồi.
+- [ ] Bảng `audit_logs` thực thi nghiêm ngặt append-only ở cả API lẫn SQLite Trigger.
 - [ ] Kiểm tra bảo mật Network payload: `POST /api/attempts/start` và `GET /api/attempts/:id` tuyệt đối không chứa `correctOptionId` hay `explanation`.
-- [ ] Kiểm tra IDOR: User A không thể đọc/sửa/nộp `attemptId` của User B.
-- [ ] Kiểm tra D1 `EXPLAIN QUERY PLAN` cho các truy vấn chính: 100% sử dụng Index, không có full-table scan.
-- [ ] Cài đặt Custom Domain `quiz.tdy.io.vn` trên Cloudflare Workers với HTTPS bắt buộc và CORS giới hạn đúng origin.
+- [ ] Kiểm tra D1 `EXPLAIN QUERY PLAN` cho mọi truy vấn: 100% sử dụng Index, số queries/invocation << 50.
+- [ ] Hoàn thành diễn tập `wrangler d1 export` và Restore Drill trên môi trường staging.
+- [ ] Hoàn thành chạy Load Test ở 3 mốc 50 / 100 / 150 CCU và điền kết quả đo thực tế vào báo cáo nghiệm thu.

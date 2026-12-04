@@ -1,59 +1,82 @@
-# Đề xuất Mô hình Dữ liệu Quan hệ Production (`DATA_MODEL_PROPOSAL`)
+# Đề xuất Mô hình Dữ liệu Quan hệ & Chiến lược Sao lưu Production (`DATA_MODEL_PROPOSAL`)
 
-**Dự án:** TdyQuiz — Phase B.0 Logical Database Schema  
-**Ngày lập báo cáo:** `2026-12-04`  
-**Phạm vi:** Thiết kế ở mức **Logical Relational Schema** (tương thích hoàn toàn với cả Cloudflare D1 / SQLite và PostgreSQL; **chưa viết file SQL migration** trong Phase B.0).
+**Dự án:** TdyQuiz — Phase B.0.1 Logical Database Schema & Backup Strategy  
+**Ngày cập nhật:** `2026-12-04`  
+**Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
+**Phạm vi:** Thiết kế ở mức **Logical Relational Schema** (tương thích hoàn toàn với cả Cloudflare D1 / SQLite và PostgreSQL; **chưa viết file SQL migration** trong Phase B.0.1).
 
 ---
 
 ## 1. Nguyên tắc Tinh gọn & Lựa chọn Bảng (Table Selection Rationale)
 
-Theo yêu cầu mục 10, chúng tôi rà soát toàn bộ 24 nhóm bảng ứng viên và chỉ giữ lại **17 bảng thực sự cần thiết** cho nghiệp vụ Production MVP + mở rộng Exam Mode, đồng thời loại bỏ hoặc hợp nhất các bảng dư thừa để tránh over-engineering và giảm số dòng đọc (`Rows Read`) trên Free-tier:
+Chúng tôi rà soát toàn bộ các nhóm bảng ứng viên và chốt **19 bảng thực sự cần thiết** (bao gồm bảng trạng thái hệ thống `system_settings` phục vụ cơ chế **One-Time Owner Bootstrap**) cho nghiệp vụ Production MVP + mở rộng Exam Mode:
 
 | Nhóm bảng xem xét | Quyết định trong Logical Schema | Lý do kỹ thuật |
 |---|---|---|
-| `app_users`, `user_identities` | **Giữ cả 2** | Tách biệt hoàn toàn `app_users.id` (UUID nội bộ của TdyQuiz) khỏi `firebase_uid` (external identity). Nếu một người dùng cần liên kết lại provider hoặc đổi hệ thống Auth trong tương lai, khóa ngoại ở toàn bộ bảng bài làm vẫn giữ nguyên. |
-| `teacher_profiles` | **Không tách bảng riêng** | Thông tin hiển thị của giảng viên (`display_name`, `department_note`) đặt ngay trên `app_users` để tránh một phép `JOIN` thừa trên mỗi truy vấn. |
-| `classes`, `class_memberships`, `email_allowlist`, `access_requests` | **Giữ cả 4** | Phân tách rõ: Lớp học (`classes`), Danh sách email duyệt trước theo lớp (`email_allowlist`), Thành viên chính thức N-N (`class_memberships`), và Yêu cầu xin vào lớp (`access_requests`). |
-| `courses`, `chapters`, `lessons`, `topics`, `course_classes` | **Giữ cả 5** | Giữ đúng phân cấp học tập 4 tầng đã kiểm chứng ở Demo MVP và thêm bảng nối `course_classes` (quyền truy cập khóa học theo lớp). *(Bảng `enrollments` riêng không cần thiết vì quyền học được suy ra trực tiếp từ `class_memberships` ⋈ `course_classes`).* |
-| `questions`, `question_options` | **Giữ cả 2** | Tách `question_options` thành bảng con chuẩn hóa hoặc cột JSON có kiểm soát kèm cột `version` và `status` (`draft \| published \| archived`) ngay trên `questions`. |
-| `question_versions`, `question_tags` | **Hợp nhất / Trì hoãn** | Thay vì tạo bảng `question_versions` riêng làm tăng gấp đôi số dòng đọc khi sinh đề, dùng cột `questions.version` + lưu **snapshot câu hỏi/đáp án đã chấm** trong `attempt_results`. Điều này vừa giữ nguyên kết quả lịch sử bất biến vừa tiết kiệm 50% D1 Rows Read. |
-| `quiz_definitions`, `quiz_rules`, `exam_sessions` | **Hợp nhất thành `quiz_configs` (trên `topics`) + `exam_sessions` (Phase B.2)** | Trong Practice Mode, cấu hình mặc định (`question_count`, `easy_ratio`, `medium_ratio`, `hard_ratio`, `pass_threshold_percent`) gắn trực tiếp trên `topics`. Bảng `exam_sessions` được thiết kế sẵn cho Phase B.2 (Exam Mode). |
+| `system_settings` | **Bổ sung (Mới trong B.0.1)** | Lưu trạng thái hệ thống cấp toàn cục, đặc biệt là khóa đánh dấu `key = 'owner_bootstrapped'` để bảo đảm cơ chế khởi tạo Owner chỉ chạy đúng 1 lần duy nhất và không bao giờ tự động cấp lại quyền sau khi đã thu hồi. |
+| `app_users`, `user_identities` | **Giữ cả 2** | Tách biệt hoàn toàn `app_users.id` (UUID nội bộ của TdyQuiz) khỏi `firebase_uid` (external identity). |
+| `teacher_profiles` | **Không tách bảng riêng** | Thông tin hiển thị của giảng viên (`display_name`) đặt ngay trên `app_users` để tránh một phép `JOIN` thừa. |
+| `classes`, `class_memberships`, `email_allowlist`, `access_requests` | **Giữ cả 4** | Phân tách rõ: Lớp học (`classes`, ~10 lớp trong MVP), Danh sách email duyệt trước theo lớp (`email_allowlist`), Thành viên chính thức N-N (`class_memberships`, ~30 SV/lớp), và Yêu cầu xin vào lớp (`access_requests`). |
+| `courses`, `chapters`, `lessons`, `topics`, `course_classes` | **Giữ cả 5** | Giữ đúng phân cấp học tập 4 tầng (1 môn học → các chương → ~10 bài/chủ đề) và bảng nối `course_classes` (quyền truy cập môn học theo lớp). |
+| `questions`, `question_options` | **Giữ cả 2** | Quản lý ~500 câu hỏi trắc nghiệm (~50 câu/bài) kèm cột `version` và `status` (`draft \| published \| archived`). Hỗ trợ nhập hàng loạt qua **CSV/JSON** trong Phase B.1 (`DEC-04`). |
+| `question_versions`, `question_tags` | **Hợp nhất / Trì hoãn** | Dùng cột `questions.version` + lưu **snapshot câu hỏi/đáp án đã chấm** trong `attempt_results.graded_items_json`. Vừa giữ nguyên kết quả lịch sử bất biến vừa tiết kiệm 50% D1 Rows Read. |
+| `quiz_definitions`, `quiz_rules`, `exam_sessions` | **Hợp nhất cấu hình Practice vào `topics` + giữ `exam_sessions` (Phase B.2)** | Trong Practice Mode, cấu hình mặc định (`default_question_count`, tỷ lệ `30/50/20`, `pass_threshold_percent = 80`) gắn trực tiếp trên `topics`. Bảng `exam_sessions` thiết kế sẵn cho Phase B.2. |
 | `attempts`, `attempt_items`, `attempt_responses`, `attempt_results` | **Giữ cả 4** | Đảm bảo cố định thứ tự câu hỏi/đáp án (`attempt_items`), autosave đơn điệu (`attempt_responses`) và kết quả chấm điểm idempotent (`attempt_results`). |
-| `audit_logs` | **Giữ** | Lưu vết bắt buộc cho mọi thao tác quản trị và phân quyền. |
+| `audit_logs` | **Giữ (Append-Only)** | Lưu vết bắt buộc cho mọi thao tác quản trị và phân quyền, có trigger chặn `UPDATE`/`DELETE`. |
 
 ---
 
 ## 2. Sơ đồ Quan hệ Thực thể (Entity-Relationship Overview)
 
 ```text
+[system_settings] (key = 'owner_bootstrapped' -> One-Time Atomic Bootstrap Guard)
+
 [app_users] 1 ──── N [user_identities] (firebase_uid, provider='google.com')
      │
-     ├──── N [class_memberships] N ──── 1 [classes]
+     ├──── N [class_memberships] N ──── 1 [classes (~10 lớp)]
      │                                        │
      │                                        ├──── N [email_allowlist] (UNIQUE email + class_id)
      │                                        ├──── N [access_requests]
-     │                                        └──── N [course_classes] N ──── 1 [courses]
+     │                                        └──── N [course_classes] N ──── 1 [courses (1 môn học)]
      │                                                                              │
-     │                                                                        1 [chapters]
+     │                                                                        N [chapters]
      │                                                                              │
-     │                                                                        1 [lessons]
+     │                                                                        N [lessons]
      │                                                                              │
-     │                                                                        1 [topics]
+     │                                                                        N [topics (~10 bài)]
      │                                                                              │
-     │                                                                        N [questions]
+     │                                                                        N [questions (~50 câu/bài)]
      │                                                                              │
      │                                                                        N [question_options]
      │
-     └──── N [attempts] 1 ──── N [attempt_items] (question_order, option_order_json)
+     └──── N [attempts] 1 ──── N [attempt_items] (display_order, option_order_json)
                  │
                  ├──── N [attempt_responses] (PK: attempt_id + question_id, monotonic revision)
-                 └──── 1 [attempt_results]   (1-1 idempotent result + graded_items_snapshot_json)
+                 └──── 1 [attempt_results]   (1-1 idempotent result + graded_items_json snapshot)
 ```
 
 ---
 
 ## 3. Đặc tả Chi tiết Từng Bảng (Logical Schema Specification)
+
+### 3.0. Nhóm Cấu hình & Trạng thái Khởi tạo Hệ thống (`System State`)
+
+#### Bảng 0: `system_settings`
+Lưu các cờ trạng thái hệ thống toàn cục, đặc biệt phục vụ **One-Time Owner Bootstrap**.
+- **Primary Key:** `key` (`TEXT`, ví dụ `'owner_bootstrapped'`)
+- **Columns:**
+  - `value_json` (`TEXT NOT NULL`) — Ví dụ: `'{"bootstrapped":true,"user_id":"...","email":"...","bootstrapped_at":"..."}'`.
+  - `updated_at` (`TIMESTAMP / TEXT NOT NULL`)
+- **Quy tắc One-Time Atomic Bootstrap:**
+  - Khi người dùng đăng nhập có `email_verified === true` và `normalizeEmail(token.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`:
+  - Kiểm tra `SELECT key FROM system_settings WHERE key = 'owner_bootstrapped'` VÀ `SELECT COUNT(*) FROM app_users WHERE system_role = 'owner'`.
+  - Chỉ khi cả hai đều rỗng/bằng 0, Worker mới chạy `db.batch([...])` gồm:
+    1. `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('owner_bootstrapped', ?1, ?2)` (nếu khóa `'owner_bootstrapped'` đã tồn tại, câu lệnh này lỗi khóa chính và rollback toàn bộ batch).
+    2. Cập nhật `app_users.system_role = 'owner'`, `account_status = 'active'`.
+    3. Ghi `INSERT INTO audit_logs (...)` với `action = 'OWNER_BOOTSTRAPPED'`.
+  - Một khi dòng `key = 'owner_bootstrapped'` đã tồn tại, cơ chế tự động bootstrap không bao giờ kích hoạt lại nữa, kể cả khi quyền Owner của tài khoản ban đầu bị thu hồi về sau.
+
+---
 
 ### 3.1. Nhóm Định danh & Người dùng (`Identity & Users`)
 
@@ -66,6 +89,7 @@ Hồ sơ người dùng nội bộ của TdyQuiz.
   - `student_code` (`TEXT NULL`) — Mã sinh viên (ví dụ `YK24001`).
   - `system_role` (`TEXT NOT NULL`) — Enum: `'owner' | 'teacher' | 'student'` (mặc định `'student'`).
   - `account_status` (`TEXT NOT NULL`) — Enum: `'pending' | 'active' | 'blocked'` (mặc định `'pending'`).
+  - `min_valid_auth_time` (`INTEGER NULL`) — UNIX timestamp giây tùy chọn để buộc vô hiệu hóa mọi JWT có `auth_time < min_valid_auth_time`.
   - `created_at` (`TIMESTAMP / TEXT NOT NULL`)
   - `updated_at` (`TIMESTAMP / TEXT NOT NULL`)
   - `last_login_at` (`TIMESTAMP / TEXT NULL`)
@@ -73,7 +97,7 @@ Hồ sơ người dùng nội bộ của TdyQuiz.
   - `UQ_app_users_email UNIQUE (email)`
 - **Indexes:**
   - `IDX_app_users_role_status (system_role, account_status)`
-- **Delete / Archive Policy:** **Không bao giờ HARD DELETE** bản ghi `app_users` đã có bài làm; sử dụng `account_status = 'blocked'` để thu hồi quyền.
+- **Delete / Archive Policy:** **Không bao giờ HARD DELETE** bản ghi `app_users` đã có bài làm; sử dụng `account_status = 'blocked'` để thu hồi quyền tức thời.
 
 #### Bảng 2: `user_identities`
 Ánh xạ giữa tài khoản Firebase Authentication và `app_users`.
@@ -95,7 +119,7 @@ Hồ sơ người dùng nội bộ của TdyQuiz.
 ### 3.2. Nhóm Lớp học, Accept List & Yêu cầu Truy cập (`Classes & Authorization`)
 
 #### Bảng 3: `classes`
-Danh sách lớp học / lớp học phần.
+Danh sách lớp học / lớp học phần (~10 lớp trong MVP).
 - **Primary Key:** `id` (`UUID / TEXT`, ví dụ `'cls-yk24a'`)
 - **Foreign Keys:**
   - `owner_teacher_id` → `app_users(id)` (`ON DELETE RESTRICT`)
@@ -173,12 +197,13 @@ Yêu cầu xin quyền truy cập lớp học của sinh viên chưa có trong A
 ### 3.3. Nhóm Nội dung Học tập & Ngân hàng Câu hỏi (`Catalog & Question Bank`)
 
 #### Bảng 7: `courses`
+Danh mục môn học (1 môn học trong MVP).
 - **Primary Key:** `id` (`UUID / TEXT`)
 - **Foreign Keys:** `created_by_user_id` → `app_users(id)`
 - **Columns:** `code` (`UNIQUE`), `title`, `description`, `instructor_name`, `is_published` (`BOOLEAN`), `created_at`, `updated_at`.
 
 #### Bảng 8: `course_classes`
-Phân quyền lớp nào được học khóa học nào (`N-N`).
+Phân quyền lớp nào được học môn học nào (`N-N`).
 - **Primary Key:** `(course_id, class_id)`
 - **Foreign Keys:**
   - `course_id` → `courses(id)` (`ON DELETE CASCADE`)
@@ -198,7 +223,7 @@ Phân quyền lớp nào được học khóa học nào (`N-N`).
 - **Indexes:** `IDX_lessons_chapter_order (chapter_id, sort_order)`
 
 #### Bảng 11: `topics`
-Chủ đề luyện tập kèm cấu hình Practice mặc định.
+Chủ đề / Bài luyện tập (~10 bài trong MVP) kèm cấu hình Practice mặc định.
 - **Primary Key:** `id` (`UUID / TEXT`)
 - **Foreign Keys:**
   - `course_id` → `courses(id)` (`ON DELETE CASCADE`)
@@ -217,7 +242,7 @@ Chủ đề luyện tập kèm cấu hình Practice mặc định.
   - `is_published` (`BOOLEAN / INTEGER NOT NULL DEFAULT 1`)
 - **Indexes:** `IDX_topics_course_lesson (course_id, lesson_id, sort_order)`
 
-#### Bảng 12: `questions` (Dữ liệu nhạy cảm — Chỉ Server & Teacher được đọc đáp án)
+#### Bảng 12: `questions` (Dữ liệu nhạy cảm — ~50 câu/bài, tổng ~500 câu trong MVP)
 - **Primary Key:** `id` (`UUID / TEXT`)
 - **Foreign Keys:**
   - `topic_id` → `topics(id)` (`ON DELETE RESTRICT`)
@@ -225,13 +250,14 @@ Chủ đề luyện tập kèm cấu hình Practice mặc định.
 - **Columns:**
   - `difficulty` (`TEXT NOT NULL`) — Enum: `'easy' | 'medium' | 'hard'`.
   - `stem` (`TEXT NOT NULL`) — Nội dung câu hỏi.
-  - `correct_option_id` (`TEXT NOT NULL`) — ID phương án đúng (ví dụ `'a'`, `'b'`, `'c'`, `'d'`). **Tuyệt đối không trả về cho Student khi đang làm bài.**
+  - `correct_option_id` (`TEXT NOT NULL`) — ID phương án đúng (`'a' | 'b' | 'c' | 'd'`). **Tuyệt đối không trả về cho Student khi đang làm bài.**
   - `explanation` (`TEXT NOT NULL`) — Giải thích chi tiết tiếng Việt. **Tuyệt đối không trả về cho Student khi đang làm bài.**
   - `status` (`TEXT NOT NULL DEFAULT 'published'`) — Enum: `'draft' | 'published' | 'archived'`.
   - `version` (`INTEGER NOT NULL DEFAULT 1`) — Tăng lên khi giảng viên sửa nội dung/đáp án.
+  - `external_code` (`TEXT NULL`) — Mã câu hỏi tùy chọn khi giảng viên import từ **CSV / JSON** (`DEC-04`).
   - `created_at`, `updated_at`
 - **Indexes:**
-  - `IDX_questions_topic_status_diff (topic_id, status, difficulty)` — Tối ưu hóa truy vấn đếm số câu theo độ khó và rút ngẫu nhiên câu hỏi mà không phải quét toàn bảng.
+  - `IDX_questions_topic_status_diff (topic_id, status, difficulty)` — Tối ưu hóa truy vấn đếm số câu theo độ khó và rút ngẫu nhiên từ ~50 câu của bài mà không phải quét toàn bảng 500 câu.
 
 #### Bảng 13: `question_options`
 Các lựa chọn trả lời của một câu hỏi.
@@ -272,11 +298,10 @@ Phiên làm bài của sinh viên.
 - **Indexes & Constraints:**
   - `IDX_attempts_user_topic_status (user_id, topic_id, status)`
   - `IDX_attempts_user_started (user_id, started_at DESC)`
-  - *Partial Unique Index (cả SQLite/D1 và PostgreSQL đều hỗ trợ):*
+  - *Partial Unique Index:*
     `CREATE UNIQUE INDEX UQ_attempts_active_practice ON attempts(user_id, topic_id) WHERE status = 'in_progress' AND mode = 'practice';`
-    *(Đảm bảo ở cấp độ Database mỗi sinh viên chỉ có tối đa 1 bài Practice đang làm dở trên mỗi chủ đề).*
 
-#### Bảng 16: `attempt_items` (hoặc lưu kết hợp trên `attempts` + `attempt_responses`)
+#### Bảng 16: `attempt_items`
 Lưu thứ tự câu hỏi cố định, thứ tự phương án cố định và trạng thái đánh dấu xem lại của từng câu trong một bài làm.
 - **Primary Key:** `(attempt_id, question_id)`
 - **Foreign Keys:**
@@ -299,7 +324,7 @@ Lưu lựa chọn autosave với revision tăng đơn điệu.
   - `selected_option_id` (`TEXT NULL`)
   - `revision` (`INTEGER NOT NULL CHECK (revision >= 1)`)
   - `saved_at` (`TIMESTAMP / TEXT NOT NULL`)
-- **Cơ chế Atomic Monotonic Upsert (Hỗ trợ trên cả D1 SQLite và PostgreSQL):**
+- **Cơ chế Atomic Monotonic Upsert:**
   ```sql
   INSERT INTO attempt_responses (attempt_id, question_id, selected_option_id, revision, saved_at)
   VALUES (?1, ?2, ?3, ?4, ?5)
@@ -325,7 +350,7 @@ Kết quả chấm điểm đã chốt bất biến (1-1 với `attempts` đã n
   - `score_percent` (`INTEGER NOT NULL`)
   - `pass_threshold_percent` (`INTEGER NOT NULL`)
   - `passed` (`BOOLEAN / INTEGER NOT NULL`)
-  - `graded_items_json` (`TEXT NOT NULL`) — Snapshot đầy đủ `GradedQuestionItem[]` tại thời điểm nộp bài để đảm bảo xem lại kết quả chỉ tốn **1 dòng đọc duy nhất (1 Row Read)** và không bao giờ bị sai lệch nếu sau này giảng viên sửa câu hỏi.
+  - `graded_items_json` (`TEXT NOT NULL`) — Snapshot đầy đủ `GradedQuestionItem[]` tại thời điểm nộp bài.
   - `submitted_at` (`TIMESTAMP / TEXT NOT NULL`)
 - **Domain Check Constraint:**
   - `CHECK (correct_count + incorrect_count + unanswered_count = total_questions)`
@@ -335,7 +360,7 @@ Kết quả chấm điểm đã chốt bất biến (1-1 với `attempts` đã n
 
 ---
 
-### 3.5. Nhóm Kiểm toán Hệ thống (`Audit Trail`)
+### 3.5. Nhóm Kiểm toán Hệ thống (`Append-Only Audit Trail`)
 
 #### Bảng 19: `audit_logs`
 - **Primary Key:** `id` (`UUID / TEXT`)
@@ -343,12 +368,59 @@ Kết quả chấm điểm đã chốt bất biến (1-1 với `attempts` đã n
   - `actor_user_id` → `app_users(id)` (`ON DELETE SET NULL`)
 - **Columns:**
   - `actor_email` (`TEXT NOT NULL`)
-  - `action` (`TEXT NOT NULL`) — Ví dụ: `'OWNER_BOOTSTRAPPED'`, `'ALLOWLIST_ADDED'`, `'ALLOWLIST_BULK_ADDED'`, `'ALLOWLIST_STATUS_CHANGED'`, `'ACCESS_REQUEST_APPROVED'`, `'ACCESS_REQUEST_REJECTED'`, `'USER_ROLE_CHANGED'`, `'QUESTION_CREATED'`, `'QUESTION_ARCHIVED'`.
-  - `target_type` (`TEXT NOT NULL`) — `'user' | 'allowlist' | 'access_request' | 'class' | 'question'`.
+  - `action` (`TEXT NOT NULL`) — Ví dụ: `'OWNER_BOOTSTRAPPED'`, `'ALLOWLIST_ADDED'`, `'ALLOWLIST_BULK_ADDED'`, `'ALLOWLIST_STATUS_CHANGED'`, `'ACCESS_REQUEST_APPROVED'`, `'ACCESS_REQUEST_REJECTED'`, `'USER_ROLE_CHANGED'`, `'QUESTION_CREATED'`, `'QUESTION_IMPORTED_CSV_JSON'`, `'QUESTION_ARCHIVED'`.
+  - `target_type` (`TEXT NOT NULL`) — `'system' | 'user' | 'allowlist' | 'access_request' | 'class' | 'question'`.
   - `target_id` (`TEXT NOT NULL`)
   - `metadata_json` (`TEXT NULL`)
   - `created_at` (`TIMESTAMP / TEXT NOT NULL`)
 - **Indexes:**
   - `IDX_audit_logs_created (created_at DESC)`
   - `IDX_audit_logs_actor (actor_user_id, created_at DESC)`
-- **Delete Policy:** **Append-only** (không cho phép sửa hoặc xóa qua ứng dụng).
+- **Cơ chế Bảo vệ Append-Only (API + Database Triggers):**
+  - **Tầng API / Repository:** Chỉ tồn tại hàm `insertAuditLog` và `listAuditLogs`; không cung cấp bất kỳ phương thức cập nhật hay xóa nào.
+  - **Tầng Database (SQLite Triggers):**
+    - `CREATE TRIGGER trg_audit_logs_no_update BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;`
+    - `CREATE TRIGGER trg_audit_logs_no_delete BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;`
+
+---
+
+## 4. Chiến lược Sao lưu & Phục hồi Dữ liệu (`Backup & Disaster Recovery Strategy`)
+
+### 4.1. Phân biệt Rõ D1 Time Travel với Bản Sao lưu Dài hạn (Long-Term Backup)
+
+| Tiêu chí | Cloudflare D1 Time Travel (Có sẵn trên Free Plan) | Bản sao lưu `.sql` Dài hạn & Độc lập (Off-site Backup) |
+|---|---|---|
+| **Bản chất** | Tính năng Point-in-Time Recovery (PITR) tự động ở tầng lưu trữ của Cloudflare D1. | File SQL dump hoàn chỉnh (schema + dữ liệu) được xuất ra ngoài hạ tầng D1. |
+| **Thời gian lưu giữ** | **Chỉ 7 ngày gần nhất** trên gói Workers Free (30 ngày trên gói Paid). | Lưu giữ dài hạn theo học kỳ / năm học (ví dụ: 4 bản tuần + bản chốt mỗi đợt kiểm tra + bản cuối học kỳ). |
+| **Phạm vi bảo vệ** | Khôi phục nhanh khi giảng viên/quản trị viên thao tác nhầm hoặc migration lỗi được phát hiện **trong vòng 7 ngày**. | Bảo vệ dữ liệu khi sự cố phát hiện **sau hơn 7 ngày**, khi cần tra cứu lịch sử học kỳ cũ, hoặc khi xảy ra sự cố ở cấp tài khoản Cloudflare. |
+| **Nơi lưu trữ** | Nằm ngay bên trong dịch vụ Cloudflare D1. | Lưu trữ độc lập ngoài D1 (GitHub Private Repository Artifact được mã hóa, Google Drive của bộ môn, hoặc máy cục bộ của Owner). |
+
+### 4.2. Chính sách Export Định kỳ & Lưu Bản sao Độc lập
+1. **Công cụ Export Chính thức:** Sử dụng lệnh CLI chính thức của Cloudflare Wrangler:
+   `wrangler d1 export <DB_NAME> --remote --output=backups/tdyquiz-backup-YYYY-MM-DD.sql`
+2. **Lịch trình Tự động & Thủ công:**
+   - **Định kỳ hàng tuần (Automated Weekly Export):** Chạy GitHub Actions workflow theo lịch `cron` (ví dụ Chủ nhật hàng tuần lúc 02:00 sáng giờ Việt Nam) gọi `wrangler d1 export`, nén `.sql.gz`, mã hóa bằng khóa bí mật (`gpg --symmetric`) và tải lên kho lưu trữ độc lập.
+   - **Trước mỗi đợt thay đổi lớn (Pre-Migration / Pre-Exam Snapshot):** Chạy export bắt buộc ngay trước khi áp dụng schema migration mới hoặc ngay sau khi kết thúc một đợt kiểm tra của 10 lớp.
+3. **Quy tắc Lưu giữ Độc lập (3-2-1 Retention Rule thu gọn cho MVP):**
+   - Giữ tối thiểu **4 bản sao lưu tuần gần nhất**, **3 bản sao lưu tháng gần nhất** và **bản chốt kết thúc mỗi học kỳ** tại ít nhất 2 nơi độc lập với Cloudflare D1 (ví dụ: GitHub Actions Artifact/Release riêng tư + Google Drive của Owner).
+
+### 4.3. Quy trình Phục hồi (Recovery Runbook)
+- **Tình huống A — Sự cố dữ liệu mới xảy ra trong vòng < 7 ngày (Ví dụ xóa nhầm danh sách lớp):**
+  1. Tạm bật chế độ bảo trì trên Worker (hoặc kiểm tra bookmark thời điểm trước sự cố bằng `wrangler d1 time-travel info <DB_NAME> --timestamp="..."`).
+  2. Xuất một bản dump hiện tại ra file `.sql` để giữ lại dữ liệu phát sinh sau thời điểm sự cố nếu cần đối chiếu.
+  3. Thực thi khôi phục tức thời: `wrangler d1 time-travel restore <DB_NAME> --timestamp="<ISO_TIMESTAMP>"`.
+- **Tình huống B — Khôi phục từ bản sao lưu `.sql` dài hạn (> 7 ngày hoặc tạo mới trên môi trường khác):**
+  1. Giải mã và giải nén file `tdyquiz-backup-YYYY-MM-DD.sql.gz`.
+  2. Khởi tạo một D1 database mới (hoặc làm sạch database đích): `wrangler d1 create tdyquiz-prod-recovery`.
+  3. Nhập toàn bộ schema và dữ liệu: `wrangler d1 execute tdyquiz-prod-recovery --remote --file=tdyquiz-backup-YYYY-MM-DD.sql`.
+  4. Kiểm tra tính toàn vẹn rồi trỏ `database_id` trong `wrangler.jsonc` sang database vừa khôi phục.
+
+### 4.4. Quy trình Kiểm thử Phục hồi Định kỳ (Restore Testing Drill)
+Một bản sao lưu chưa từng được kiểm thử khôi phục thì chưa được coi là bản sao lưu tin cậy. Định kỳ **tối thiểu 1 lần trước khi bắt đầu học kỳ** (và sau lần deploy Production đầu tiên):
+1. Lấy file backup `.sql` mới nhất từ kho lưu trữ độc lập.
+2. Import vào một instance D1 local/staging hoàn toàn trống:
+   `wrangler d1 execute tdyquiz-staging --local --file=latest-backup.sql`
+3. Chạy script kiểm tra đối soát tự động:
+   - Kiểm tra số lượng môn học (`1`), số lượng bài học (`~10`), số lượng câu hỏi (`~500`), số lượng lớp (`~10`), số lượng sinh viên (`~300`).
+   - Kiểm tra bất biến trên `attempt_results`: `SELECT COUNT(*) FROM attempt_results WHERE correct_count + incorrect_count + unanswered_count != total_questions` phải bằng `0`.
+   - Kiểm tra marker `'owner_bootstrapped'` trong `system_settings` và trigger append-only trên `audit_logs` vẫn hoạt động.

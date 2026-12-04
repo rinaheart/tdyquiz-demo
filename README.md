@@ -86,11 +86,12 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 - [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — Mô hình dữ liệu domain và khóa LocalStorage.
 - [`docs/DEMO_QA_REPORT.md`](docs/DEMO_QA_REPORT.md) — Báo cáo kiểm toán, ổn định hóa & nghiệm thu Phase A.1.
 
-### Tài liệu Nghiên cứu & Thiết kế Kiến trúc Production (Giai đoạn B.0)
-- [`docs/PRODUCTION_REQUIREMENTS.md`](docs/PRODUCTION_REQUIREMENTS.md) — Kiểm toán repository hiện tại, yêu cầu nghiệp vụ Production và các quyết định cần chốt.
-- [`docs/ARCHITECTURE_OPTIONS.md`](docs/ARCHITECTURE_OPTIONS.md) — Phân tích tích hợp Firebase Auth Spark và so sánh 3 phương án kiến trúc Backend/Database.
-- [`docs/PRODUCTION_SECURITY_MODEL.md`](docs/PRODUCTION_SECURITY_MODEL.md) — Sơ đồ ranh giới tin cậy, 12 nguyên tắc bảo mật bắt buộc và mô hình mối đe dọa STRIDE.
-- [`docs/DATA_MODEL_PROPOSAL.md`](docs/DATA_MODEL_PROPOSAL.md) — Thiết kế Logical Relational Schema (19 bảng, khóa, ràng buộc, chỉ mục và cơ chế monotonic upsert).
-- [`docs/ARCHITECTURE_DECISION_RECORD.md`](docs/ARCHITECTURE_DECISION_RECORD.md) — Hồ sơ quyết định kiến trúc (`ADR-001`) và trả lời trực tiếp 7 câu hỏi quyết định.
-- [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode và lộ trình 10 Vertical Slices.
-- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải 500 sinh viên/ngày.
+### Tài liệu Nghiên cứu, Rà soát & Thiết kế Kiến trúc Production (Giai đoạn B.0 & B.0.1)
+- [`docs/PHASE_B0_1_REVIEW_REPORT.md`](docs/PHASE_B0_1_REVIEW_REPORT.md) — Báo cáo rà soát & chuẩn hóa kiến trúc Phase B.0.1 (các sai lệch đã sửa, nguồn xác minh chính thức, quyết định chờ duyệt và đánh giá điều kiện lên Phase B.1).
+- [`docs/PRODUCTION_REQUIREMENTS.md`](docs/PRODUCTION_REQUIREMENTS.md) — Kiểm toán repository hiện tại, yêu cầu nghiệp vụ Production (quy mô MVP: 1 môn học, ~10 bài × ~50 câu = ~500 câu, ~10 lớp × ~30 SV = ~300 SV) và các quyết định cần chốt.
+- [`docs/ARCHITECTURE_OPTIONS.md`](docs/ARCHITECTURE_OPTIONS.md) — Phân tích tích hợp Firebase Auth Spark (phân biệt rõ Standard Spark vs Identity Platform Spark 3.000 DAU vs Blaze 50.000 MAU) và so sánh 3 phương án Backend/Database.
+- [`docs/PRODUCTION_SECURITY_MODEL.md`](docs/PRODUCTION_SECURITY_MODEL.md) — Sơ đồ ranh giới tin cậy, kiểm tra đủ 10 claims JWT (gồm `auth_time`), cơ chế One-Time Owner Bootstrap, append-only `audit_logs`, và rà soát HSTS/CSP.
+- [`docs/DATA_MODEL_PROPOSAL.md`](docs/DATA_MODEL_PROPOSAL.md) — Thiết kế Logical Relational Schema (19 bảng gồm `system_settings`), cơ chế monotonic upsert và chiến lược Sao lưu & Phục hồi 2 tầng (D1 Time Travel 7 ngày + Export `.sql` dài hạn).
+- [`docs/ARCHITECTURE_DECISION_RECORD.md`](docs/ARCHITECTURE_DECISION_RECORD.md) — Hồ sơ quyết định kiến trúc (`ADR-001`) đã chuẩn hóa và trả lời trực tiếp 7 câu hỏi quyết định.
+- [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode, lộ trình 10 Vertical Slices và **Kế hoạch Kiểm thử Hiệu năng (50 / 100 / 150 concurrent users)**.
+- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải cho quy mô ~300 sinh viên.
