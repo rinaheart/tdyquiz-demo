@@ -29,3 +29,6 @@ jobs:
 
       - name: Production build
         run: bun run build
+
+      - name: Worker local smoke test
+        run: bun run smoke:worker
