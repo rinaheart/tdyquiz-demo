@@ -19,7 +19,11 @@ import {
   orderQuestionOptions,
   toStudentQuestionPayload,
 } from '../../src/utils/quiz';
-import { applyResponseRevision, gradeAttempt } from '../../src/utils/scoring';
+import {
+  applyResponseRevision,
+  gradeAttempt,
+  isPassingScore,
+} from '../../src/utils/scoring';
 
 function createSeededRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -153,7 +157,41 @@ test('6 & 7. generateAttemptBlueprint produces unique questions, deterministic o
   assert.deepEqual(counts, { easy: 3, medium: 5, hard: 2 });
 });
 
-test('8. applyResponseRevision enforces monotonic revision so stale updates never overwrite newer ones', () => {
+test('8. applyResponseRevision enforces monotonic positive integer revision', () => {
+  assert.throws(
+    () =>
+      applyResponseRevision(undefined, {
+        attemptId: 'att-1',
+        questionId: 'q-1',
+        selectedOptionId: 'a',
+        clientRevision: 0,
+        savedAt: '2026-12-03T10:00:00.000Z',
+      }),
+    /nguyên dương/
+  );
+  assert.throws(
+    () =>
+      applyResponseRevision(undefined, {
+        attemptId: 'att-1',
+        questionId: 'q-1',
+        selectedOptionId: 'a',
+        clientRevision: -2,
+        savedAt: '2026-12-03T10:00:00.000Z',
+      }),
+    /nguyên dương/
+  );
+  assert.throws(
+    () =>
+      applyResponseRevision(undefined, {
+        attemptId: 'att-1',
+        questionId: 'q-1',
+        selectedOptionId: 'a',
+        clientRevision: 1.5,
+        savedAt: '2026-12-03T10:00:00.000Z',
+      }),
+    /nguyên dương/
+  );
+
   const first = applyResponseRevision(undefined, {
     attemptId: 'att-1',
     questionId: 'q-1',
@@ -188,29 +226,32 @@ test('8. applyResponseRevision enforces monotonic revision so stale updates neve
   assert.equal(stale.response.revision, 3);
 });
 
-test('9. gradeAttempt calculates exact score, pass/fail at 80% threshold, and includes explanations', () => {
+test('9. gradeAttempt separates incorrect vs unanswered and guarantees correct + incorrect + unanswered = total', () => {
   const topicQuestions = SEED_QUESTIONS.filter(
     (q) => q.topicId === 'topic-vars-design'
   ).slice(0, 10);
 
-  const attempt: Attempt = {
+  const makeAttempt = (
+    questionIds: string[],
+    passThresholdPercent = DEFAULT_QUIZ_CONFIG.passThresholdPercent
+  ): Attempt => ({
     id: 'att-grade-test',
     userId: 'al-sv-01',
     topicId: 'topic-vars-design',
-    questionIds: topicQuestions.map((q) => q.id),
+    questionIds,
     optionOrders: Object.fromEntries(
-      topicQuestions.map((q) => [q.id, ['d', 'c', 'b', 'a']])
+      questionIds.map((id) => [id, ['d', 'c', 'b', 'a']])
     ),
     flaggedQuestionIds: [],
-    config: DEFAULT_QUIZ_CONFIG,
+    config: { ...DEFAULT_QUIZ_CONFIG, passThresholdPercent },
     status: 'in_progress',
     startedAt: '2026-12-03T08:00:00.000Z',
     submittedAt: null,
-  };
+  });
 
-  // Answer 8 correctly, 1 wrong, 1 unanswered -> 80% (Pass)
-  const responses: AttemptResponse[] = topicQuestions.slice(0, 9).map((q, idx) => ({
-    attemptId: attempt.id,
+  // Case A: 10 questions -> 8 correct, 1 wrong, 1 unanswered -> 80% Pass
+  const responsesPass: AttemptResponse[] = topicQuestions.slice(0, 9).map((q, idx) => ({
+    attemptId: 'att-grade-test',
     questionId: q.id,
     selectedOptionId:
       idx < 8 ? q.correctOptionId : q.options.find((o) => o.id !== q.correctOptionId)!.id,
@@ -218,24 +259,123 @@ test('9. gradeAttempt calculates exact score, pass/fail at 80% threshold, and in
     savedAt: '2026-12-03T08:05:00.000Z',
   }));
 
-  const result = gradeAttempt({
-    attempt,
+  const resPass = gradeAttempt({
+    attempt: makeAttempt(topicQuestions.map((q) => q.id)),
     topicTitle: 'Biến số và thiết kế nghiên cứu',
     courseTitle: 'Phương pháp nghiên cứu cơ bản',
     questionBank: SEED_QUESTIONS,
-    responses,
+    responses: responsesPass,
     submittedAt: '2026-12-03T08:10:00.000Z',
   });
 
-  assert.equal(result.totalQuestions, 10);
-  assert.equal(result.correctCount, 8);
-  assert.equal(result.incorrectCount, 2);
-  assert.equal(result.unansweredCount, 1);
-  assert.equal(result.scorePercent, 80);
-  assert.equal(result.passed, true);
+  assert.equal(resPass.totalQuestions, 10);
+  assert.equal(resPass.correctCount, 8);
+  assert.equal(resPass.incorrectCount, 1);
+  assert.equal(resPass.unansweredCount, 1);
+  assert.equal(
+    resPass.correctCount + resPass.incorrectCount + resPass.unansweredCount,
+    resPass.totalQuestions
+  );
+  assert.equal(resPass.scorePercent, 80);
+  assert.equal(resPass.passed, true);
   assert.deepEqual(
-    result.items[0].options.map((o) => o.id),
+    resPass.items[0].options.map((o) => o.id),
     ['d', 'c', 'b', 'a']
   );
-  assert.ok(result.items[0].explanation.length > 10);
+  assert.ok(resPass.items[0].explanation.length > 10);
+
+  // Case B: 10 questions -> 7 correct, 2 wrong, 1 unanswered -> 70% Fail
+  const responsesFail: AttemptResponse[] = topicQuestions.slice(0, 9).map((q, idx) => ({
+    attemptId: 'att-grade-test',
+    questionId: q.id,
+    selectedOptionId:
+      idx < 7 ? q.correctOptionId : q.options.find((o) => o.id !== q.correctOptionId)!.id,
+    revision: 1,
+    savedAt: '2026-12-03T08:05:00.000Z',
+  }));
+
+  const resFail = gradeAttempt({
+    attempt: makeAttempt(topicQuestions.map((q) => q.id)),
+    topicTitle: 'Biến số và thiết kế nghiên cứu',
+    courseTitle: 'Phương pháp nghiên cứu cơ bản',
+    questionBank: SEED_QUESTIONS,
+    responses: responsesFail,
+    submittedAt: '2026-12-03T08:10:00.000Z',
+  });
+
+  assert.equal(resFail.correctCount, 7);
+  assert.equal(resFail.incorrectCount, 2);
+  assert.equal(resFail.unansweredCount, 1);
+  assert.equal(resFail.scorePercent, 70);
+  assert.equal(resFail.passed, false);
+
+  // Case C: 9 questions -> 7 correct, 2 wrong, threshold 78%
+  // 7/9 = 77.777...% rounds to 78 for display, MUST still FAIL because 100*7 (700) < 78*9 (702)
+  const nineQuestions = topicQuestions.slice(0, 9);
+  const nineResponses: AttemptResponse[] = nineQuestions.map((q, idx) => ({
+    attemptId: 'att-grade-test',
+    questionId: q.id,
+    selectedOptionId:
+      idx < 7 ? q.correctOptionId : q.options.find((o) => o.id !== q.correctOptionId)!.id,
+    revision: 1,
+    savedAt: '2026-12-03T08:05:00.000Z',
+  }));
+
+  const resBoundary = gradeAttempt({
+    attempt: makeAttempt(nineQuestions.map((q) => q.id), 78),
+    topicTitle: 'Biến số và thiết kế nghiên cứu',
+    courseTitle: 'Phương pháp nghiên cứu cơ bản',
+    questionBank: SEED_QUESTIONS,
+    responses: nineResponses,
+    submittedAt: '2026-12-03T08:10:00.000Z',
+  });
+
+  assert.equal(resBoundary.totalQuestions, 9);
+  assert.equal(resBoundary.correctCount, 7);
+  assert.equal(resBoundary.incorrectCount, 2);
+  assert.equal(resBoundary.unansweredCount, 0);
+  assert.equal(resBoundary.scorePercent, 78);
+  assert.equal(resBoundary.passed, false);
+  assert.equal(isPassingScore(7, 9, 78), false);
+  assert.equal(isPassingScore(7, 9, 77), true);
+
+  // Case D: 0 valid questions
+  const resZero = gradeAttempt({
+    attempt: makeAttempt(['non-existent-q']),
+    topicTitle: 'Empty',
+    courseTitle: 'Empty',
+    questionBank: SEED_QUESTIONS,
+    responses: [],
+    submittedAt: '2026-12-03T08:10:00.000Z',
+  });
+  assert.equal(resZero.totalQuestions, 0);
+  assert.equal(resZero.correctCount, 0);
+  assert.equal(resZero.incorrectCount, 0);
+  assert.equal(resZero.unansweredCount, 0);
+  assert.equal(resZero.scorePercent, 0);
+  assert.equal(resZero.passed, false);
+
+  // Case E: All questions unanswered + invalid optionId ignored as unanswered
+  const resUnanswered = gradeAttempt({
+    attempt: makeAttempt(topicQuestions.map((q) => q.id)),
+    topicTitle: 'Biến số và thiết kế nghiên cứu',
+    courseTitle: 'Phương pháp nghiên cứu cơ bản',
+    questionBank: SEED_QUESTIONS,
+    responses: [
+      {
+        attemptId: 'att-grade-test',
+        questionId: topicQuestions[0].id,
+        selectedOptionId: 'invalid-option-xyz',
+        revision: 1,
+        savedAt: '2026-12-03T08:05:00.000Z',
+      },
+    ],
+    submittedAt: '2026-12-03T08:10:00.000Z',
+  });
+  assert.equal(resUnanswered.correctCount, 0);
+  assert.equal(resUnanswered.incorrectCount, 0);
+  assert.equal(resUnanswered.unansweredCount, 10);
+  assert.equal(resUnanswered.items[0].selectedOptionId, null);
+  assert.equal(resUnanswered.passed, false);
 });
+

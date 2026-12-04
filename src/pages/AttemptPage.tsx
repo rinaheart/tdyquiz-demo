@@ -8,6 +8,7 @@ import {
   Flag,
   Grid,
   Loader2,
+  RefreshCw,
   Send,
   X,
 } from 'lucide-react';
@@ -17,9 +18,11 @@ import { ConfirmDialog } from '../components/common/ConfirmDialog';
 import { ErrorState, LoadingState } from '../components/common/StateViews';
 import { AppShell } from '../components/layout/AppShell';
 import type { ActiveAttemptPayload } from '../types/domain';
+import {
+  AutosaveCoordinator,
+  type AutosaveSnapshot,
+} from '../utils/autosave';
 import { DIFFICULTY_LABELS } from '../utils/quiz';
-
-type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
@@ -37,24 +40,30 @@ export function AttemptPage() {
     {}
   );
   const [flaggedIds, setFlaggedIds] = useState<string[]>([]);
-  const [saveState, setSaveState] = useState<SaveState>('idle');
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [autosave, setAutosave] = useState<AutosaveSnapshot>({
+    status: 'saved',
+    errorMessage: null,
+    pendingCount: 0,
+    failedQuestionIds: [],
+  });
+  const [flagError, setFlagError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [submitOpen, setSubmitOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // Per-question monotonic revisions & debounce timers
-  const revisionsRef = useRef<Record<string, number>>({});
-  const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-  const pendingWritesRef = useRef<
-    Record<string, { optionId: string | null; revision: number }>
-  >({});
+  const coordinatorRef = useRef<AutosaveCoordinator | null>(null);
+  const submittingRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!attemptId) return;
     let active = true;
+
+    coordinatorRef.current?.dispose();
+    coordinatorRef.current = null;
+    setLoading(true);
+    setError(null);
 
     dataService
       .getAttempt(attemptId)
@@ -73,9 +82,21 @@ export function AttemptPage() {
           initialRevs[q.id] = resp?.revision ?? 0;
         }
         setSelections(initialSelections);
-        revisionsRef.current = initialRevs;
         setFlaggedIds(data.attempt.flaggedQuestionIds);
-        setSaveState('saved');
+
+        const coordinator = new AutosaveCoordinator({
+          attemptId: data.attempt.id,
+          initialRevisions: initialRevs,
+          saveFn: (input) => dataService.saveResponse(input),
+          debounceMs: 350,
+          onStateChange: (snapshot) => {
+            if (active) {
+              setAutosave(snapshot);
+            }
+          },
+        });
+        coordinatorRef.current = coordinator;
+        setAutosave(coordinator.getSnapshot());
       })
       .catch((err) => {
         if (active) {
@@ -92,122 +113,88 @@ export function AttemptPage() {
 
     return () => {
       active = false;
-      for (const timer of Object.values(timersRef.current)) {
-        clearTimeout(timer);
-      }
+      coordinatorRef.current?.dispose();
+      coordinatorRef.current = null;
     };
   }, [attemptId, dataService, navigate]);
 
-  const persistSingle = useCallback(
-    async (
-      targetAttemptId: string,
-      questionId: string,
-      selectedOptionId: string | null,
-      clientRevision: number
-    ) => {
-      try {
-        const result = await dataService.saveResponse({
-          attemptId: targetAttemptId,
-          questionId,
-          selectedOptionId,
-          clientRevision,
-        });
-
-        // Only update save status if no newer revision is pending for this question
-        if (revisionsRef.current[questionId] === clientRevision) {
-          delete pendingWritesRef.current[questionId];
-          if (!result.stale) {
-            revisionsRef.current[questionId] = result.response.revision;
-          }
-          if (Object.keys(pendingWritesRef.current).length === 0) {
-            setSaveState('saved');
-            setSaveError(null);
-          }
-        }
-      } catch (err) {
-        setSaveState('error');
-        setSaveError(
-          err instanceof Error ? err.message : 'Lỗi khi tự động lưu câu trả lời.'
-        );
-      }
-    },
-    [dataService]
-  );
-
-  const flushPendingSaves = useCallback(async () => {
-    if (!payload) return;
-    const entries = Object.entries(pendingWritesRef.current);
-    for (const [questionId] of entries) {
-      if (timersRef.current[questionId]) {
-        clearTimeout(timersRef.current[questionId]);
-        delete timersRef.current[questionId];
-      }
+  const handleRetrySave = useCallback(async () => {
+    const coordinator = coordinatorRef.current;
+    if (!coordinator) return;
+    setSubmitError(null);
+    const result = await coordinator.flushAll();
+    if (!result.ok && result.errorMessage) {
+      setSubmitError(result.errorMessage);
     }
-    await Promise.all(
-      entries.map(([questionId, pending]) =>
-        persistSingle(
-          payload.attempt.id,
-          questionId,
-          pending.optionId,
-          pending.revision
-        )
-      )
-    );
-  }, [payload, persistSingle]);
+  }, []);
 
   const handleSelectOption = (questionId: string, optionId: string) => {
-    if (!payload) return;
-    const nextRevision = (revisionsRef.current[questionId] ?? 0) + 1;
-    revisionsRef.current[questionId] = nextRevision;
+    const coordinator = coordinatorRef.current;
+    if (!payload || !coordinator || submittingRef.current) return;
 
-    // 1. Immediate optimistic UI update
+    // Immediate optimistic UI update
     setSelections((prev) => ({
       ...prev,
       [questionId]: optionId,
     }));
-    setSaveState('saving');
-    setSaveError(null);
+    setSubmitError(null);
 
-    pendingWritesRef.current[questionId] = {
-      optionId,
-      revision: nextRevision,
-    };
-
-    // 2. Debounce persistence (~350ms)
-    if (timersRef.current[questionId]) {
-      clearTimeout(timersRef.current[questionId]);
-    }
-    timersRef.current[questionId] = setTimeout(() => {
-      delete timersRef.current[questionId];
-      void persistSingle(payload.attempt.id, questionId, optionId, nextRevision);
-    }, 350);
+    // Debounced monotonic persistence through coordinator
+    coordinator.scheduleSave(questionId, optionId);
   };
 
   const handleToggleFlag = async (questionId: string) => {
-    if (!payload) return;
+    if (!payload || submittingRef.current) return;
+    setFlagError(null);
     try {
       const updated = await dataService.toggleFlagQuestion(
         payload.attempt.id,
         questionId
       );
       setFlaggedIds(updated);
-    } catch {
-      // Ignore transient toggle errors cleanly
+    } catch (err) {
+      setFlagError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể cập nhật đánh dấu xem lại.'
+      );
     }
   };
 
-  const handleConfirmSubmit = async () => {
-    if (!payload || submitting) return;
+  const handleOpenSubmitDialog = () => {
     setSubmitError(null);
+    setSubmitOpen(true);
+  };
+
+  const handleConfirmSubmit = async () => {
+    const coordinator = coordinatorRef.current;
+    if (!payload || !coordinator || submittingRef.current) return;
+
+    submittingRef.current = true;
     setSubmitting(true);
+    setSubmitError(null);
+
     try {
-      await flushPendingSaves();
+      // Must confirm ALL pending/failed writes succeed before submitting
+      const flushResult = await coordinator.flushAll();
+      if (!flushResult.ok) {
+        setSubmitError(
+          flushResult.errorMessage ??
+            'Chưa thể nộp bài vì một số câu trả lời chưa được lưu thành công. Hãy nhấn "Thử lưu lại" rồi nộp lại.'
+        );
+        return;
+      }
+
       await dataService.submitAttempt(payload.attempt.id);
       navigate(`/result/${payload.attempt.id}`, { replace: true });
     } catch (err) {
       setSubmitError(
-        err instanceof Error ? err.message : 'Không thể nộp bài. Vui lòng thử lại.'
+        err instanceof Error
+          ? err.message
+          : 'Không thể nộp bài. Vui lòng thử lại.'
       );
+    } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -260,7 +247,7 @@ export function AttemptPage() {
                   aria-live="polite"
                   data-testid="autosave-status"
                 >
-                  {saveState === 'saving' ? (
+                  {autosave.status === 'saving' ? (
                     <>
                       <Loader2
                         className="h-3.5 w-3.5 animate-spin text-[#B45309]"
@@ -268,14 +255,14 @@ export function AttemptPage() {
                       />
                       <span className="text-[#B45309]">Đang lưu...</span>
                     </>
-                  ) : saveState === 'error' ? (
+                  ) : autosave.status === 'error' ? (
                     <button
                       type="button"
-                      onClick={() => void flushPendingSaves()}
-                      className="inline-flex items-center gap-1 text-[#B91C1C] underline"
+                      onClick={() => void handleRetrySave()}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-[#F5C6C6] bg-[#FEF2F2] px-2.5 text-[#B91C1C] hover:bg-[#FEE2E2]"
                     >
-                      <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Lỗi lưu · Thử lại</span>
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Lỗi lưu · Thử lưu lại</span>
                     </button>
                   ) : (
                     <>
@@ -331,9 +318,28 @@ export function AttemptPage() {
               </div>
             </div>
 
-            {saveError ? (
+            {autosave.errorMessage ? (
+              <div
+                className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F5C6C6] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]"
+                role="alert"
+              >
+                <span className="flex items-center gap-1.5">
+                  <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  {autosave.errorMessage}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRetrySave()}
+                  className="font-semibold underline whitespace-nowrap"
+                >
+                  Thử lưu lại
+                </button>
+              </div>
+            ) : null}
+
+            {flagError ? (
               <p className="mt-2 text-xs text-[#B91C1C]" role="alert">
-                {saveError}
+                {flagError}
               </p>
             ) : null}
           </div>
@@ -459,7 +465,7 @@ export function AttemptPage() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setSubmitOpen(true)}
+                      onClick={handleOpenSubmitDialog}
                       className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0B5D56] px-5 py-2 text-sm font-medium text-white hover:bg-[#084741]"
                     >
                       <Send className="h-4 w-4" aria-hidden="true" />
@@ -513,13 +519,15 @@ export function AttemptPage() {
 
               <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#5A6B68]">
                 <span>Đã trả lời: {answeredCount}</span>
-                <span>Chưa trả lời: {payload.questions.length - answeredCount}</span>
+                <span>
+                  Chưa trả lời: {payload.questions.length - answeredCount}
+                </span>
                 <span>Xem lại: {flaggedIds.length}</span>
               </div>
 
               <button
                 type="button"
-                onClick={() => setSubmitOpen(true)}
+                onClick={handleOpenSubmitDialog}
                 className="mt-5 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#0B5D56] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#084741]"
               >
                 <Send className="h-4 w-4" aria-hidden="true" />
@@ -544,7 +552,7 @@ export function AttemptPage() {
 
               <button
                 type="button"
-                onClick={() => setSubmitOpen(true)}
+                onClick={handleOpenSubmitDialog}
                 className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#0B5D56] bg-[#EBF5F3] px-3 text-xs font-semibold text-[#0B5D56] whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
@@ -638,12 +646,30 @@ export function AttemptPage() {
             confirmLabel="Xác nhận nộp bài"
             busy={submitting}
             onConfirm={() => void handleConfirmSubmit()}
-            onCancel={() => setSubmitOpen(false)}
+            onCancel={() => {
+              if (!submitting) {
+                setSubmitOpen(false);
+              }
+            }}
           >
-            {submitError ? (
-              <p className="text-xs text-[#B91C1C]" role="alert">
-                {submitError}
-              </p>
+            {submitError || autosave.failedQuestionIds.length > 0 ? (
+              <div
+                className="rounded-lg border border-[#F5C6C6] bg-[#FEF2F2] p-3 text-xs text-[#991B1B]"
+                role="alert"
+              >
+                <p>
+                  {submitError ??
+                    'Có câu trả lời chưa được lưu thành công. Hệ thống sẽ thử lưu lại trước khi nộp; nếu vẫn lỗi, bài làm sẽ chưa được nộp.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRetrySave()}
+                  className="mt-2 inline-flex items-center gap-1 font-semibold underline"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Thử lưu lại ngay
+                </button>
+              </div>
             ) : null}
           </ConfirmDialog>
         </div>

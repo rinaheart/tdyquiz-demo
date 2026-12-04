@@ -20,22 +20,26 @@
 
 ## 2. Cài đặt & Chạy Local
 
+Dự án sử dụng **Bun** làm package manager chính đi kèm lockfile duy nhất `bun.lock` (package name: `tdyquiz-demo`).
+
 ```bash
-# Cài đặt dependencies
-npm install
+# Cài đặt dependencies theo lockfile
+bun install --frozen-lockfile
 
 # Chạy môi trường phát triển (cổng 3000)
-npm run dev
+bun run dev
 
 # Kiểm tra TypeScript (strict)
-npm run lint
+bun run lint
 
 # Chạy toàn bộ unit & service tests
-npm test
+bun run test
 
 # Build bản production
-npm run build
+bun run build
 ```
+
+Workflow CI tối giản tại `.github/workflows/ci.yml` tự động chạy `bun run lint`, `bun run test`, và `bun run build` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 
@@ -79,4 +83,5 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 - [`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) — Kịch bản trình diễn & hướng dẫn kiểm thử A–G.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Kiến trúc hiện tại (Backend-agnostic service layer) và ranh giới bảo mật.
 - [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — Mô hình dữ liệu domain và khóa LocalStorage.
-- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu Giai đoạn B: So sánh Free-tier (Supabase, Firebase, Cloudflare) và đề xuất kiến trúc Production.
+- [`docs/DEMO_QA_REPORT.md`](docs/DEMO_QA_REPORT.md) — Báo cáo kiểm toán, ổn định hóa & nghiệm thu Phase A.1.
+- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu sơ bộ Giai đoạn B: So sánh Free-tier (Supabase, Firebase, Cloudflare) và đề xuất kiến trúc Production.

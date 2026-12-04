@@ -3,11 +3,11 @@
 ## 1. Khởi chạy nhanh
 
 ```bash
-npm install
-npm run dev
+bun install --frozen-lockfile
+bun run dev
 ```
 
-Mở trình duyệt tại `http://localhost:3000`. Hệ thống sẽ tự điều hướng tới `/login` với thanh thông báo **DEMO MODE**.
+Mở trình duyệt tại `http://localhost:3000`. Hệ thống sẽ tự điều hướng tới `/login` với thanh thông báo **DEMO MODE — Google Sign-In đang được mô phỏng, chưa xác thực tài khoản thật**.
 
 ---
 
@@ -18,8 +18,8 @@ Mở trình duyệt tại `http://localhost:3000`. Hệ thống sẽ tự điề
 2. Xác nhận trang `/student` hiển thị số khóa học, số chủ đề, bài đã hoàn thành và điểm trung bình mẫu.
 3. Mở **Khóa học & Chủ đề** (`/catalog`) → chọn chủ đề **Biến số và thiết kế nghiên cứu**.
 4. Nhấn **Bắt đầu làm bài (10 câu)** → kiểm tra đề gồm 10 câu (không trùng lặp, không hiển thị đáp án đúng hay giải thích).
-5. Chọn đáp án cho các câu hỏi, nhấn **Nộp bài** và xác nhận trong hộp thoại.
-6. Xác nhận chuyển tới `/result/:attemptId`: hiển thị điểm phần trăm, trạng thái Đạt/Chưa đạt (ngưỡng 80%), đáp án đã chọn, đáp án đúng và giải thích tiếng Việt.
+5. Chọn đáp án cho một số câu hỏi (có thể để trống ít nhất 1 câu để kiểm tra tách biệt **Sai** và **Bỏ trống**), nhấn **Nộp bài** và xác nhận trong hộp thoại.
+6. Xác nhận chuyển tới `/result/:attemptId`: hiển thị điểm phần trăm, trạng thái Đạt/Chưa đạt (so sánh chính xác `100 * correctCount >= passThresholdPercent * totalQuestions`), bảo đảm `Số câu đúng + Số câu sai + Bỏ trống = Tổng số câu`, bộ lọc **Tất cả / Đúng / Sai / Bỏ trống**, đáp án đã chọn, đáp án đúng và giải thích tiếng Việt.
 7. Mở **Lịch sử làm bài** (`/history`) và xác nhận bài vừa nộp đã xuất hiện.
 
 ### Test B — Sinh viên chưa có trong Accept List gửi yêu cầu truy cập
@@ -28,24 +28,25 @@ Mở trình duyệt tại `http://localhost:3000`. Hệ thống sẽ tự điề
 3. Nhập Họ tên, chọn Lớp (ví dụ `YK24A`) và nhấn **Gửi yêu cầu quyền truy cập**.
 4. Xác nhận trạng thái chuyển sang **Chờ duyệt (`pending`)** và không thể truy cập `/student` hay `/catalog`.
 
-### Test C — Giảng viên duyệt sinh viên mới
+### Test C — Giảng viên duyệt / từ chối sinh viên mới
 1. Đăng xuất → đăng nhập bằng **Giảng viên Demo** (`teacher@example.test`).
 2. Vào **Yêu cầu chờ duyệt** (`/teacher/requests`).
-3. Tìm yêu cầu của `newstudent@example.test`, chọn lớp và nhấn **Chấp nhận**.
+3. Tìm yêu cầu của `newstudent@example.test`, chọn lớp và nhấn **Chấp nhận** (hệ thống chỉ cho phép duyệt/từ chối yêu cầu đang ở trạng thái `pending`).
 4. Đăng xuất → đăng nhập lại bằng `newstudent@example.test`.
 5. Xác nhận tài khoản chuyển sang **Đang hoạt động (`active`)** và vào thẳng `/student`.
 
 ### Test D — Tài khoản bị khóa không thể học
 1. Đăng nhập bằng `sv04@example.test` (hoặc khóa một tài khoản bất kỳ từ `/teacher/allowlist`).
 2. Xác nhận màn hình báo **Tài khoản đang bị khóa quyền truy cập**.
-3. Thử truy cập trực tiếp `/student` hoặc `/catalog` → bị chặn và chuyển về `/pending`.
+3. Thử truy cập trực tiếp `/student` hoặc `/catalog` → bị chặn và chuyển về `/pending`. Tài khoản bị khóa cũng không thể vượt quyền bằng cách gửi lại yêu cầu truy cập mới.
 
-### Test E — Autosave và khôi phục sau Reload
+### Test E — Autosave, xử lý lỗi lưu và khôi phục sau Reload
 1. Đăng nhập `sv01@example.test`, mở chủ đề **Cấu trúc tế bào và trao đổi chất**, nhấn **Bắt đầu làm bài (10 câu)**.
 2. Ghi lại URL `/attempt/<attemptId>`, nội dung Câu 1 và thứ tự các đáp án A/B/C/D.
 3. Chọn một đáp án, đánh dấu xem lại, đợi trạng thái chuyển từ **Đang lưu...** sang **Đã lưu**.
 4. Tải lại trang (F5 / Reload).
 5. Xác nhận giữ nguyên đúng `<attemptId>`, đúng câu hỏi, đúng thứ tự đáp án và đáp án đã chọn cùng trạng thái đánh dấu được khôi phục nguyên vẹn.
+6. *Kiểm thử lỗi lưu (tùy chọn):* Nếu LocalStorage gặp lỗi khi ghi, giao diện giữ lại đáp án chưa lưu, hiển thị nút **Thử lưu lại ngay** và **chặn nộp bài** cho tới khi toàn bộ câu trả lời được lưu thành công.
 
 ### Test F — Submit Idempotency & Kiểm thử thiếu câu hỏi
 - Trong bài đã nộp (`/result/:attemptId`), nếu quay lại URL `/attempt/:attemptId`, hệ thống tự chuyển hướng về `/result/:attemptId` và không cho chỉnh sửa. Hàm `submitAttempt` được kiểm chứng idempotent trong unit test (`tests/unit/mockServices.test.ts`).
@@ -61,5 +62,7 @@ Mở trình duyệt tại `http://localhost:3000`. Hệ thống sẽ tự điề
 ## 3. Chạy kiểm thử tự động
 
 ```bash
-npm test
+bun run lint
+bun run test
+bun run build
 ```

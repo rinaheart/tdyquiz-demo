@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   BookOpen,
   ClipboardCheck,
@@ -85,6 +85,12 @@ export function AppShell({
 
   const isTeacher = user?.role === 'teacher';
   const navItems = isTeacher ? TEACHER_NAV : STUDENT_NAV;
+
+  useEffect(() => {
+    document.title = pageTitle
+      ? `${pageTitle} — TdyQuiz`
+      : 'TdyQuiz — Học tập & Kiểm tra trắc nghiệm';
+  }, [pageTitle]);
 
   const handleSignOut = async () => {
     await signOut();

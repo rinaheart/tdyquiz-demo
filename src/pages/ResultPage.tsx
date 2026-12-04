@@ -15,7 +15,7 @@ import { DIFFICULTY_LABELS } from '../utils/quiz';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
-type ReviewFilter = 'all' | 'correct' | 'incorrect';
+type ReviewFilter = 'all' | 'correct' | 'incorrect' | 'unanswered';
 
 export function ResultPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
@@ -55,7 +55,14 @@ export function ResultPage() {
   const filteredItems = useMemo(() => {
     if (!result) return [];
     if (filter === 'correct') return result.items.filter((i) => i.isCorrect);
-    if (filter === 'incorrect') return result.items.filter((i) => !i.isCorrect);
+    if (filter === 'incorrect') {
+      return result.items.filter(
+        (i) => !i.isCorrect && i.selectedOptionId !== null
+      );
+    }
+    if (filter === 'unanswered') {
+      return result.items.filter((i) => i.selectedOptionId === null);
+    }
     return result.items;
   }, [result, filter]);
 
@@ -178,7 +185,7 @@ export function ResultPage() {
                 </h2>
 
                 <div
-                  className="flex items-center gap-1 rounded-lg bg-[#EBF0EE] p-1"
+                  className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EBF0EE] p-1"
                   role="group"
                   aria-label="Lọc câu hỏi đã làm"
                 >
@@ -215,6 +222,19 @@ export function ResultPage() {
                   >
                     Sai ({result.incorrectCount})
                   </button>
+                  {result.unansweredCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setFilter('unanswered')}
+                      className={`min-h-[36px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                        filter === 'unanswered'
+                          ? 'bg-white text-[#172422] shadow-xs'
+                          : 'text-[#5A6B68] hover:text-[#172422]'
+                      }`}
+                    >
+                      Bỏ trống ({result.unansweredCount})
+                    </button>
+                  ) : null}
                 </div>
               </div>
 

@@ -24,13 +24,105 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function isArray<T>(val: unknown): val is T[] {
-  return Array.isArray(val);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidAccessStatus(value: unknown): boolean {
+  return value === 'pending' || value === 'active' || value === 'blocked';
+}
+
+function isAllowlistArray(val: unknown): val is AllowlistEntry[] {
+  if (!Array.isArray(val)) return false;
+  return val.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.id === 'string' &&
+      typeof item.email === 'string' &&
+      typeof item.displayName === 'string' &&
+      typeof item.classId === 'string' &&
+      (item.role === 'teacher' || item.role === 'student') &&
+      isValidAccessStatus(item.status)
+  );
+}
+
+function isAccessRequestArray(val: unknown): val is AccessRequest[] {
+  if (!Array.isArray(val)) return false;
+  return val.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.id === 'string' &&
+      typeof item.email === 'string' &&
+      typeof item.displayName === 'string' &&
+      typeof item.requestedClassId === 'string' &&
+      (item.status === 'pending' ||
+        item.status === 'approved' ||
+        item.status === 'rejected')
+  );
+}
+
+function isAttemptArray(val: unknown): val is Attempt[] {
+  if (!Array.isArray(val)) return false;
+  return val.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.id === 'string' &&
+      typeof item.userId === 'string' &&
+      typeof item.topicId === 'string' &&
+      Array.isArray(item.questionIds) &&
+      isRecord(item.optionOrders) &&
+      Array.isArray(item.flaggedQuestionIds) &&
+      isRecord(item.config) &&
+      (item.status === 'in_progress' || item.status === 'submitted')
+  );
+}
+
+function isAttemptResponseArray(val: unknown): val is AttemptResponse[] {
+  if (!Array.isArray(val)) return false;
+  return val.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.attemptId === 'string' &&
+      typeof item.questionId === 'string' &&
+      (item.selectedOptionId === null ||
+        typeof item.selectedOptionId === 'string') &&
+      typeof item.revision === 'number' &&
+      Number.isInteger(item.revision) &&
+      item.revision >= 1
+  );
+}
+
+function isAttemptResultArray(val: unknown): val is AttemptResultPayload[] {
+  if (!Array.isArray(val)) return false;
+  return val.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.attemptId === 'string' &&
+      typeof item.userId === 'string' &&
+      typeof item.topicId === 'string' &&
+      typeof item.totalQuestions === 'number' &&
+      typeof item.correctCount === 'number' &&
+      typeof item.scorePercent === 'number' &&
+      typeof item.passed === 'boolean' &&
+      Array.isArray(item.items)
+  );
+}
+
+function isAuthSessionOrNull(val: unknown): val is AuthSession | null {
+  if (val === null) return true;
+  return (
+    isRecord(val) &&
+    typeof val.email === 'string' &&
+    (val.status === 'active' ||
+      val.status === 'pending' ||
+      val.status === 'blocked' ||
+      val.status === 'unregistered')
+  );
 }
 
 /**
  * Encapsulates versioned LocalStorage access for Demo Mode.
- * Automatically seeds missing or corrupted keys without losing valid demo state.
+ * Validates each key independently so corruption in one key never destroys valid data in other keys.
  */
 export class MockDemoStore {
   private readonly storage: KeyValueStorage;
@@ -40,41 +132,51 @@ export class MockDemoStore {
     this.ensureSeeded();
   }
 
+  private safeGetRaw(key: string): string | null {
+    try {
+      return this.storage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private safeSeedKey<T>(key: string, seedValue: T): void {
+    if (this.safeGetRaw(key) !== null) {
+      return;
+    }
+    try {
+      writeStoredJson(this.storage, key, clone(seedValue));
+    } catch {
+      // Do not crash app initialization if browser storage is temporarily full/restricted;
+      // getters will still return valid fallback data and explicit writes will surface errors.
+    }
+  }
+
   public ensureSeeded(): void {
-    if (!this.storage.getItem(STORAGE_KEYS.allowlist)) {
-      writeStoredJson(this.storage, STORAGE_KEYS.allowlist, clone(SEED_ALLOWLIST));
-    }
-    if (!this.storage.getItem(STORAGE_KEYS.requests)) {
-      writeStoredJson(
-        this.storage,
-        STORAGE_KEYS.requests,
-        clone(SEED_ACCESS_REQUESTS)
-      );
-    }
-    if (!this.storage.getItem(STORAGE_KEYS.attempts)) {
-      writeStoredJson(this.storage, STORAGE_KEYS.attempts, clone(SEED_ATTEMPTS));
-    }
-    if (!this.storage.getItem(STORAGE_KEYS.responses)) {
-      writeStoredJson(
-        this.storage,
-        STORAGE_KEYS.responses,
-        clone(SEED_RESPONSES)
-      );
-    }
-    if (!this.storage.getItem(STORAGE_KEYS.history)) {
-      writeStoredJson(
-        this.storage,
-        STORAGE_KEYS.history,
-        clone(SEED_HISTORY_RESULTS)
-      );
-    }
+    this.safeSeedKey(STORAGE_KEYS.allowlist, SEED_ALLOWLIST);
+    this.safeSeedKey(STORAGE_KEYS.requests, SEED_ACCESS_REQUESTS);
+    this.safeSeedKey(STORAGE_KEYS.attempts, SEED_ATTEMPTS);
+    this.safeSeedKey(STORAGE_KEYS.responses, SEED_RESPONSES);
+    this.safeSeedKey(STORAGE_KEYS.history, SEED_HISTORY_RESULTS);
   }
 
   public resetAll(): void {
     const existingAuth = this.getAuthSession();
     clearAllDemoStorage(this.storage);
-    this.ensureSeeded();
-    // If a teacher triggered reset, keep teacher logged in so UX doesn't abruptly strand them
+    writeStoredJson(this.storage, STORAGE_KEYS.allowlist, clone(SEED_ALLOWLIST));
+    writeStoredJson(
+      this.storage,
+      STORAGE_KEYS.requests,
+      clone(SEED_ACCESS_REQUESTS)
+    );
+    writeStoredJson(this.storage, STORAGE_KEYS.attempts, clone(SEED_ATTEMPTS));
+    writeStoredJson(this.storage, STORAGE_KEYS.responses, clone(SEED_RESPONSES));
+    writeStoredJson(
+      this.storage,
+      STORAGE_KEYS.history,
+      clone(SEED_HISTORY_RESULTS)
+    );
+
     if (existingAuth && existingAuth.email === 'teacher@example.test') {
       writeStoredJson(this.storage, STORAGE_KEYS.auth, existingAuth);
     }
@@ -85,9 +187,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.auth,
       null,
-      (v): v is AuthSession | null =>
-        v === null ||
-        (typeof v === 'object' && v !== null && 'email' in v && 'status' in v)
+      isAuthSessionOrNull
     );
   }
 
@@ -104,7 +204,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.allowlist,
       clone(SEED_ALLOWLIST),
-      isArray<AllowlistEntry>
+      isAllowlistArray
     );
   }
 
@@ -117,7 +217,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.requests,
       clone(SEED_ACCESS_REQUESTS),
-      isArray<AccessRequest>
+      isAccessRequestArray
     );
   }
 
@@ -130,7 +230,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.attempts,
       clone(SEED_ATTEMPTS),
-      isArray<Attempt>
+      isAttemptArray
     );
   }
 
@@ -143,7 +243,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.responses,
       clone(SEED_RESPONSES),
-      isArray<AttemptResponse>
+      isAttemptResponseArray
     );
   }
 
@@ -156,7 +256,7 @@ export class MockDemoStore {
       this.storage,
       STORAGE_KEYS.history,
       clone(SEED_HISTORY_RESULTS),
-      isArray<AttemptResultPayload>
+      isAttemptResultArray
     );
   }
 

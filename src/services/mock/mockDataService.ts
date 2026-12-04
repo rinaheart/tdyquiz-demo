@@ -93,6 +93,14 @@ export class MockDataService implements IDataService {
     return user;
   }
 
+  private requireValidClassId(classId: string): DemoClass {
+    const found = SEED_CLASSES.find((cls) => cls.id === classId);
+    if (!found) {
+      throw new Error(`Mã lớp "${classId}" không tồn tại trong hệ thống.`);
+    }
+    return found;
+  }
+
   private getAllTopicLookups(): TopicLookup[] {
     const list: TopicLookup[] = [];
     for (const course of SEED_COURSES) {
@@ -404,6 +412,23 @@ export class MockDataService implements IDataService {
     if (!attempt.questionIds.includes(input.questionId)) {
       throw new Error('Câu hỏi không thuộc bài làm hiện tại.');
     }
+    if (
+      !Number.isInteger(input.clientRevision) ||
+      input.clientRevision < 1
+    ) {
+      throw new Error('Số revision không hợp lệ.');
+    }
+
+    const question = SEED_QUESTIONS.find((q) => q.id === input.questionId);
+    if (!question) {
+      throw new Error('Không tìm thấy dữ liệu câu hỏi trong ngân hàng.');
+    }
+    if (
+      input.selectedOptionId !== null &&
+      !question.options.some((opt) => opt.id === input.selectedOptionId)
+    ) {
+      throw new Error('Đáp án đã chọn không thuộc câu hỏi này.');
+    }
 
     const allResponses = this.store.getResponses();
     const existingIndex = allResponses.findIndex(
@@ -447,13 +472,20 @@ export class MockDataService implements IDataService {
       throw new Error('Bạn không có quyền chỉnh sửa bài làm này.');
     }
     if (attempt.status !== 'in_progress') {
-      throw new Error('Bài làm đã nộp.');
+      throw new Error('Bài làm đã nộp, không thể thay đổi đánh dấu câu hỏi.');
+    }
+    if (!attempt.questionIds.includes(questionId)) {
+      throw new Error('Câu hỏi không thuộc bài làm hiện tại.');
     }
 
-    const exists = attempt.flaggedQuestionIds.includes(questionId);
+    const validQuestionSet = new Set(attempt.questionIds);
+    const currentValidFlags = attempt.flaggedQuestionIds.filter((id) =>
+      validQuestionSet.has(id)
+    );
+    const exists = currentValidFlags.includes(questionId);
     const updatedFlags = exists
-      ? attempt.flaggedQuestionIds.filter((id) => id !== questionId)
-      : [...attempt.flaggedQuestionIds, questionId];
+      ? currentValidFlags.filter((id) => id !== questionId)
+      : [...currentValidFlags, questionId];
 
     attempts[index] = {
       ...attempt,
@@ -547,6 +579,7 @@ export class MockDataService implements IDataService {
     if (displayName.length < 2) {
       throw new Error('Vui lòng nhập họ tên đầy đủ (tối thiểu 2 ký tự).');
     }
+    this.requireValidClassId(input.requestedClassId);
 
     const allowlist = this.store.getAllowlist();
     const existingAllow = allowlist.find(
@@ -651,6 +684,13 @@ export class MockDataService implements IDataService {
     if (!isValidEmail(email)) {
       throw new Error('Địa chỉ email không hợp lệ.');
     }
+    this.requireValidClassId(input.classId);
+
+    if (input.role === 'teacher') {
+      throw new Error(
+        'Không thể tự tạo thêm tài khoản Giảng viên từ Accept List sinh viên.'
+      );
+    }
 
     const entries = this.store.getAllowlist();
     if (hasDuplicateEmail(entries, email)) {
@@ -665,7 +705,7 @@ export class MockDataService implements IDataService {
       displayName: input.displayName.trim() || email.split('@')[0],
       studentCode: input.studentCode?.trim() || undefined,
       classId: input.classId,
-      role: input.role ?? 'student',
+      role: 'student',
       status,
       createdAt: now,
       approvedAt: status === 'active' ? now : null,
@@ -674,8 +714,8 @@ export class MockDataService implements IDataService {
 
     this.store.saveAllowlist([entry, ...entries]);
 
-    // Also mark any pending request for this email as approved
-    if (status === 'active') {
+    // Keep pending access requests consistent with newly added active/blocked allowlist entry
+    if (status === 'active' || status === 'blocked') {
       const requests = this.store.getRequests();
       let changed = false;
       const updatedRequests = requests.map((req) => {
@@ -683,7 +723,8 @@ export class MockDataService implements IDataService {
           changed = true;
           return {
             ...req,
-            status: 'approved' as const,
+            requestedClassId: input.classId,
+            status: status === 'active' ? ('approved' as const) : ('rejected' as const),
             reviewedAt: now,
             reviewedBy: teacher.email,
           };
@@ -703,6 +744,8 @@ export class MockDataService implements IDataService {
     classId: string
   ): Promise<BulkAddAllowlistResult> {
     const teacher = await this.requireTeacher();
+    this.requireValidClassId(classId);
+
     const entries = this.store.getAllowlist();
     const parsed = parseBulkEmails(rawEmails.join('\n'), entries);
     const now = new Date().toISOString();
@@ -727,6 +770,7 @@ export class MockDataService implements IDataService {
         req.status === 'pending' && addedSet.has(normalizeEmail(req.email))
           ? {
               ...req,
+              requestedClassId: classId,
               status: 'approved' as const,
               reviewedAt: now,
               reviewedBy: teacher.email,
@@ -758,12 +802,21 @@ export class MockDataService implements IDataService {
     }
 
     const current = entries[index];
+
+    if (input.role !== undefined && input.role !== current.role) {
+      throw new Error('Không được phép thay đổi vai trò tài khoản tùy tiện.');
+    }
+
     if (
-      current.email === teacher.email &&
+      normalizeEmail(current.email) === normalizeEmail(teacher.email) &&
       input.status &&
       input.status !== 'active'
     ) {
       throw new Error('Không thể tự khóa tài khoản giảng viên đang đăng nhập.');
+    }
+
+    if (input.classId !== undefined) {
+      this.requireValidClassId(input.classId);
     }
 
     let nextEmail = current.email;
@@ -772,6 +825,14 @@ export class MockDataService implements IDataService {
       if (!isValidEmail(normalized)) {
         throw new Error('Địa chỉ email không hợp lệ.');
       }
+      if (
+        normalizeEmail(current.email) === normalizeEmail(teacher.email) &&
+        normalized !== normalizeEmail(current.email)
+      ) {
+        throw new Error(
+          'Không thể đổi email của tài khoản giảng viên đang đăng nhập.'
+        );
+      }
       if (hasDuplicateEmail(entries, normalized, id)) {
         throw new Error(`Email "${normalized}" đã tồn tại trong Accept List.`);
       }
@@ -779,20 +840,21 @@ export class MockDataService implements IDataService {
     }
 
     const nextStatus = input.status ?? current.status;
+    const nextClassId = input.classId ?? current.classId;
     const now = new Date().toISOString();
     const updated: AllowlistEntry = {
       ...current,
       email: nextEmail,
       displayName:
         input.displayName !== undefined
-          ? input.displayName.trim()
+          ? input.displayName.trim() || current.displayName
           : current.displayName,
       studentCode:
         input.studentCode !== undefined
           ? input.studentCode.trim() || undefined
           : current.studentCode,
-      classId: input.classId ?? current.classId,
-      role: input.role ?? current.role,
+      classId: nextClassId,
+      role: current.role,
       status: nextStatus,
       approvedAt:
         nextStatus === 'active'
@@ -806,6 +868,35 @@ export class MockDataService implements IDataService {
 
     entries[index] = updated;
     this.store.saveAllowlist(entries);
+
+    // Keep any pending request for this email synchronized when activated/blocked
+    if (nextStatus === 'active' || nextStatus === 'blocked') {
+      const requests = this.store.getRequests();
+      let changed = false;
+      const updatedRequests = requests.map((req) => {
+        if (
+          normalizeEmail(req.email) === normalizeEmail(nextEmail) &&
+          req.status === 'pending'
+        ) {
+          changed = true;
+          return {
+            ...req,
+            requestedClassId: nextClassId,
+            status:
+              nextStatus === 'active'
+                ? ('approved' as const)
+                : ('rejected' as const),
+            reviewedAt: now,
+            reviewedBy: teacher.email,
+          };
+        }
+        return req;
+      });
+      if (changed) {
+        this.store.saveRequests(updatedRequests);
+      }
+    }
+
     return updated;
   }
 
@@ -818,6 +909,9 @@ export class MockDataService implements IDataService {
     }
     if (normalizeEmail(target.email) === normalizeEmail(teacher.email)) {
       throw new Error('Không thể xóa tài khoản giảng viên đang đăng nhập.');
+    }
+    if (target.role === 'teacher') {
+      throw new Error('Không thể xóa tài khoản Giảng viên từ Accept List.');
     }
     this.store.saveAllowlist(entries.filter((e) => e.id !== id));
   }
@@ -842,6 +936,8 @@ export class MockDataService implements IDataService {
     classId: string
   ): Promise<AllowlistEntry> {
     const teacher = await this.requireTeacher();
+    this.requireValidClassId(classId);
+
     const requests = this.store.getRequests();
     const reqIndex = requests.findIndex((r) => r.id === id);
     if (reqIndex < 0) {
@@ -849,15 +945,9 @@ export class MockDataService implements IDataService {
     }
 
     const request = requests[reqIndex];
-    const now = new Date().toISOString();
-    requests[reqIndex] = {
-      ...request,
-      requestedClassId: classId,
-      status: 'approved',
-      reviewedAt: now,
-      reviewedBy: teacher.email,
-    };
-    this.store.saveRequests(requests);
+    if (request.status !== 'pending') {
+      throw new Error('Yêu cầu này đã được xử lý trước đó, không thể duyệt lại.');
+    }
 
     const allowlist = this.store.getAllowlist();
     const normalizedEmail = normalizeEmail(request.email);
@@ -865,9 +955,30 @@ export class MockDataService implements IDataService {
       (e) => normalizeEmail(e.email) === normalizedEmail
     );
 
+    if (
+      existingIndex >= 0 &&
+      allowlist[existingIndex].status === 'blocked'
+    ) {
+      throw new Error(
+        'Tài khoản này đang bị khóa trong Accept List. Hãy kích hoạt lại trực tiếp tại mục Accept List nếu cần.'
+      );
+    }
+
+    const now = new Date().toISOString();
+    requests[reqIndex] = {
+      ...request,
+      email: normalizedEmail,
+      requestedClassId: classId,
+      status: 'approved',
+      reviewedAt: now,
+      reviewedBy: teacher.email,
+    };
+
+    let resultEntry: AllowlistEntry;
     if (existingIndex >= 0) {
-      const updatedEntry: AllowlistEntry = {
+      resultEntry = {
         ...allowlist[existingIndex],
+        email: normalizedEmail,
         displayName: request.displayName,
         studentCode: request.studentCode ?? allowlist[existingIndex].studentCode,
         classId,
@@ -875,26 +986,26 @@ export class MockDataService implements IDataService {
         approvedAt: now,
         approvedBy: teacher.email,
       };
-      allowlist[existingIndex] = updatedEntry;
+      allowlist[existingIndex] = resultEntry;
       this.store.saveAllowlist(allowlist);
-      return updatedEntry;
+    } else {
+      resultEntry = {
+        id: createId('al'),
+        email: normalizedEmail,
+        displayName: request.displayName,
+        studentCode: request.studentCode,
+        classId,
+        role: 'student',
+        status: 'active',
+        createdAt: request.createdAt,
+        approvedAt: now,
+        approvedBy: teacher.email,
+      };
+      this.store.saveAllowlist([resultEntry, ...allowlist]);
     }
 
-    const newEntry: AllowlistEntry = {
-      id: createId('al'),
-      email: normalizedEmail,
-      displayName: request.displayName,
-      studentCode: request.studentCode,
-      classId,
-      role: 'student',
-      status: 'active',
-      createdAt: request.createdAt,
-      approvedAt: now,
-      approvedBy: teacher.email,
-    };
-
-    this.store.saveAllowlist([newEntry, ...allowlist]);
-    return newEntry;
+    this.store.saveRequests(requests);
+    return resultEntry;
   }
 
   public async rejectRequest(id: string): Promise<AccessRequest> {
@@ -905,15 +1016,37 @@ export class MockDataService implements IDataService {
       throw new Error('Không tìm thấy yêu cầu truy cập.');
     }
 
+    const current = requests[reqIndex];
+    if (current.status !== 'pending') {
+      throw new Error('Yêu cầu này đã được xử lý trước đó, không thể từ chối lại.');
+    }
+
     const now = new Date().toISOString();
+    const normalizedEmail = normalizeEmail(current.email);
     const updated: AccessRequest = {
-      ...requests[reqIndex],
+      ...current,
+      email: normalizedEmail,
       status: 'rejected',
       reviewedAt: now,
       reviewedBy: teacher.email,
     };
     requests[reqIndex] = updated;
     this.store.saveRequests(requests);
+
+    // Keep Allowlist consistent: remove any stale pending student entry for the rejected email
+    const allowlist = this.store.getAllowlist();
+    const filteredAllowlist = allowlist.filter(
+      (entry) =>
+        !(
+          normalizeEmail(entry.email) === normalizedEmail &&
+          entry.role === 'student' &&
+          entry.status === 'pending'
+        )
+    );
+    if (filteredAllowlist.length !== allowlist.length) {
+      this.store.saveAllowlist(filteredAllowlist);
+    }
+
     return updated;
   }
 

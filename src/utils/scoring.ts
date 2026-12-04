@@ -21,6 +21,10 @@ export function applyResponseRevision(
     savedAt: string;
   }
 ): { applied: boolean; stale: boolean; response: AttemptResponse } {
+  if (!Number.isInteger(incoming.clientRevision) || incoming.clientRevision < 1) {
+    throw new Error('Số revision của câu trả lời phải là số nguyên dương.');
+  }
+
   if (existing && incoming.clientRevision <= existing.revision) {
     return {
       applied: false,
@@ -31,7 +35,7 @@ export function applyResponseRevision(
 
   const nextRevision = existing
     ? Math.max(existing.revision + 1, incoming.clientRevision)
-    : Math.max(1, incoming.clientRevision);
+    : incoming.clientRevision;
 
   const updated: AttemptResponse = {
     attemptId: incoming.attemptId,
@@ -49,7 +53,23 @@ export function applyResponseRevision(
 }
 
 /**
+ * Evaluates pass/fail using exact integer arithmetic without rounding bias:
+ * 100 * correctCount >= passThresholdPercent * totalQuestions.
+ */
+export function isPassingScore(
+  correctCount: number,
+  totalQuestions: number,
+  passThresholdPercent: number
+): boolean {
+  if (totalQuestions <= 0) {
+    return false;
+  }
+  return 100 * correctCount >= passThresholdPercent * totalQuestions;
+}
+
+/**
  * Grades an attempt against the internal question bank using saved responses and exact question/option orders.
+ * Guarantees: correctCount + incorrectCount + unansweredCount === totalQuestions.
  */
 export function gradeAttempt(params: {
   attempt: Attempt;
@@ -76,11 +96,18 @@ export function gradeAttempt(params: {
     }
 
     const response = responseMap.get(questionId);
-    const selectedOptionId = response?.selectedOptionId ?? null;
-    const isCorrect =
-      selectedOptionId !== null && selectedOptionId === question.correctOptionId;
+    const rawSelected = response?.selectedOptionId ?? null;
+    // Only treat a selectedOptionId as valid if it belongs to this question's options
+    const validSelected =
+      rawSelected !== null &&
+      question.options.some((opt) => opt.id === rawSelected)
+        ? rawSelected
+        : null;
 
-    if (selectedOptionId === null) {
+    const isCorrect =
+      validSelected !== null && validSelected === question.correctOptionId;
+
+    if (validSelected === null) {
       unansweredCount += 1;
     }
     if (isCorrect) {
@@ -95,7 +122,7 @@ export function gradeAttempt(params: {
         question.options,
         attempt.optionOrders[question.id]
       ),
-      selectedOptionId,
+      selectedOptionId: validSelected,
       correctOptionId: question.correctOptionId,
       isCorrect,
       explanation: question.explanation,
@@ -103,13 +130,17 @@ export function gradeAttempt(params: {
   }
 
   const totalQuestions = items.length;
-  const incorrectCount = totalQuestions - correctCount;
+  const incorrectCount = totalQuestions - correctCount - unansweredCount;
   const scorePercent =
     totalQuestions === 0
       ? 0
       : Math.round((correctCount / totalQuestions) * 100);
   const passThresholdPercent = attempt.config.passThresholdPercent;
-  const passed = scorePercent >= passThresholdPercent;
+  const passed = isPassingScore(
+    correctCount,
+    totalQuestions,
+    passThresholdPercent
+  );
 
   return {
     attemptId: attempt.id,

@@ -11,9 +11,9 @@ export function DemoModeBanner({ compact = false }: { compact?: boolean }) {
     >
       <Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
       <p className="leading-snug">
-        <strong className="font-semibold">DEMO MODE</strong> — Đăng nhập Google
-        đang được mô phỏng, chưa xác thực tài khoản thật. Dữ liệu lưu tạm trên
-        trình duyệt (LocalStorage).
+        <strong className="font-semibold">DEMO MODE</strong> — Google Sign-In
+        đang được mô phỏng, chưa xác thực tài khoản thật. Dữ liệu lưu cục bộ
+        trên trình duyệt (LocalStorage).
       </p>
     </div>
   );
