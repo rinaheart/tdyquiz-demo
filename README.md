@@ -79,9 +79,18 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 
 ## 6. Tài liệu kèm theo
 
+### Tài liệu Demo MVP (Giai đoạn A & A.1)
 - [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md) — Tổng quan dự án, phạm vi MVP và các giả định.
 - [`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) — Kịch bản trình diễn & hướng dẫn kiểm thử A–G.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Kiến trúc hiện tại (Backend-agnostic service layer) và ranh giới bảo mật.
 - [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — Mô hình dữ liệu domain và khóa LocalStorage.
 - [`docs/DEMO_QA_REPORT.md`](docs/DEMO_QA_REPORT.md) — Báo cáo kiểm toán, ổn định hóa & nghiệm thu Phase A.1.
-- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu sơ bộ Giai đoạn B: So sánh Free-tier (Supabase, Firebase, Cloudflare) và đề xuất kiến trúc Production.
+
+### Tài liệu Nghiên cứu & Thiết kế Kiến trúc Production (Giai đoạn B.0)
+- [`docs/PRODUCTION_REQUIREMENTS.md`](docs/PRODUCTION_REQUIREMENTS.md) — Kiểm toán repository hiện tại, yêu cầu nghiệp vụ Production và các quyết định cần chốt.
+- [`docs/ARCHITECTURE_OPTIONS.md`](docs/ARCHITECTURE_OPTIONS.md) — Phân tích tích hợp Firebase Auth Spark và so sánh 3 phương án kiến trúc Backend/Database.
+- [`docs/PRODUCTION_SECURITY_MODEL.md`](docs/PRODUCTION_SECURITY_MODEL.md) — Sơ đồ ranh giới tin cậy, 12 nguyên tắc bảo mật bắt buộc và mô hình mối đe dọa STRIDE.
+- [`docs/DATA_MODEL_PROPOSAL.md`](docs/DATA_MODEL_PROPOSAL.md) — Thiết kế Logical Relational Schema (19 bảng, khóa, ràng buộc, chỉ mục và cơ chế monotonic upsert).
+- [`docs/ARCHITECTURE_DECISION_RECORD.md`](docs/ARCHITECTURE_DECISION_RECORD.md) — Hồ sơ quyết định kiến trúc (`ADR-001`) và trả lời trực tiếp 7 câu hỏi quyết định.
+- [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode và lộ trình 10 Vertical Slices.
+- [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải 500 sinh viên/ngày.
