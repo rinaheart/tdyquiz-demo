@@ -31,14 +31,16 @@
 ### Giai đoạn B.1 — Production MVP Cốt lõi (Slices 1 → 8)
 
 #### Slice 1: Firebase Authentication (11-Field / 10-Check JWT Verification) + Race-Free One-Time Owner Bootstrap (`/api/auth/*`)
-- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`) qua 10 validation checks; khởi tạo bảng `system_settings` (kèm SQLite triggers bảo vệ bất biến bootstrap), `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only); và thực thi **One-Time Owner Bootstrap không race condition** cho `INITIAL_OWNER_EMAIL` (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings.key = 'owner_bootstrapped'` và `audit_logs` khi `changes() = 1`).
+- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`; và **1 nested field**: `firebase.sign_in_provider`) qua 10 validation checks; khởi tạo bảng `system_settings` (kèm SQLite triggers bảo vệ bất biến bootstrap), `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only); và thực thi **One-Time Owner Bootstrap không race condition** cho `INITIAL_OWNER_EMAIL` (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings.key = 'owner_bootstrapped'` và `audit_logs` khi `changes() = 1`).
 - **Phụ thuộc:** Người dùng phê duyệt ADR-001 và cung cấp `FIREBASE_PROJECT_ID` + `INITIAL_OWNER_EMAIL`.
-- **Kiểm thử nghiệm thu:**
-  - Token giả, hết hạn, thiếu/sai `auth_time`, sai `aud`/`iss`, sai `kid`/`alg`, `sign_in_provider !== 'google.com'`, thiếu/sai `email` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
-  - Email khớp `INITIAL_OWNER_EMAIL` nhận đúng role `owner` trong lần đầu tiên, ghi `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')`.
-  - Kiểm thử 2 request bootstrap đồng thời và kiểm thử trường hợp tài khoản mục tiêu không hợp lệ / bị khóa (`account_status = 'blocked'`): bảo đảm không bao giờ tạo marker `'owner_bootstrapped'` hoặc audit log giả khi `UPDATE app_users` ảnh hưởng 0 dòng.
-  - Sau khi đã bootstrap, nếu quyền Owner của tài khoản đó bị thu hồi trong DB, đăng nhập lại bằng `INITIAL_OWNER_EMAIL` **không bao giờ tự động cấp lại quyền Owner**.
-  - Thử chạy lệnh `UPDATE` hoặc `DELETE` trên `audit_logs` bị SQLite trigger chặn ngay lập tức.
+- **Kiểm thử nghiệm thu bắt buộc ở Phase B.1 (Mandatory Integration Tests):**
+  - **JWT Validator Tests:** Token giả, hết hạn, thiếu/sai `auth_time`, sai `aud`/`iss`, sai `kid`/`alg`, `firebase.sign_in_provider !== 'google.com'`, thiếu/sai `email` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
+  - **Owner Bootstrap Test 1 (First Valid Bootstrap):** Email khớp `INITIAL_OWNER_EMAIL` nhận đúng role `owner` trong lần đầu tiên, ghi `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')` (`changes = 1` trên cả 3 bảng).
+  - **Owner Bootstrap Test 2 (Concurrent Requests A & B):** Hai request bootstrap đồng thời chỉ tạo đúng 1 Owner, 1 marker `'owner_bootstrapped'` và 1 dòng `audit_logs('OWNER_BOOTSTRAPPED')`; request thứ hai thực thi no-op sạch (`0` dòng thay đổi) mà không gây lỗi 500.
+  - **Owner Bootstrap Test 3 (Zero-Row Update / Blocked or Invalid Target Account):** Khi bản ghi `app_users` mục tiêu không tồn tại hoặc đang ở trạng thái `account_status = 'blocked'`, Statement 1 cập nhật `0` dòng; tuyệt đối không tự mở khóa tài khoản `blocked`, không tạo marker `'owner_bootstrapped'` mồ côi và không ghi audit log giả.
+  - **Owner Bootstrap Test 4 (Existing Owner Guard):** Khi trong `app_users` đã có một Owner khác, bootstrap không nâng quyền thêm Owner thứ hai và không ghi đè marker.
+  - **Owner Bootstrap Test 5 (No Re-Bootstrap After Demotion/Revocation & Trigger Protection):** Sau khi marker `'owner_bootstrapped'` đã tồn tại, nếu quyền Owner của tài khoản ban đầu bị thu hồi/hạ quyền trong DB, đăng nhập lại bằng `INITIAL_OWNER_EMAIL` **không bao giờ tự động cấp lại quyền Owner**; thử chèn sai hoặc xóa/sửa marker `'owner_bootstrapped'` trực tiếp bị SQLite triggers trên `system_settings` chặn với `RAISE(ABORT, ...)`.
+  - **Audit Log Append-Only Test:** Thử chạy lệnh `UPDATE` hoặc `DELETE` trên `audit_logs` bị SQLite trigger chặn ngay lập tức.
 
 #### Slice 2: Accept List + Class Membership (~10 lớp × ~30 SV) & Access Requests (`/api/classes`, `/api/teacher/allowlist`, `/api/access-requests`)
 - **Mục tiêu:** Đưa toàn bộ luồng quản lý ~10 lớp học, thêm đơn lẻ / Bulk Add email vào `email_allowlist`, tự động ánh xạ sang `class_memberships` khi sinh viên đăng nhập, gửi yêu cầu truy cập và Giảng viên duyệt/từ chối/khóa tài khoản lên Cloudflare D1.
@@ -139,14 +141,14 @@ Bảng dưới đây là mẫu thu thập số liệu bắt buộc khi chạy c�
 
 ### 4.1. Ba Tầng Kiểm thử Bắt buộc
 1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, 11-field / 10-check JWT validator) không phụ thuộc mạng.
-2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ 20 bảng (19 bảng nghiệp vụ + 1 bảng `system_settings`), ràng buộc khóa ngoại, partial unique index, race-free one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
+2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ 20 bảng (19 bảng nghiệp vụ + 1 bảng `system_settings`), ràng buộc khóa ngoại, partial unique index, 5 kịch bản tích hợp của race-free one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
 3. **End-to-End Browser Verification (Playwright) & Load Test (50/100/150 CCU):** Kiểm thử toàn bộ kịch bản **Test A → Test G** trên giao diện thật, kiểm tra Restore Drill từ file backup `.sql`, và ghi nhận số liệu thực tế vào bảng Mục 3.3.
 
 ### 4.2. Checklist Nghiệm thu Trước khi Mở Domain `https://quiz.tdy.io.vn` (Release Gate)
 - [ ] `bun run lint`, `bun run test`, `bun run build` đạt 100% trên CI.
 - [ ] Demo Mode (`VITE_APP_MODE=demo`) vẫn hoạt động độc lập, không bị ảnh hưởng bởi mã nguồn Production.
-- [ ] Xác minh Firebase ID Token kiểm tra đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`) qua 10 validation checks.
-- [ ] One-Time Owner Bootstrap không race condition: chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')` khi `changes() = 1` (kèm trigger bảo vệ trên `system_settings`), không tự cấp lại quyền sau khi đã thu hồi.
+- [ ] Xác minh Firebase ID Token kiểm tra đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`; và **1 nested field**: `firebase.sign_in_provider`) qua 10 validation checks.
+- [ ] One-Time Owner Bootstrap không race condition: chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')` khi `changes() = 1` (kèm trigger bảo vệ trên `system_settings`), vượt qua đủ 5 bài kiểm thử tích hợp ở Slice 1.
 - [ ] Bảng `audit_logs` thực thi nghiêm ngặt append-only ở cả API lẫn SQLite Trigger.
 - [ ] Kiểm tra bảo mật Network payload: `POST /api/attempts/start` và `GET /api/attempts/:id` tuyệt đối không chứa `correctOptionId` hay `explanation`.
 - [ ] Kiểm tra D1 `EXPLAIN QUERY PLAN` cho mọi truy vấn: 100% sử dụng Index, số queries/invocation << 50.

@@ -29,11 +29,11 @@
 ==================== RANH GIỚI TIN CẬY SỐ 1 (API TRUST BOUNDARY) ================
   [Backend API / Authorization Layer (Cloudflare Worker API)]
    1. CORS & Origin Guard: Chỉ chấp nhận origin https://quiz.tdy.io.vn (và localhost khi dev)
-   2. JWT Verification (11 fields/parameters = 2 JOSE header params + 9 payload claims,
-      thực thi qua 10 validation checks):
-      - JOSE Header (2): alg ('RS256'), kid (khớp Google JWKS)
-      - JWT Payload (9): iss, aud, exp, iat, auth_time, sub, email,
-                         email_verified (true), firebase.sign_in_provider ('google.com')
+   2. JWT Verification (11 fields/parameters = 2 JOSE header params + 8 top-level JWT payload claims
+      + 1 nested field firebase.sign_in_provider, thực thi qua 10 validation checks):
+      - JOSE Header Parameters (2): alg ('RS256'), kid (khớp Google JWKS)
+      - Top-level JWT Payload Claims (8): iss, aud, exp, iat, auth_time, sub, email, email_verified (true)
+      - Nested Field trong claim `firebase` (1): firebase.sign_in_provider ('google.com')
    3. Database Identity & One-Time Bootstrap Resolution:
       - Ánh xạ (firebase_uid, normalized_email) -> app_users.id
       - Thực thi One-Time Owner Bootstrap không race condition (Conditional UPDATE trước,
@@ -93,25 +93,26 @@
   - Ở Production, xóa bỏ hoàn toàn cơ chế đăng nhập bằng email tự nhập trên API.
   - Địa chỉ email của người dùng hiện tại **chỉ được trích xuất duy nhất từ claim `payload.email` bên trong Firebase ID Token đã xác minh chữ ký số**, và luôn được chuẩn hóa `normalizeEmail(payload.email)` (`trim().toLowerCase()`).
 
-### 2.3. Xác minh Đầy đủ 11 Fields/Parameters của JWT (2 JOSE Header Parameters + 9 JWT Payload Claims — 10 Validation Checks)
+### 2.3. Xác minh Đầy đủ 11 Fields/Parameters của JWT (2 JOSE Header Parameters + 8 Top-Level JWT Payload Claims + 1 Nested Field `firebase.sign_in_provider` — 10 Validation Checks)
 - **Chuẩn hóa thuật ngữ kỹ thuật (RFC 7515 / RFC 7519):**
-  - Theo chuẩn JSON Web Signature (RFC 7515) và JSON Web Token (RFC 7519), các thuộc tính trong phần Header của token được gọi chính xác là **JOSE Header Parameters**, còn các thuộc tính trong phần Payload mới được gọi là **JWT Payload Claims**.
-  - Do đó, quy trình xác minh Firebase ID Token của TdyQuiz kiểm tra tổng cộng **11 fields/parameters**, bao gồm:
+  - Theo chuẩn JSON Web Signature (RFC 7515) và JSON Web Token (RFC 7519), các thuộc tính trong phần Header của token là **JOSE Header Parameters**, các thuộc tính cấp cao nhất trong phần Payload là **Top-Level JWT Payload Claims**, còn thuộc tính con nằm bên trong object claim `firebase` là **Nested Field**.
+  - Do đó, quy trình xác minh Firebase ID Token của TdyQuiz kiểm tra tổng cộng **11 fields/parameters**, được phân loại chính xác như sau:
     - **2 JOSE Header Parameters:** `alg`, `kid`.
-    - **9 JWT Payload Claims:** `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`.
-  - Khi triển khai trong bộ xác thực (validator), 11 fields/parameters này được tổ chức thành **10 điều kiện kiểm tra (10 Validation Checks)**, trong đó 2 payload claims `email` và `email_verified` được gom chung vào **Điều kiện kiểm tra số 9 (Verified Email Identity Check)** vì địa chỉ `email` chỉ có giá trị định danh trong TdyQuiz khi đi kèm trạng thái `email_verified === true` trong cùng một phép kiểm tra bất biến.
+    - **8 Top-Level JWT Payload Claims:** `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`.
+    - **1 Nested Field** (nằm trong top-level object claim `firebase`): `firebase.sign_in_provider` *(không gọi `firebase.sign_in_provider` là một top-level JWT claim độc lập)*.
+  - Khi triển khai trong bộ xác thực (validator), **11 fields/parameters** này được kiểm tra qua **10 điều kiện kiểm tra (10 Validation Checks)**, trong đó 2 top-level payload claims `email` và `email_verified` được gom chung vào **Điều kiện kiểm tra số 9 (Verified Email Identity Check)** vì địa chỉ `email` chỉ có giá trị định danh trong TdyQuiz khi đi kèm trạng thái `email_verified === true` trong cùng một phép kiểm tra bất biến.
 - **Danh sách 10 Điều kiện Kiểm tra (10 Validation Checks trên 11 Fields/Parameters):**
-  Sử dụng thư viện chuẩn `jose` (`jwtVerify` + `createRemoteJWKSet`) trên Cloudflare Worker kết hợp hàm kiểm tra claims hậu xác minh chữ ký. Một token chỉ được coi là hợp lệ khi thỏa mãn **đồng thời cả 10 điều kiện kiểm tra** (bao phủ đủ 2 JOSE header parameters và 9 JWT payload claims):
+  Sử dụng thư viện chuẩn `jose` (`jwtVerify` + `createRemoteJWKSet`) trên Cloudflare Worker kết hợp hàm kiểm tra hậu xác minh chữ ký. Một token chỉ được coi là hợp lệ khi thỏa mãn **đồng thời cả 10 điều kiện kiểm tra** (bao phủ đủ 2 JOSE header parameters, 8 top-level JWT payload claims và 1 nested field):
   1. **Check 1 — JOSE Header Parameter `alg`:** Phải bằng chính xác `"RS256"` (từ chối mọi thuật toán khác như `none` hoặc `HS256`).
   2. **Check 2 — JOSE Header Parameter `kid`:** Chuỗi khác rỗng, khớp với một khóa công khai đang hoạt động tại endpoint Google JWKS (`https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`).
-  3. **Check 3 — JWT Payload Claim `iss` (Issuer):** Phải bằng chính xác `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`.
-  4. **Check 4 — JWT Payload Claim `aud` (Audience):** Phải bằng chính xác `${env.FIREBASE_PROJECT_ID}`.
-  5. **Check 5 — JWT Payload Claim `exp` (Expiration Time):** Số nguyên UNIX timestamp (giây); phải ở tương lai (`exp > now - clockSkewSeconds`, với `clockSkewSeconds <= 30`).
-  6. **Check 6 — JWT Payload Claim `iat` (Issued At):** Số nguyên UNIX timestamp (giây); phải ở quá khứ (`iat <= now + clockSkewSeconds`).
-  7. **Check 7 — JWT Payload Claim `auth_time` (Authentication Time):** Số nguyên dương UNIX timestamp (giây) ghi nhận thời điểm người dùng thực sự đăng nhập; bắt buộc phải có mặt và nằm trong quá khứ (`typeof payload.auth_time === 'number' && payload.auth_time > 0 && payload.auth_time <= now + clockSkewSeconds && payload.auth_time <= payload.iat + clockSkewSeconds`).
-  8. **Check 8 — JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
-  9. **Check 9 — Hai JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
-  10. **Check 10 — JWT Payload Claim `firebase.sign_in_provider`:** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
+  3. **Check 3 — Top-Level JWT Payload Claim `iss` (Issuer):** Phải bằng chính xác `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`.
+  4. **Check 4 — Top-Level JWT Payload Claim `aud` (Audience):** Phải bằng chính xác `${env.FIREBASE_PROJECT_ID}`.
+  5. **Check 5 — Top-Level JWT Payload Claim `exp` (Expiration Time):** Số nguyên UNIX timestamp (giây); phải ở tương lai (`exp > now - clockSkewSeconds`, với `clockSkewSeconds <= 30`).
+  6. **Check 6 — Top-Level JWT Payload Claim `iat` (Issued At):** Số nguyên UNIX timestamp (giây); phải ở quá khứ (`iat <= now + clockSkewSeconds`).
+  7. **Check 7 — Top-Level JWT Payload Claim `auth_time` (Authentication Time):** Số nguyên dương UNIX timestamp (giây) ghi nhận thời điểm người dùng thực sự đăng nhập; bắt buộc phải có mặt và nằm trong quá khứ (`typeof payload.auth_time === 'number' && payload.auth_time > 0 && payload.auth_time <= now + clockSkewSeconds && payload.auth_time <= payload.iat + clockSkewSeconds`).
+  8. **Check 8 — Top-Level JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
+  9. **Check 9 — Hai Top-Level JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai top-level claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
+  10. **Check 10 — Nested Field `firebase.sign_in_provider` (bên trong object claim `firebase`):** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
   - Nếu bất kỳ điều kiện nào trong 10 điều kiện kiểm tra (11 fields/parameters) trên không thỏa mãn: trả về ngay `401 Unauthorized` và không truy cập database.
 
 ### 2.4. Giới hạn của Firebase ID Token & Cơ chế Khóa Tài khoản / Thu hồi Quyền Tức thời
@@ -287,9 +288,11 @@ WHERE u.id = ?1
 RETURNING id, action, created_at;
 ```
 
-#### 2.5.5. Cơ chế Bảo đảm Atomicity & Cách Xác định Bootstrap Thực sự Thành công
-1. **Bảo đảm Atomicity:**
-   - Theo tài liệu chính thức của Cloudflare D1 (`https://developers.cloudflare.com/d1/worker-api/d1-database/#batch`), `await env.DB.batch([stmt1, stmt2, stmt3])` gửi cả 3 câu lệnh tới D1 và thực thi chúng tuần tự trong **một SQLite transaction duy nhất**.
+#### 2.5.5. Cơ chế Bảo đảm Atomicity, Ngữ nghĩa `changes()` với Trigger & Cách Xác định Bootstrap Thực sự Thành công
+1. **Bảo đảm Atomicity & Ngữ nghĩa `changes()` theo tài liệu chính thức SQLite / D1:**
+   - Theo tài liệu chính thức của Cloudflare D1 (`https://developers.cloudflare.com/d1/worker-api/d1-database/#batch`, `https://developers.cloudflare.com/d1/sql-api/sql-statements/`) và SQLite (`https://www.sqlite.org/c3ref/changes.html`, `https://www.sqlite.org/lang_createtrigger.html`):
+     - `await env.DB.batch([stmt1, stmt2, stmt3])` gửi cả 3 câu lệnh tới D1 và thực thi chúng tuần tự trong **một SQLite transaction duy nhất**.
+     - Hàm SQL `changes()` (tương ứng `sqlite3_changes()`) trả về số dòng bị thay đổi bởi câu lệnh DML cấp cao nhất (`INSERT`, `UPDATE`, `DELETE`) vừa hoàn tất ngay liền trước đó trên cùng kết nối. Theo đặc tả `sqlite3_changes()` và `CREATE TRIGGER` của SQLite, các câu lệnh thực thi bên trong thân trigger có ngữ cảnh `changes()` cô lập riêng và không làm sai lệch giá trị `changes()` của câu lệnh cấp cao nhất sau khi trigger kết thúc; hơn nữa, trigger `trg_system_settings_owner_bootstrap_guard` (`BEFORE INSERT`) chỉ chạy câu lệnh kiểm tra `SELECT CASE ... RAISE(ABORT, ...)` (không chứa DML) và chỉ kích hoạt *sau khi* mệnh đề `SELECT ... WHERE changes() = 1` của Statement 2 đã đánh giá xong `changes() = 1` từ Statement 1.
    - Nếu cả 3 câu lệnh đều thỏa điều kiện, cả 3 thay đổi (`app_users`, `system_settings`, `audit_logs`) cùng được commit.
    - Nếu Statement 1 ảnh hưởng `0` dòng (`changes() = 0`), thì nhờ mệnh đề `WHERE ... AND u.system_role = 'owner' AND changes() = 1`, cả Statement 2 và Statement 3 đều chọn `0` dòng và chèn `0` dòng — toàn bộ batch kết thúc dưới dạng **no-op nguyên tử (0 dòng thay đổi trên cả 3 bảng)**, hoàn toàn không phụ thuộc vào việc `UPDATE 0 rows` có ném lỗi hay không.
    - Nếu có bất kỳ vi phạm bất biến nào (ví dụ lỗi khóa chính `PRIMARY KEY (key)` trên `system_settings` hoặc `RAISE(ABORT, ...)` từ trigger `trg_system_settings_owner_bootstrap_guard`), SQLite tự động rollback toàn bộ transaction.
@@ -298,11 +301,13 @@ RETURNING id, action, created_at;
    - Quá trình bootstrap được xác nhận là **vừa kích hoạt thành công trong request này** khi và chỉ khi:
      `updateRes.results.length === 1 && markerRes.results.length === 1 && auditRes.results.length === 1` (đồng thời `updateRes.meta.changes === 1`, `markerRes.meta.changes === 1`, `auditRes.meta.changes === 1`).
    - Nếu cả 3 mảng `results` đều có độ dài `0` (`length === 0`), nghĩa là hệ thống đã được bootstrap từ trước (hoặc tài khoản không đủ điều kiện) và batch vừa chạy là một **no-op an toàn**; Worker chỉ cần đọc bản ghi `app_users` hiện tại để trả về thông tin phiên đăng nhập thực tế.
-   - Nếu xảy ra bất kỳ trạng thái lệch nào (không thể xảy ra trên SQLite thực tế nhờ điều kiện dây chuyền và trigger, nhưng vẫn kiểm tra phòng thủ ở tầng ứng dụng: ví dụ `updateRes.results.length !== markerRes.results.length`), Worker lập tức ghi log cảnh báo nghiêm trọng và trả lỗi `500 Internal Server Error`.
+   - Nếu xảy ra bất kỳ trạng thái lệch nào (không thể xảy ra theo đặc tả SQLite nhờ điều kiện dây chuyền và trigger, nhưng vẫn kiểm tra phòng thủ ở tầng ứng dụng: ví dụ `updateRes.results.length !== markerRes.results.length`), Worker lập tức ghi log cảnh báo nghiêm trọng và trả lỗi `500 Internal Server Error`.
 
-#### 2.5.6. Phân tích Hành vi trên 5 Kịch bản Biên & Đồng thời (Edge Cases & Concurrency)
+#### 2.5.6. Phân tích Thiết kế Logic trên 5 Kịch bản Biên & Đồng thời (Logical Design Analysis — Sẽ Kiểm thử Tích hợp Thực tế ở Phase B.1)
 
-| Kịch bản | Trạng thái đầu vào | Diễn biến thực thi trong D1 Transaction (`db.batch`) | Kết quả cuối cùng |
+> **Lưu ý trung thực kỹ thuật:** Bảng dưới đây là **kết quả phân tích và kiểm chứng thiết kế logic** dựa trên ngữ nghĩa SQLite/D1 chính thức trong giai đoạn tài liệu Phase B.0.2. Hệ thống **chưa chạy kiểm thử tích hợp hoặc kiểm thử concurrency trên instance Cloudflare D1 thực tế** ở giai đoạn này; toàn bộ 5 kịch bản dưới đây là các bài kiểm thử tích hợp bắt buộc (`PENDING — Mandatory in Phase B.1 Slice 1`).
+
+| Kịch bản | Trạng thái đầu vào | Diễn biến thực thi theo thiết kế trong D1 Transaction (`db.batch`) | Kết quả kỳ vọng (Sẽ kiểm thử tích hợp ở Phase B.1) |
 |---|---|---|---|
 | **1. Hai request bootstrap đồng thời (Concurrent Requests A & B)** | Chủ sở hữu mở 2 tab hoặc nhấp đúp đăng nhập cùng lúc khi hệ thống mới tinh. | D1 thực thi tuần tự từng transaction trên single-threaded Durable Object:<br>• **Request A (vào trước):** Stmt 1 cập nhật 1 dòng (`system_role='owner'`, `changes()=1`) → Stmt 2 chèn 1 dòng `'owner_bootstrapped'` (`changes()=1`) → Stmt 3 chèn 1 dòng `audit_logs`. Commit thành công.<br>• **Request B (vào ngay sau):** Stmt 1 thấy `NOT EXISTS (... owner)` = FALSE và `NOT EXISTS (... 'owner_bootstrapped')` = FALSE → Stmt 1 cập nhật **0 dòng** (`changes()=0`). Stmt 2 thấy `changes()=1` là FALSE → chèn **0 dòng** (không bị lỗi trùng PK). Stmt 3 thấy `changes()=1` là FALSE → chèn **0 dòng**. | • Có đúng **1 Owner**.<br>• Có đúng **1 marker `'owner_bootstrapped'`**.<br>• Có đúng **1 bản ghi `OWNER_BOOTSTRAPPED` trong `audit_logs`**.<br>• Cả 2 tab của người dùng đều nhận phiên đăng nhập Owner hợp lệ, không tab nào bị lỗi 500. |
 | **2. Đã tồn tại một Owner khác (hoặc một Owner khác vừa được tạo gần như đồng thời)** | Trong `app_users` đã có 1 tài khoản mang `system_role = 'owner'`. | • Stmt 1 kiểm tra `NOT EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner')` → kết quả **FALSE** → Stmt 1 cập nhật **0 dòng** (`changes()=0`).<br>• Stmt 2 kiểm tra `u.system_role = 'owner'` (FALSE đối với user đang xét) và `changes() = 1` (FALSE) → chèn **0 dòng**.<br>• Stmt 3 kiểm tra `changes() = 1` (FALSE) → chèn **0 dòng**. | • Tài khoản mục tiêu **không** được nâng quyền.<br>• Không tạo marker giả, không tạo audit log giả. |
@@ -370,7 +375,7 @@ RETURNING id, action, created_at;
 
 | Mã | Mối đe dọa (Threat) | Phân loại | Biện pháp giảm thiểu trong Kiến trúc Đề xuất |
 |---|---|---|---|
-| **T-01** | Giả mạo danh tính hoặc dùng email chưa xác minh để khớp Accept List | **Spoofing** | Xác minh đầy đủ **11 fields/parameters** của Firebase ID Token (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`, `firebase.sign_in_provider === 'google.com'`) qua 10 validation checks. |
+| **T-01** | Giả mạo danh tính hoặc dùng email chưa xác minh để khớp Accept List | **Spoofing** | Xác minh đầy đủ **11 fields/parameters** của Firebase ID Token (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`; và **1 nested field**: `firebase.sign_in_provider === 'google.com'`) qua 10 validation checks. |
 | **T-02** | Sửa đổi gói tin autosave hoặc gửi gói tin cũ đè đáp án mới | **Tampering** | Kiểm tra quyền sở hữu `attempt.user_id`, kiểm tra `option_id` thuộc câu hỏi, và enforce `incoming_revision > existing_revision` ngay trong câu lệnh SQL. |
 | **T-03** | Chối bỏ hoặc xóa dấu vết duyệt/xóa sinh viên, thay đổi quyền | **Repudiation** | Bảng `audit_logs` thực thi chính sách **append-only** ở cả tầng API/Repository (chỉ có `INSERT`) và tầng Database (SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers chặn sửa/xóa). |
 | **T-04** | Trích xuất đáp án đúng từ bundle JS hoặc từ API khi đang làm bài | **Information Disclosure** | Xóa ngân hàng ~500 câu hỏi Production khỏi frontend bundle; API `startAttempt`/`getAttempt` chỉ chiếu các cột của `StudentQuestionPayload`. |

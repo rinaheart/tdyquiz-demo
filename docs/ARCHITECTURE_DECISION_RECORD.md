@@ -32,7 +32,7 @@ Chúng tôi giữ nguyên và củng cố **Phương án A (Option A)** làm ki�
 
 1. **Tương thích 100% với Firebase Auth Spark mà không cần gói Blaze trả phí:**
    - Khi giữ dự án ở chế độ **Firebase Authentication thông thường trên gói Spark** (không bật nâng cấp *Identity Platform*), Google Sign-In hoàn toàn miễn phí (`$0/tháng`, không cần thẻ tín dụng, chỉ chịu operational rate limits chống lạm dụng). Kể cả trong trường hợp dự án bật *Identity Platform* trên gói Spark (giới hạn 3.000 DAU/ngày), quy mô **~300 sinh viên** của TdyQuiz chỉ sử dụng tối đa ~10% trần DAU này.
-   - Cloudflare Worker xác minh trực tiếp chữ ký `RS256` và đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`) của Firebase ID Token qua bộ khóa công khai Google JWKS thông qua 10 điều kiện kiểm tra (10 validation checks).
+   - Cloudflare Worker xác minh trực tiếp chữ ký `RS256` và đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`; và **1 nested field**: `firebase.sign_in_provider`) của Firebase ID Token qua bộ khóa công khai Google JWKS thông qua 10 điều kiện kiểm tra (10 validation checks).
    - Không cần dùng Firebase Cloud Functions hay Blocking Functions, không cần Custom Claims (`role: 'authenticated'`), và không cần lưu trữ Firebase Service Account Private Key.
 2. **Dư dả Hạn mức trên Cloudflare Workers + D1 Free Tier cho 300 Sinh viên & 500 Câu hỏi:**
    - **Dung lượng lưu trữ:** 1 môn học với 500 câu hỏi và toàn bộ lịch sử làm bài của 300 sinh viên trên 20 bảng trong cả học kỳ chỉ chiếm **< 20 MB**, tức chưa tới **4%** giới hạn `500 MB/database` của D1 Free.
@@ -83,7 +83,7 @@ Chúng tôi giữ nguyên và củng cố **Phương án A (Option A)** làm ki�
 4. **Firestore có thực sự phù hợp với dữ liệu quan hệ của TdyQuiz không?**
    **KHÔNG.** Dữ liệu quan hệ chặt chẽ (20 bảng) và hạn mức 50.000 reads / 20.000 writes mỗi ngày trên gói Spark không phù hợp cho bài toán rút câu hỏi theo độ khó và autosave liên tục.
 5. **Phương án nào có ranh giới bảo mật tốt nhất với chi phí $0?**
-   **Phương án A.** Database D1 hoàn toàn không lộ endpoint ra Internet; xác minh JWT đầy đủ **11 fields/parameters (2 JOSE header parameters + 9 JWT payload claims)** qua Google JWKS; khóa tài khoản có hiệu lực tức thời (0 giây); bootstrap Owner một lần duy nhất không race condition qua `system_settings`; và `audit_logs` được bảo vệ append-only bằng cả API lẫn SQLite Trigger.
+   **Phương án A.** Database D1 hoàn toàn không lộ endpoint ra Internet; xác minh JWT đầy đủ **11 fields/parameters (2 JOSE header parameters + 8 top-level JWT payload claims + 1 nested field `firebase.sign_in_provider`)** qua Google JWKS; khóa tài khoản có hiệu lực tức thời (0 giây); bootstrap Owner một lần duy nhất không race condition qua `system_settings`; và `audit_logs` được bảo vệ append-only bằng cả API lẫn SQLite Trigger.
 6. **Phương án nào dễ bảo trì nhất?**
    **Phương án A.** Tái sử dụng trực tiếp các hàm thuần TypeScript (`src/utils/email.ts`, `quiz.ts`, `scoring.ts`) giữa Frontend và Worker API, cùng một quy trình test và build.
 7. **Những quyết định nghiệp vụ nào phải chốt trước khi thiết kế SQL?**

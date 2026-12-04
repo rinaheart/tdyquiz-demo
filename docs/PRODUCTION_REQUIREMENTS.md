@@ -92,7 +92,7 @@ Với quy mô MVP **~10 lớp × ~30 sinh viên/lớp (~300 sinh viên)** cùng 
 | **5. Access Request** | `access_requests` | Yêu cầu xin vào một lớp cụ thể (`email`, `user_id`, `requested_class_id`, `status`: `pending \| approved \| rejected`, `reviewed_by`, `reviewed_at`). |
 
 #### Quy trình đối chiếu khi Sinh viên đăng nhập Google:
-1. Sinh viên đăng nhập Google qua Firebase Auth → Backend xác minh ID Token đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`, `firebase.sign_in_provider === 'google.com'`) thông qua 10 validation checks.
+1. Sinh viên đăng nhập Google qua Firebase Auth → Backend xác minh ID Token đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`; và **1 nested field**: `firebase.sign_in_provider === 'google.com'`) thông qua 10 validation checks.
 2. Backend chuẩn hóa `email = normalizeEmail(token.email)`.
 3. Tìm hoặc tạo bản ghi `app_users` và `user_identities` gắn với `firebase_uid` và `email`.
 4. Nếu `app_users.account_status === 'blocked'` → chặn toàn bộ API học tập và cả API gửi yêu cầu mới.
