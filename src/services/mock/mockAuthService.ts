@@ -79,6 +79,22 @@ export class MockAuthService implements IAuthService {
     return session;
   }
 
+  public async signInWithGoogle(): Promise<AuthSession> {
+    throw new Error(
+      'Chế độ Demo không sử dụng Google Sign-In thật. Vui lòng chọn tài khoản mẫu hoặc nhập email Demo.'
+    );
+  }
+
+  public async bootstrapOwner(): Promise<AuthSession> {
+    throw new Error(
+      'Khởi tạo Owner chỉ khả dụng trong chế độ Production.'
+    );
+  }
+
+  public async syncProfileEmail(): Promise<AuthSession | null> {
+    return this.getCurrentSession();
+  }
+
   public async refreshSession(): Promise<AuthSession | null> {
     return this.getCurrentSession();
   }

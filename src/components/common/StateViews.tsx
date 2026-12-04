@@ -1,7 +1,12 @@
 import React from 'react';
 import { AlertCircle, Info, Inbox } from 'lucide-react';
+import { resolveAppRuntimeMode } from '../../services/serviceFactory';
 
 export function DemoModeBanner({ compact = false }: { compact?: boolean }) {
+  if (resolveAppRuntimeMode() !== 'demo') {
+    return null;
+  }
+
   return (
     <div
       className={`flex items-start gap-2.5 rounded-lg border border-[#D4E4E0] bg-[#EBF5F3] text-[#0B5D56] ${

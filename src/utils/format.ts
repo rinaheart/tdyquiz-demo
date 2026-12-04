@@ -1,4 +1,4 @@
-import type { AccessStatus, AttemptStatus } from '../types/domain';
+import type { AccessStatus, AttemptStatus, Difficulty } from '../types/domain';
 
 export function formatDateTimeVi(isoString: string | null | undefined): string {
   if (!isoString) {
@@ -45,4 +45,15 @@ export function getAccessStatusLabel(status: AccessStatus): string {
 
 export function getAttemptStatusLabel(status: AttemptStatus): string {
   return status === 'submitted' ? 'Đã nộp' : 'Đang làm';
+}
+
+export function formatDifficultyLabel(difficulty: Difficulty): string {
+  switch (difficulty) {
+    case 'easy':
+      return 'Dễ (Easy)';
+    case 'medium':
+      return 'Trung bình (Medium)';
+    case 'hard':
+      return 'Khó (Hard)';
+  }
 }

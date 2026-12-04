@@ -7,21 +7,36 @@ import type {
   AllowlistEntry,
   AllowlistInput,
   AppUser,
+  AssignTeacherInput,
   Attempt,
   AttemptHistoryRow,
   AttemptResponse,
   AttemptResultPayload,
+  ChapterSetupInput,
+  ClassInput,
   Course,
+  CourseSetupInput,
   CreateAccessRequestInput,
   DemoClass,
+  Difficulty,
+  LessonSetupInput,
+  ManagedClass,
+  ManagedQuestion,
   Question,
+  QuestionImportCommitResult,
+  QuestionImportPreview,
+  QuestionImportPreviewRow,
+  QuestionInput,
+  QuestionStatus,
   QuizConfig,
   SaveResponseInput,
   SaveResponseResult,
   StartAttemptInput,
   StudentDashboardSummary,
+  TeacherAccountSummary,
   TeacherDashboardSummary,
   Topic,
+  TopicSetupInput,
   TopicWithStats,
 } from '../../types/domain';
 import {
@@ -40,6 +55,7 @@ import type { IAuthService } from '../interfaces/authService';
 import type {
   BulkAddAllowlistResult,
   IDataService,
+  QuestionListFilter,
 } from '../interfaces/dataService';
 import type { MockDemoStore } from './mockStore';
 
@@ -59,6 +75,9 @@ export class MockDataService implements IDataService {
   private readonly store: MockDemoStore;
   private readonly authService: IAuthService;
   private readonly rng: () => number;
+  private demoClasses: ManagedClass[];
+  private demoCourses: Course[];
+  private demoQuestions: ManagedQuestion[];
 
   constructor(
     store: MockDemoStore,
@@ -68,6 +87,34 @@ export class MockDataService implements IDataService {
     this.store = store;
     this.authService = authService;
     this.rng = rng;
+    this.demoClasses = this.buildInitialDemoClasses();
+    this.demoCourses = JSON.parse(JSON.stringify(SEED_COURSES)) as Course[];
+    this.demoQuestions = this.buildInitialDemoQuestions();
+  }
+
+  private buildInitialDemoClasses(): ManagedClass[] {
+    const nowIso = '2026-09-01T00:00:00.000Z';
+    return SEED_CLASSES.map((cls) => ({
+      ...cls,
+      ownerTeacherId: 'al-teacher-01',
+      ownerTeacherEmail: 'teacher@example.test',
+      isArchived: false,
+      createdAt: nowIso,
+    }));
+  }
+
+  private buildInitialDemoQuestions(): ManagedQuestion[] {
+    const nowIso = '2026-09-01T00:00:00.000Z';
+    return (JSON.parse(JSON.stringify(SEED_QUESTIONS)) as Question[]).map(
+      (q) => ({
+        ...q,
+        status: 'published' as QuestionStatus,
+        version: 1,
+        externalCode: q.id.toUpperCase(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+    );
   }
 
   private async requireActiveUser(): Promise<AppUser> {
@@ -87,14 +134,16 @@ export class MockDataService implements IDataService {
 
   private async requireTeacher(): Promise<AppUser> {
     const user = await this.requireActiveUser();
-    if (user.role !== 'teacher') {
+    if (user.role !== 'teacher' && user.role !== 'owner') {
       throw new Error('Chỉ giảng viên mới có quyền thực hiện thao tác này.');
     }
     return user;
   }
 
   private requireValidClassId(classId: string): DemoClass {
-    const found = SEED_CLASSES.find((cls) => cls.id === classId);
+    const found = this.demoClasses.find(
+      (cls) => cls.id === classId && !cls.isArchived
+    );
     if (!found) {
       throw new Error(`Mã lớp "${classId}" không tồn tại trong hệ thống.`);
     }
@@ -103,7 +152,7 @@ export class MockDataService implements IDataService {
 
   private getAllTopicLookups(): TopicLookup[] {
     const list: TopicLookup[] = [];
-    for (const course of SEED_COURSES) {
+    for (const course of this.demoCourses) {
       for (const chapter of course.chapters) {
         for (const lesson of chapter.lessons) {
           for (const topic of lesson.topics) {
@@ -125,7 +174,9 @@ export class MockDataService implements IDataService {
   }
 
   private getQuestionsForTopic(topicId: string): Question[] {
-    return SEED_QUESTIONS.filter((q) => q.topicId === topicId);
+    return this.demoQuestions.filter(
+      (q) => q.topicId === topicId && q.status === 'published'
+    );
   }
 
   private buildTopicWithStats(
@@ -172,10 +223,10 @@ export class MockDataService implements IDataService {
   }
 
   private getAccessibleCoursesForUser(user: AppUser): Course[] {
-    if (user.role === 'teacher') {
-      return SEED_COURSES;
+    if (user.role === 'teacher' || user.role === 'owner') {
+      return this.demoCourses;
     }
-    return SEED_COURSES.filter((course) =>
+    return this.demoCourses.filter((course) =>
       course.allowedClassIds.some((cid) => user.classIds.includes(cid))
     );
   }
@@ -184,7 +235,7 @@ export class MockDataService implements IDataService {
     attempt: Attempt,
     lookup: TopicLookup
   ): ActiveAttemptPayload {
-    const questionMap = new Map(SEED_QUESTIONS.map((q) => [q.id, q]));
+    const questionMap = new Map(this.demoQuestions.map((q) => [q.id, q]));
     const questions = attempt.questionIds
       .map((qid) => {
         const question = questionMap.get(qid);
@@ -248,7 +299,15 @@ export class MockDataService implements IDataService {
   }
 
   public async listClasses(): Promise<DemoClass[]> {
-    return SEED_CLASSES;
+    return this.demoClasses
+      .filter((cls) => !cls.isArchived)
+      .map(({ id, code, name, academicYear, description }) => ({
+        id,
+        code,
+        name,
+        academicYear,
+        description,
+      }));
   }
 
   public async listCatalog(): Promise<Course[]> {
@@ -419,7 +478,7 @@ export class MockDataService implements IDataService {
       throw new Error('Số revision không hợp lệ.');
     }
 
-    const question = SEED_QUESTIONS.find((q) => q.id === input.questionId);
+    const question = this.demoQuestions.find((q) => q.id === input.questionId);
     if (!question) {
       throw new Error('Không tìm thấy dữ liệu câu hỏi trong ngân hàng.');
     }
@@ -526,7 +585,7 @@ export class MockDataService implements IDataService {
       attempt,
       topicTitle: lookup?.topic.title ?? 'Chủ đề',
       courseTitle: lookup?.course.title ?? 'Khóa học',
-      questionBank: SEED_QUESTIONS,
+      questionBank: this.demoQuestions,
       responses,
       submittedAt,
     });
@@ -557,7 +616,11 @@ export class MockDataService implements IDataService {
     if (!result) {
       throw new Error('Không tìm thấy kết quả bài làm.');
     }
-    if (result.userId !== user.id && user.role !== 'teacher') {
+    if (
+      result.userId !== user.id &&
+      user.role !== 'teacher' &&
+      user.role !== 'owner'
+    ) {
       throw new Error('Bạn không có quyền xem kết quả bài làm của người khác.');
     }
     return result;
@@ -656,7 +719,7 @@ export class MockDataService implements IDataService {
     const students = allowlist.filter((e) => e.role === 'student');
 
     return {
-      classesCount: SEED_CLASSES.length,
+      classesCount: this.demoClasses.filter((c) => !c.isArchived).length,
       totalStudentsCount: students.length,
       activeAccountsCount: students.filter((s) => s.status === 'active').length,
       blockedAccountsCount: students.filter((s) => s.status === 'blocked')
@@ -1050,8 +1113,592 @@ export class MockDataService implements IDataService {
     return updated;
   }
 
+  public async listTeacherQuestions(
+    filters?: QuestionListFilter
+  ): Promise<ManagedQuestion[]> {
+    await this.requireTeacher();
+    const searchLower = filters?.search?.trim().toLowerCase() ?? '';
+    return this.demoQuestions.filter((q) => {
+      if (filters?.topicId && q.topicId !== filters.topicId) return false;
+      if (filters?.difficulty && q.difficulty !== filters.difficulty) {
+        return false;
+      }
+      if (filters?.status && q.status !== filters.status) return false;
+      if (searchLower) {
+        const hay = `${q.stem} ${q.explanation} ${q.externalCode ?? ''}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    });
+  }
+
+  public async createQuestion(input: QuestionInput): Promise<ManagedQuestion> {
+    await this.requireTeacher();
+    if (!this.findTopicLookup(input.topicId)) {
+      throw new Error('Chủ đề được chọn không tồn tại.');
+    }
+    const nowIso = new Date().toISOString();
+    const created: ManagedQuestion = {
+      id: createId('q'),
+      topicId: input.topicId.trim(),
+      difficulty: input.difficulty,
+      stem: input.stem.trim(),
+      options: input.options.map((o) => ({
+        id: o.id.trim().toUpperCase(),
+        text: o.text.trim(),
+      })),
+      correctOptionId: input.correctOptionId.trim().toUpperCase(),
+      explanation: input.explanation.trim(),
+      status: input.status ?? 'published',
+      version: 1,
+      externalCode: input.externalCode?.trim() || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.demoQuestions = [created, ...this.demoQuestions];
+    return created;
+  }
+
+  public async updateQuestion(
+    id: string,
+    input: Partial<QuestionInput>
+  ): Promise<ManagedQuestion> {
+    await this.requireTeacher();
+    const idx = this.demoQuestions.findIndex((q) => q.id === id);
+    if (idx < 0) {
+      throw new Error('Không tìm thấy câu hỏi.');
+    }
+    const cur = this.demoQuestions[idx];
+    const updated: ManagedQuestion = {
+      ...cur,
+      topicId: input.topicId !== undefined ? input.topicId.trim() : cur.topicId,
+      difficulty: input.difficulty ?? cur.difficulty,
+      stem: input.stem !== undefined ? input.stem.trim() : cur.stem,
+      options:
+        input.options !== undefined
+          ? input.options.map((o) => ({
+              id: o.id.trim().toUpperCase(),
+              text: o.text.trim(),
+            }))
+          : cur.options,
+      correctOptionId:
+        input.correctOptionId !== undefined
+          ? input.correctOptionId.trim().toUpperCase()
+          : cur.correctOptionId,
+      explanation:
+        input.explanation !== undefined
+          ? input.explanation.trim()
+          : cur.explanation,
+      status: input.status ?? cur.status,
+      externalCode:
+        input.externalCode !== undefined
+          ? input.externalCode.trim() || undefined
+          : cur.externalCode,
+      version: cur.version + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    this.demoQuestions[idx] = updated;
+    return updated;
+  }
+
+  public async publishQuestion(id: string): Promise<ManagedQuestion> {
+    return this.updateQuestion(id, { status: 'published' });
+  }
+
+  public async archiveQuestion(id: string): Promise<ManagedQuestion> {
+    return this.updateQuestion(id, { status: 'archived' });
+  }
+
+  private parseDemoImportItems(input: {
+    format: 'csv' | 'json';
+    content: string;
+  }): {
+    preview: QuestionImportPreview;
+    validInputs: QuestionInput[];
+  } {
+    const validTopics = new Set(this.getAllTopicLookups().map((t) => t.topic.id));
+    const rows: QuestionImportPreviewRow[] = [];
+    const validInputs: QuestionInput[] = [];
+
+    if (input.format === 'json') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(input.content);
+      } catch {
+        throw new Error('Nội dung JSON không hợp lệ.');
+      }
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { questions?: unknown[] }).questions)
+          ? (parsed as { questions: unknown[] }).questions
+          : [];
+      list.forEach((raw, idx) => {
+        const rec = (raw ?? {}) as Record<string, unknown>;
+        const topicId = String(rec.topicId ?? rec.topic_id ?? '').trim();
+        const difficulty = String(rec.difficulty ?? '').trim() as Difficulty;
+        const stem = String(rec.stem ?? '').trim();
+        const optionsRaw = Array.isArray(rec.options) ? rec.options : [];
+        const options = optionsRaw.map((o) => {
+          const opt = (o ?? {}) as Record<string, unknown>;
+          return {
+            id: String(opt.id ?? '').trim().toUpperCase(),
+            text: String(opt.text ?? '').trim(),
+          };
+        });
+        const correctOptionId = String(
+          rec.correctOptionId ?? rec.correct_option_id ?? rec.correct_option ?? ''
+        )
+          .trim()
+          .toUpperCase();
+        const explanation = String(rec.explanation ?? '').trim();
+        const externalCode = rec.externalCode
+          ? String(rec.externalCode).trim()
+          : rec.external_code
+            ? String(rec.external_code).trim()
+            : undefined;
+        const status = (
+          rec.status === 'draft' || rec.status === 'archived'
+            ? rec.status
+            : 'published'
+        ) as QuestionStatus;
+
+        const errors: string[] = [];
+        if (!topicId || !validTopics.has(topicId)) {
+          errors.push(`Topic "${topicId}" không tồn tại`);
+        }
+        if (
+          difficulty !== 'easy' &&
+          difficulty !== 'medium' &&
+          difficulty !== 'hard'
+        ) {
+          errors.push('Độ khó không hợp lệ');
+        }
+        if (stem.length < 5) {
+          errors.push('Nội dung câu hỏi quá ngắn');
+        }
+        if (options.length < 2 || options.some((o) => !o.id || !o.text)) {
+          errors.push('Phương án lựa chọn không đầy đủ');
+        }
+        if (!options.some((o) => o.id === correctOptionId)) {
+          errors.push('Đáp án đúng không khớp phương án');
+        }
+
+        const isValid = errors.length === 0;
+        rows.push({
+          rowNumber: idx + 1,
+          externalCode,
+          topicId,
+          difficulty,
+          stemPreview: stem.slice(0, 80),
+          isValid,
+          errors,
+        });
+        if (isValid) {
+          validInputs.push({
+            topicId,
+            difficulty,
+            stem,
+            options,
+            correctOptionId,
+            explanation: explanation || 'Đáp án đúng đã được xác nhận.',
+            status,
+            externalCode,
+          });
+        }
+      });
+    } else {
+      const lines = input.content
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      if (lines.length < 2) {
+        return {
+          preview: {
+            format: 'csv',
+            totalRows: 0,
+            validCount: 0,
+            invalidCount: 0,
+            rows: [],
+          },
+          validInputs: [],
+        };
+      }
+      const splitCsvLine = (line: string): string[] => {
+        const out: string[] = [];
+        let cur = '';
+        let inQuotes = false;
+        for (let i = 0; i < line.length; i += 1) {
+          const ch = line[i];
+          if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+              cur += '"';
+              i += 1;
+            } else {
+              inQuotes = !inQuotes;
+            }
+          } else if (ch === ',' && !inQuotes) {
+            out.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        out.push(cur.trim());
+        return out;
+      };
+      const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+      for (let i = 1; i < lines.length; i += 1) {
+        const cols = splitCsvLine(lines[i]);
+        const rowMap: Record<string, string> = {};
+        headers.forEach((h, idx) => {
+          rowMap[h] = cols[idx] ?? '';
+        });
+        const topicId = (rowMap.topic_id ?? '').trim();
+        const difficulty = (rowMap.difficulty ?? '').trim() as Difficulty;
+        const stem = (rowMap.stem ?? '').trim();
+        const options = [
+          { id: 'A', text: (rowMap.option_a ?? '').trim() },
+          { id: 'B', text: (rowMap.option_b ?? '').trim() },
+          { id: 'C', text: (rowMap.option_c ?? '').trim() },
+          { id: 'D', text: (rowMap.option_d ?? '').trim() },
+        ].filter((o) => o.text.length > 0);
+        const correctOptionId = (
+          rowMap.correct_option_id ||
+          rowMap.correct_option ||
+          ''
+        )
+          .trim()
+          .toUpperCase();
+        const explanation = (rowMap.explanation ?? '').trim();
+        const externalCode = (rowMap.external_code ?? '').trim() || undefined;
+        const status = (
+          rowMap.status === 'draft' || rowMap.status === 'archived'
+            ? rowMap.status
+            : 'published'
+        ) as QuestionStatus;
+
+        const errors: string[] = [];
+        if (!topicId || !validTopics.has(topicId)) {
+          errors.push(`Topic "${topicId}" không tồn tại`);
+        }
+        if (
+          difficulty !== 'easy' &&
+          difficulty !== 'medium' &&
+          difficulty !== 'hard'
+        ) {
+          errors.push('Độ khó không hợp lệ');
+        }
+        if (stem.length < 5) {
+          errors.push('Nội dung câu hỏi quá ngắn');
+        }
+        if (options.length < 2) {
+          errors.push('Cần tối thiểu 2 phương án');
+        }
+        if (!options.some((o) => o.id === correctOptionId)) {
+          errors.push('Đáp án đúng không khớp phương án');
+        }
+
+        const isValid = errors.length === 0;
+        rows.push({
+          rowNumber: i,
+          externalCode,
+          topicId,
+          difficulty,
+          stemPreview: stem.slice(0, 80),
+          isValid,
+          errors,
+        });
+        if (isValid) {
+          validInputs.push({
+            topicId,
+            difficulty,
+            stem,
+            options,
+            correctOptionId,
+            explanation: explanation || 'Đáp án đúng đã được xác nhận.',
+            status,
+            externalCode,
+          });
+        }
+      }
+    }
+
+    const validCount = rows.filter((r) => r.isValid).length;
+    return {
+      preview: {
+        format: input.format,
+        totalRows: rows.length,
+        validCount,
+        invalidCount: rows.length - validCount,
+        rows,
+      },
+      validInputs,
+    };
+  }
+
+  public async previewQuestionImport(input: {
+    format: 'csv' | 'json';
+    content: string;
+  }): Promise<QuestionImportPreview> {
+    await this.requireTeacher();
+    return this.parseDemoImportItems(input).preview;
+  }
+
+  public async commitQuestionImport(input: {
+    format: 'csv' | 'json';
+    content: string;
+  }): Promise<QuestionImportCommitResult> {
+    await this.requireTeacher();
+    const { preview, validInputs } = this.parseDemoImportItems(input);
+    for (const item of validInputs) {
+      await this.createQuestion(item);
+    }
+    return {
+      format: input.format,
+      totalRows: preview.totalRows,
+      importedCount: validInputs.length,
+      skippedInvalidCount: preview.invalidCount,
+      chunksCommitted: validInputs.length > 0 ? 1 : 0,
+    };
+  }
+
+  public async createClass(input: ClassInput): Promise<ManagedClass> {
+    const teacher = await this.requireTeacher();
+    const code = input.code.trim().toUpperCase();
+    const name = input.name.trim();
+    const academicYear = input.academicYear.trim();
+    const description = (input.description ?? '').trim();
+    if (!code || !name || !academicYear) {
+      throw new Error('Mã lớp, tên lớp và năm học không được để trống.');
+    }
+    if (
+      this.demoClasses.some((c) => c.code.toUpperCase() === code)
+    ) {
+      throw new Error(`Mã lớp "${code}" đã tồn tại.`);
+    }
+    const created: ManagedClass = {
+      id: createId('cls'),
+      code,
+      name,
+      academicYear,
+      description,
+      ownerTeacherId: input.ownerTeacherId ?? teacher.id,
+      ownerTeacherEmail: teacher.email,
+      isArchived: false,
+      createdAt: new Date().toISOString(),
+    };
+    this.demoClasses = [...this.demoClasses, created];
+    return created;
+  }
+
+  public async updateClass(
+    id: string,
+    input: Partial<ClassInput>
+  ): Promise<ManagedClass> {
+    await this.requireTeacher();
+    const idx = this.demoClasses.findIndex((c) => c.id === id);
+    if (idx < 0) {
+      throw new Error('Không tìm thấy lớp học.');
+    }
+    const cur = this.demoClasses[idx];
+    const updated: ManagedClass = {
+      ...cur,
+      code: input.code !== undefined ? input.code.trim().toUpperCase() : cur.code,
+      name: input.name !== undefined ? input.name.trim() : cur.name,
+      academicYear:
+        input.academicYear !== undefined
+          ? input.academicYear.trim()
+          : cur.academicYear,
+      description:
+        input.description !== undefined
+          ? input.description.trim()
+          : cur.description,
+      ownerTeacherId:
+        input.ownerTeacherId !== undefined
+          ? input.ownerTeacherId
+          : cur.ownerTeacherId,
+    };
+    this.demoClasses[idx] = updated;
+    return updated;
+  }
+
+  public async archiveClass(id: string): Promise<ManagedClass> {
+    await this.requireTeacher();
+    const idx = this.demoClasses.findIndex((c) => c.id === id);
+    if (idx < 0) {
+      throw new Error('Không tìm thấy lớp học.');
+    }
+    this.demoClasses[idx] = { ...this.demoClasses[idx], isArchived: true };
+    return this.demoClasses[idx];
+  }
+
+  public async listTeachers(): Promise<TeacherAccountSummary[]> {
+    await this.requireTeacher();
+    return this.store
+      .getAllowlist()
+      .filter((e) => e.role === 'teacher' || e.role === 'owner')
+      .map((e) => ({
+        id: e.id,
+        email: e.email,
+        displayName: e.displayName,
+        role: e.role,
+        accessStatus: e.status,
+        assignedClassIds: e.classId ? [e.classId] : [],
+      }));
+  }
+
+  public async assignTeacher(
+    input: AssignTeacherInput
+  ): Promise<TeacherAccountSummary> {
+    const current = await this.requireTeacher();
+    const email = normalizeEmail(input.email);
+    if (!isValidEmail(email)) {
+      throw new Error('Địa chỉ email giảng viên không hợp lệ.');
+    }
+    const allowlist = this.store.getAllowlist();
+    const idx = allowlist.findIndex((e) => normalizeEmail(e.email) === email);
+    const now = new Date().toISOString();
+    const targetRole = input.role === 'student' ? 'student' : 'teacher';
+    const classId =
+      input.assignClassIds?.[0] ?? this.demoClasses[0]?.id ?? 'cls-yk24a';
+
+    let savedEntry: AllowlistEntry;
+    if (idx >= 0) {
+      savedEntry = {
+        ...allowlist[idx],
+        role: targetRole,
+        status: 'active',
+        displayName: input.displayName?.trim() || allowlist[idx].displayName,
+        classId,
+      };
+      allowlist[idx] = savedEntry;
+      this.store.saveAllowlist(allowlist);
+    } else {
+      savedEntry = {
+        id: createId('al'),
+        email,
+        displayName: input.displayName?.trim() || email.split('@')[0],
+        classId,
+        role: targetRole,
+        status: 'active',
+        createdAt: now,
+        approvedAt: now,
+        approvedBy: current.email,
+      };
+      this.store.saveAllowlist([savedEntry, ...allowlist]);
+    }
+    return {
+      id: savedEntry.id,
+      email: savedEntry.email,
+      displayName: savedEntry.displayName,
+      role: savedEntry.role,
+      accessStatus: savedEntry.status,
+      assignedClassIds: input.assignClassIds ?? [classId],
+    };
+  }
+
+  public async createCourse(input: CourseSetupInput): Promise<Course> {
+    const teacher = await this.requireTeacher();
+    const created: Course = {
+      id: createId('course'),
+      code: input.code.trim().toUpperCase(),
+      title: input.title.trim(),
+      description: (input.description ?? '').trim(),
+      instructorName: input.instructorName?.trim() || teacher.displayName,
+      allowedClassIds: input.classIds ?? [],
+      chapters: [],
+    };
+    this.demoCourses = [...this.demoCourses, created];
+    return created;
+  }
+
+  public async setCourseClasses(
+    courseId: string,
+    classIds: string[]
+  ): Promise<void> {
+    await this.requireTeacher();
+    const course = this.demoCourses.find((c) => c.id === courseId);
+    if (!course) {
+      throw new Error('Không tìm thấy khóa học.');
+    }
+    course.allowedClassIds = [...classIds];
+  }
+
+  public async createChapter(
+    input: ChapterSetupInput
+  ): Promise<{ id: string; title: string; order: number }> {
+    await this.requireTeacher();
+    const course = this.demoCourses.find((c) => c.id === input.courseId);
+    if (!course) {
+      throw new Error('Không tìm thấy khóa học.');
+    }
+    const chapter = {
+      id: createId('chap'),
+      title: input.title.trim(),
+      order: input.order ?? course.chapters.length + 1,
+      lessons: [],
+    };
+    course.chapters = [...course.chapters, chapter];
+    return {
+      id: chapter.id,
+      title: chapter.title,
+      order: chapter.order,
+    };
+  }
+
+  public async createLesson(
+    input: LessonSetupInput
+  ): Promise<{ id: string; title: string; summary: string }> {
+    await this.requireTeacher();
+    for (const course of this.demoCourses) {
+      const ch = course.chapters.find((c) => c.id === input.chapterId);
+      if (ch) {
+        const lesson = {
+          id: createId('les'),
+          title: input.title.trim(),
+          summary: (input.summary ?? '').trim(),
+          topics: [],
+        };
+        ch.lessons = [...ch.lessons, lesson];
+        return {
+          id: lesson.id,
+          title: lesson.title,
+          summary: lesson.summary,
+        };
+      }
+    }
+    throw new Error('Không tìm thấy chương học.');
+  }
+
+  public async createTopic(input: TopicSetupInput): Promise<Topic> {
+    await this.requireTeacher();
+    const course = this.demoCourses.find((c) => c.id === input.courseId);
+    const ch = course?.chapters.find((c) => c.id === input.chapterId);
+    const les = ch?.lessons.find((l) => l.id === input.lessonId);
+    if (!course || !ch || !les) {
+      throw new Error('Không tìm thấy bài học hoặc chương học.');
+    }
+    const topic: Topic = {
+      id: createId('topic'),
+      courseId: course.id,
+      chapterId: ch.id,
+      lessonId: les.id,
+      title: input.title.trim(),
+      description: (input.description ?? '').trim(),
+      estimatedMinutes: input.estimatedMinutes ?? 15,
+    };
+    les.topics = [...les.topics, topic];
+    return topic;
+  }
+
   public async resetDemoData(): Promise<void> {
     this.store.resetAll();
+    this.demoClasses = this.buildInitialDemoClasses();
+    this.demoCourses = JSON.parse(JSON.stringify(SEED_COURSES)) as Course[];
+    this.demoQuestions = this.buildInitialDemoQuestions();
     await this.authService.refreshSession();
   }
 }

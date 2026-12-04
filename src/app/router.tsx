@@ -18,9 +18,15 @@ import { StudentDashboardPage } from '../pages/StudentDashboardPage';
 import { TopicPage } from '../pages/TopicPage';
 import { AccessRequestsPage } from '../pages/teacher/AccessRequestsPage';
 import { AllowlistPage } from '../pages/teacher/AllowlistPage';
+import { OwnerSetupPage } from '../pages/teacher/OwnerSetupPage';
+import { QuestionBankPage } from '../pages/teacher/QuestionBankPage';
 import { TeacherDashboardPage } from '../pages/teacher/TeacherDashboardPage';
 import type { UserRole } from '../types/domain';
 import { useAppServices } from './providers';
+
+function isTeacherOrOwner(role: UserRole): boolean {
+  return role === 'teacher' || role === 'owner';
+}
 
 function UnauthorizedView({ role }: { role: UserRole }) {
   return (
@@ -36,7 +42,7 @@ function UnauthorizedView({ role }: { role: UserRole }) {
         </p>
         <div className="mt-6">
           <Link
-            to={role === 'teacher' ? '/teacher' : '/student'}
+            to={isTeacherOrOwner(role) ? '/teacher' : '/student'}
             className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[#0B5D56] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#084741]"
           >
             Quay về bảng điều khiển của bạn
@@ -70,6 +76,10 @@ function ProtectedRoute({
     return <Navigate to="/login" replace />;
   }
 
+  if (session.status === 'owner_bootstrap_required') {
+    return <Navigate to="/login" replace />;
+  }
+
   if (session.status !== 'active' || !session.user) {
     return <Navigate to="/pending" replace />;
   }
@@ -92,7 +102,7 @@ function RootRedirect() {
       </div>
     );
   }
-  if (!session) {
+  if (!session || session.status === 'owner_bootstrap_required') {
     return <Navigate to="/login" replace />;
   }
   if (session.status !== 'active' || !session.user) {
@@ -100,7 +110,7 @@ function RootRedirect() {
   }
   return (
     <Navigate
-      to={session.user.role === 'teacher' ? '/teacher' : '/student'}
+      to={isTeacherOrOwner(session.user.role) ? '/teacher' : '/student'}
       replace
     />
   );
@@ -114,11 +124,11 @@ export function AppRouter() {
         <Route path="/login" element={<LoginPage />} />
         <Route path="/pending" element={<PendingAccessPage />} />
 
-        {/* Student (and Teacher previewing catalog/quiz) routes */}
+        {/* Student (and Teacher/Owner previewing catalog/quiz) routes */}
         <Route
           path="/student"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <StudentDashboardPage />
             </ProtectedRoute>
           }
@@ -126,7 +136,7 @@ export function AppRouter() {
         <Route
           path="/catalog"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <CatalogPage />
             </ProtectedRoute>
           }
@@ -134,7 +144,7 @@ export function AppRouter() {
         <Route
           path="/topic/:topicId"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <TopicPage />
             </ProtectedRoute>
           }
@@ -142,7 +152,7 @@ export function AppRouter() {
         <Route
           path="/attempt/:attemptId"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <AttemptPage />
             </ProtectedRoute>
           }
@@ -150,7 +160,7 @@ export function AppRouter() {
         <Route
           path="/result/:attemptId"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <ResultPage />
             </ProtectedRoute>
           }
@@ -158,17 +168,17 @@ export function AppRouter() {
         <Route
           path="/history"
           element={
-            <ProtectedRoute allowedRoles={['student', 'teacher']}>
+            <ProtectedRoute allowedRoles={['student', 'teacher', 'owner']}>
               <HistoryPage />
             </ProtectedRoute>
           }
         />
 
-        {/* Teacher-only routes */}
+        {/* Teacher & Owner routes */}
         <Route
           path="/teacher"
           element={
-            <ProtectedRoute allowedRoles={['teacher']}>
+            <ProtectedRoute allowedRoles={['teacher', 'owner']}>
               <TeacherDashboardPage />
             </ProtectedRoute>
           }
@@ -176,7 +186,7 @@ export function AppRouter() {
         <Route
           path="/teacher/allowlist"
           element={
-            <ProtectedRoute allowedRoles={['teacher']}>
+            <ProtectedRoute allowedRoles={['teacher', 'owner']}>
               <AllowlistPage />
             </ProtectedRoute>
           }
@@ -184,8 +194,24 @@ export function AppRouter() {
         <Route
           path="/teacher/requests"
           element={
-            <ProtectedRoute allowedRoles={['teacher']}>
+            <ProtectedRoute allowedRoles={['teacher', 'owner']}>
               <AccessRequestsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/teacher/questions"
+          element={
+            <ProtectedRoute allowedRoles={['teacher', 'owner']}>
+              <QuestionBankPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/teacher/setup"
+          element={
+            <ProtectedRoute allowedRoles={['teacher', 'owner']}>
+              <OwnerSetupPage />
             </ProtectedRoute>
           }
         />

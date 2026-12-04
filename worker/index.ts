@@ -5,12 +5,8 @@ import {
   createOwnerBootstrapHandler,
   type OwnerBootstrapHandlerDependencies,
 } from './auth/ownerBootstrap';
-import {
-  createAuthSessionHandler,
-  TokenVerifierInfrastructureError,
-  type AuthSessionDependencies,
-  type TokenVerifier,
-} from './authSession';
+import { createAuthSessionHandler, TokenVerifierInfrastructureError, type AuthSessionDependencies, type TokenVerifier } from './authSession';
+import { dispatchBusinessApiRoute } from './api/businessRoutes';
 
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -141,7 +137,7 @@ export async function handleApiRequest(
   authDepsOverride?: Partial<AuthSessionDependencies> &
     Partial<OwnerBootstrapHandlerDependencies>,
 ): Promise<Response> {
-  const { pathname } = new URL(request.url);
+  const { pathname, searchParams } = new URL(request.url);
 
   if (pathname === '/api/health') {
     if (request.method === 'GET' || request.method === 'HEAD') {
@@ -167,6 +163,25 @@ export async function handleApiRequest(
   if (pathname === '/api/auth/bootstrap-owner') {
     const handleOwnerBootstrap = buildRuntimeOwnerBootstrapHandler(env, authDepsOverride);
     return handleOwnerBootstrap(request);
+  }
+
+  const businessResponse = await dispatchBusinessApiRoute({
+    request,
+    pathname,
+    searchParams,
+    db: authDepsOverride?.db ?? env?.DB,
+    tokenVerifier:
+      authDepsOverride?.tokenVerifier ??
+      getOrCreateIsolateTokenVerifier(env?.FIREBASE_PROJECT_ID),
+    firebaseProjectId: env?.FIREBASE_PROJECT_ID,
+    initialOwnerEmail:
+      authDepsOverride && 'initialOwnerEmail' in authDepsOverride
+        ? (authDepsOverride.initialOwnerEmail ?? undefined)
+        : env?.INITIAL_OWNER_EMAIL,
+  });
+
+  if (businessResponse) {
+    return businessResponse;
   }
 
   return jsonResponse({ error: 'Not Found' }, 404);

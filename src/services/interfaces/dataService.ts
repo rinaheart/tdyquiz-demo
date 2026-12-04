@@ -3,16 +3,31 @@ import type {
   ActiveAttemptPayload,
   AllowlistEntry,
   AllowlistInput,
+  AssignTeacherInput,
   AttemptHistoryRow,
   AttemptResultPayload,
+  ChapterSetupInput,
+  ClassInput,
   Course,
+  CourseSetupInput,
   CreateAccessRequestInput,
   DemoClass,
+  Difficulty,
+  LessonSetupInput,
+  ManagedClass,
+  ManagedQuestion,
+  QuestionImportCommitResult,
+  QuestionImportPreview,
+  QuestionInput,
+  QuestionStatus,
   SaveResponseInput,
   SaveResponseResult,
   StartAttemptInput,
   StudentDashboardSummary,
+  TeacherAccountSummary,
   TeacherDashboardSummary,
+  Topic,
+  TopicSetupInput,
   TopicWithStats,
 } from '../../types/domain';
 
@@ -20,6 +35,13 @@ export interface BulkAddAllowlistResult {
   added: AllowlistEntry[];
   skippedDuplicates: string[];
   invalidEmails: string[];
+}
+
+export interface QuestionListFilter {
+  topicId?: string;
+  difficulty?: Difficulty;
+  status?: QuestionStatus;
+  search?: string;
 }
 
 export interface IDataService {
@@ -59,6 +81,40 @@ export interface IDataService {
   listAllRequests(): Promise<AccessRequest[]>;
   approveRequest(id: string, classId: string): Promise<AllowlistEntry>;
   rejectRequest(id: string): Promise<AccessRequest>;
+
+  // Question Bank CRUD & Import (Slice 4)
+  listTeacherQuestions(filters?: QuestionListFilter): Promise<ManagedQuestion[]>;
+  createQuestion(input: QuestionInput): Promise<ManagedQuestion>;
+  updateQuestion(
+    id: string,
+    input: Partial<QuestionInput>
+  ): Promise<ManagedQuestion>;
+  publishQuestion(id: string): Promise<ManagedQuestion>;
+  archiveQuestion(id: string): Promise<ManagedQuestion>;
+  previewQuestionImport(input: {
+    format: 'csv' | 'json';
+    content: string;
+  }): Promise<QuestionImportPreview>;
+  commitQuestionImport(input: {
+    format: 'csv' | 'json';
+    content: string;
+  }): Promise<QuestionImportCommitResult>;
+
+  // Classes & Owner Setup (Slice 2 & 4)
+  createClass(input: ClassInput): Promise<ManagedClass>;
+  updateClass(id: string, input: Partial<ClassInput>): Promise<ManagedClass>;
+  archiveClass(id: string): Promise<ManagedClass>;
+  listTeachers(): Promise<TeacherAccountSummary[]>;
+  assignTeacher(input: AssignTeacherInput): Promise<TeacherAccountSummary>;
+  createCourse(input: CourseSetupInput): Promise<Course>;
+  setCourseClasses(courseId: string, classIds: string[]): Promise<void>;
+  createChapter(
+    input: ChapterSetupInput
+  ): Promise<{ id: string; title: string; order: number }>;
+  createLesson(
+    input: LessonSetupInput
+  ): Promise<{ id: string; title: string; summary: string }>;
+  createTopic(input: TopicSetupInput): Promise<Topic>;
 
   resetDemoData(): Promise<void>;
 }

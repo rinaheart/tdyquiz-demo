@@ -3,8 +3,10 @@ import {
   BookOpen,
   ClipboardCheck,
   Clock,
+  FileSpreadsheet,
   LayoutDashboard,
   LogOut,
+  Settings2,
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
@@ -17,6 +19,7 @@ interface NavItem {
   mobileLabel: string;
   icon: React.ComponentType<{ className?: string }>;
   end?: boolean;
+  desktopOnly?: boolean;
 }
 
 const STUDENT_NAV: NavItem[] = [
@@ -62,10 +65,23 @@ const TEACHER_NAV: NavItem[] = [
     icon: UserCheck,
   },
   {
+    to: '/teacher/questions',
+    label: 'Ngân hàng câu hỏi',
+    mobileLabel: 'Câu hỏi',
+    icon: FileSpreadsheet,
+  },
+  {
+    to: '/teacher/setup',
+    label: 'Thiết lập lớp & học phần',
+    mobileLabel: 'Thiết lập',
+    icon: Settings2,
+  },
+  {
     to: '/catalog',
     label: 'Xem khóa học',
     mobileLabel: 'Khóa học',
     icon: BookOpen,
+    desktopOnly: true,
   },
 ];
 
@@ -80,11 +96,12 @@ export function AppShell({
   hideMobileNav = false,
   pageTitle,
 }: AppShellProps) {
-  const { user, signOut } = useAppServices();
+  const { user, isDemoMode, signOut } = useAppServices();
   const navigate = useNavigate();
 
-  const isTeacher = user?.role === 'teacher';
+  const isTeacher = user?.role === 'teacher' || user?.role === 'owner';
   const navItems = isTeacher ? TEACHER_NAV : STUDENT_NAV;
+  const mobileNavItems = navItems.filter((item) => !item.desktopOnly);
 
   useEffect(() => {
     document.title = pageTitle
@@ -96,6 +113,13 @@ export function AppShell({
     await signOut();
     navigate('/login', { replace: true });
   };
+
+  const roleLabel =
+    user?.role === 'owner'
+      ? 'Owner'
+      : user?.role === 'teacher'
+        ? 'Giảng viên'
+        : 'Sinh viên';
 
   return (
     <div className="min-h-screen bg-[#F6F8F7] text-[#172422] lg:flex">
@@ -139,13 +163,17 @@ export function AppShell({
         <div className="border-t border-[#DFE6E3] p-4">
           <div className="mb-3">
             <p className="truncate text-sm font-semibold text-[#172422]">
-              {user?.displayName ?? 'Tài khoản Demo'}
+              {user?.displayName ?? 'Tài khoản'}
             </p>
             <p className="truncate text-xs text-[#5A6B68]">{user?.email}</p>
             <p className="mt-1 text-xs text-[#5A6B68]">
-              {isTeacher ? 'Giảng viên' : 'Sinh viên'}
-              <span aria-hidden="true"> · </span>
-              Demo Mode
+              {roleLabel}
+              {isDemoMode ? (
+                <>
+                  <span aria-hidden="true"> · </span>
+                  Demo Mode
+                </>
+              ) : null}
             </p>
           </div>
           <button
@@ -201,10 +229,14 @@ export function AppShell({
         >
           <div
             className={`grid h-14 items-center ${
-              navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+              mobileNavItems.length === 5
+                ? 'grid-cols-5'
+                : mobileNavItems.length === 4
+                  ? 'grid-cols-4'
+                  : 'grid-cols-3'
             }`}
           >
-            {navItems.map((item) => {
+            {mobileNavItems.map((item) => {
               const Icon = item.icon;
               return (
                 <NavLink

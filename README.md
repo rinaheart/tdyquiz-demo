@@ -26,56 +26,41 @@ Dự án sử dụng **Bun** làm package manager chính đi kèm lockfile duy n
 # Cài đặt dependencies theo lockfile
 bun install --frozen-lockfile
 
-# Chạy môi trường phát triển (cổng 3000)
+# Chạy môi trường phát triển Demo (cổng 3000)
 bun run dev
 
 # Kiểm tra TypeScript (strict)
 bun run lint
 
+# Áp dụng migrations (0001_auth_core.sql + 0002_business_schema.sql) lên Cloudflare D1 local
+bun run d1:migrate:local
+
 # Chạy toàn bộ unit, service & local D1 integration tests
 bun run test
 
-# Áp dụng migration 0001_auth_core.sql lên Cloudflare D1 local
-bun run d1:migrate:local
+# Diễn tập Export/Restore D1 local (20 bảng + 7 triggers + FK check)
+bun run restore:drill:local
 
-# Build bản production
-bun run build
+# Build Production Mode (VITE_APP_MODE=production) và quét cách ly bundle
+bun run build:production
+bun run verify:bundle:production
 
-# Chạy Worker local phục vụ Static Assets (dist/) + Worker API (/api/*)
-bun run dev:worker
-
-# Chạy smoke test HTTP tự động trên Worker local (yêu cầu đã chạy bun run build)
+# Build Demo Mode (VITE_APP_MODE=demo) và chạy smoke test Worker local
+bun run build:demo
 bun run smoke:worker
 ```
 
-> **Cảnh báo (Slice 0, Slice 1A & Phase B.1.1 — Frontend vẫn ở Demo Mode):** Khi chạy frontend hoặc Worker local (`http://localhost:8787`), giao diện React SPA vẫn đang chạy **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 1A và Phase B.1.1 đã hoàn thiện **Backend Authentication Foundation & Runtime Security Hardening** (`worker/auth/firebaseTokenVerifier.ts`, `migrations/0001_auth_core.sql`, `worker/auth/d1AccountStateReader.ts` **read-only 100%**, `worker/auth/ownerBootstrap.ts` với route riêng `POST /api/auth/bootstrap-owner` và route kiểm tra phiên `GET /api/auth/session`), nhưng chưa chuyển frontend sang Production Mode và chưa kết nối Firebase project hay Cloudflare D1 từ xa.
+> **Hai chế độ chạy song song (`VITE_APP_MODE`):**
+> - **Demo Mode (`VITE_APP_MODE=demo`, `bun run build:demo`):** Hoạt động hoàn toàn trên trình duyệt qua `MockAuthService`, `MockDataService`, `MockDemoStore` và bộ dữ liệu mẫu `src/data/seed/**`, hiển thị `DemoModeBanner` và nút `Reset Demo Data`.
+> - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production`):** Sử dụng `FirebaseAuthService` + `ApiDataService` gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**20 bảng** qua `0001_auth_core.sql` + `0002_business_schema.sql`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
 
-### Kiểm chứng Worker Local, Static Assets & Auth Routes (Slice 0 + Slice 1A + Phase B.1.1)
+### Tài liệu Triển khai & Vận hành Production (`https://quiz.tdy.io.vn`)
+- [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) — Đặc tả API backend `/api/*`.
+- [`docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấu hình Cloudflare D1, Firebase Auth và triển khai lên `https://quiz.tdy.io.vn`.
+- [`docs/PRODUCTION_OPERATIONS_RUNBOOK.md`](docs/PRODUCTION_OPERATIONS_RUNBOOK.md) — Quy trình vận hành, sao lưu/khôi phục và xử lý sự cố.
+- [`docs/MVP_COMPLETION_REPORT.md`](docs/MVP_COMPLETION_REPORT.md) — Báo cáo tổng hợp hoàn thiện Slices 1B & 2–8.
 
-Sau khi chạy `bun run build`, `bun run d1:migrate:local` và mở `bun run dev:worker` ở một terminal (mặc định tại `http://localhost:8787`, có thể cấu hình biến môi trường local qua `.dev.vars` sao chép từ `.dev.vars.example`), bạn có thể kiểm tra trực tiếp các hành vi routing hoặc chạy `bun run smoke:worker` (tự khởi tạo và xác minh dọn dẹp tiến trình `wrangler dev`):
-
-1. **`GET /api/health` & `HEAD /api/health`** → HTTP `200`, `Content-Type: application/json; charset=utf-8`, body `{"ok":true}` (hoặc rỗng với `HEAD`):
-   ```bash
-   curl -i http://localhost:8787/api/health
-   ```
-2. **`GET /api/auth/session` (Read-Only 100%)** → Chỉ chấp nhận HTTP `GET` (`POST`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: GET`) và chỉ thực hiện truy vấn `SELECT` trên D1 (tuyệt đối không có side effect ghi dữ liệu hay tự động bootstrap); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`:
-   ```bash
-   curl -i http://localhost:8787/api/auth/session
-   ```
-3. **`POST /api/auth/bootstrap-owner` (Dedicated One-Time Owner Bootstrap)** → Chỉ chấp nhận HTTP `POST` (`GET`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: POST`); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`; thực thi khởi tạo Owner một lần duy nhất an toàn (`200` khi vừa bootstrap thành công, `409 Conflict` khi không đủ điều kiện hoặc đã bootstrap):
-   ```bash
-   curl -i -X POST http://localhost:8787/api/auth/bootstrap-owner
-   ```
-4. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json; charset=utf-8` (`{"error":"Not Found"}`), không bao giờ trả `index.html` kể cả ở chế độ `Sec-Fetch-Mode: navigate`:
-   ```bash
-   curl -i http://localhost:8787/api/unknown-route
-   ```
-5. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
-   ```bash
-   curl -i http://localhost:8787/login
-   ```
-
-Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run d1:migrate:local`, `bun run test`, `bun run build`, và `bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
+Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run d1:migrate:local`, `bun run test`, `bun run restore:drill:local`, `bun run build:production && bun run verify:bundle:production`, và `bun run build:demo && bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 

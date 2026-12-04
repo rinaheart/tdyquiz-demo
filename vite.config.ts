@@ -2,11 +2,80 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type Plugin} from 'vite';
 
-export default defineConfig(() => {
+const BLOCKED_MODULE_PREFIX = '\0tdyquiz-blocked-demo-module:';
+
+function createProductionBundleIsolationPlugin(isProductionMode: boolean): Plugin {
   return {
+    name: 'tdyquiz-production-bundle-isolation',
+    enforce: 'pre',
+    async resolveId(source, importer, options) {
+      if (!isProductionMode) {
+        return null;
+      }
+      const normalizedSource = source.replace(/\\/g, '/');
+      if (
+        normalizedSource.includes('src/services/mock/') ||
+        normalizedSource.includes('src/data/seed/') ||
+        normalizedSource.includes('/services/mock/') ||
+        normalizedSource.includes('/data/seed/')
+      ) {
+        return `${BLOCKED_MODULE_PREFIX}${normalizedSource}`;
+      }
+      if (importer && (source.startsWith('.') || source.startsWith('/'))) {
+        const resolved = await this.resolve(source, importer, {
+          ...options,
+          skipSelf: true,
+        });
+        const normalizedId = (resolved?.id ?? '').replace(/\\/g, '/');
+        if (
+          normalizedId.includes('/src/services/mock/') ||
+          normalizedId.includes('/src/data/seed/')
+        ) {
+          return `${BLOCKED_MODULE_PREFIX}${normalizedId}`;
+        }
+      }
+      return null;
+    },
+    load(id) {
+      if (!id.startsWith(BLOCKED_MODULE_PREFIX)) {
+        return null;
+      }
+      return `
+function blockedDemoAccess() {
+  throw new Error('Demo and seed modules are excluded from the TdyQuiz production bundle.');
+}
+export const SEED_ALLOWLIST = [];
+export const SEED_ACCESS_REQUESTS = [];
+export const SEED_ATTEMPTS = [];
+export const SEED_RESPONSES = [];
+export const SEED_HISTORY_RESULTS = [];
+export const SEED_COURSES = [];
+export const SEED_QUESTIONS = [];
+export const SEED_CLASSES = [];
+export const DEMO_QUICK_ACCOUNTS = [];
+export class MockAuthService { constructor() { blockedDemoAccess(); } }
+export class MockDataService { constructor() { blockedDemoAccess(); } }
+export class MockDemoStore { constructor() { blockedDemoAccess(); } }
+`;
+    },
+  };
+}
+
+export default defineConfig(({mode}) => {
+  const isProductionMode =
+    mode === 'production-app' ||
+    mode === 'production' ||
+    process.env.VITE_APP_MODE === 'production';
+  const appMode = isProductionMode ? 'production' : 'demo';
+
+  return {
+    define: {
+      'import.meta.env.VITE_APP_MODE': JSON.stringify(appMode),
+    },
     plugins: [
+      createProductionBundleIsolationPlugin(isProductionMode),
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like

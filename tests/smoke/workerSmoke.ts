@@ -265,6 +265,43 @@ async function run(): Promise<void> {
     assert.equal(bootstrapGetCc, 'no-store');
     assert.deepEqual(JSON.parse(bootstrapGetBody), { error: 'Method Not Allowed' });
 
+    // 2d. GET /api/ready & POST/GET /api/auth/initialize contract checks
+    const readyRes = await fetchWithTimeout(`${baseUrl}/api/ready`, { method: 'GET' });
+    const readyCt = readyRes.headers.get('content-type') ?? '';
+    const readyJson = JSON.parse(await readyRes.text()) as {
+      expectedTablesCount?: number;
+      presentTablesCount?: number;
+      missingTables?: string[];
+      ready?: boolean;
+    };
+    assert.equal(
+      readyRes.status === 200 || readyRes.status === 503,
+      true,
+      `Expected 200 or 503 for GET /api/ready, got ${readyRes.status}`,
+    );
+    assert.match(readyCt, /^application\/json\b/i);
+    assert.equal(readyJson.expectedTablesCount, 20);
+
+    const authInitUnauthRes = await fetchWithTimeout(`${baseUrl}/api/auth/initialize`, {
+      method: 'POST',
+    });
+    assert.equal(
+      authInitUnauthRes.status,
+      401,
+      `Expected 401 for unauthenticated POST /api/auth/initialize, got ${authInitUnauthRes.status}`,
+    );
+    assert.equal(authInitUnauthRes.headers.get('www-authenticate'), 'Bearer');
+
+    const authInitGetRes = await fetchWithTimeout(`${baseUrl}/api/auth/initialize`, {
+      method: 'GET',
+    });
+    assert.equal(
+      authInitGetRes.status,
+      405,
+      `Expected 405 for GET /api/auth/initialize, got ${authInitGetRes.status}`,
+    );
+    assert.equal(authInitGetRes.headers.get('allow'), 'POST');
+
     // 3. Navigate-mode API 404 JSON checks (Sec-Fetch-Mode: navigate must NOT return SPA HTML)
     const navigateHeaders: Record<string, string> = {
       'Sec-Fetch-Mode': 'navigate',

@@ -33,15 +33,21 @@ jobs:
       - name: TypeScript check
         run: bun run lint
 
-      - name: Verify local D1 migration
+      - name: Verify local D1 migrations (0001 + 0002)
         run: bun run d1:migrate:local
 
       - name: Run unit and local D1 integration tests
         run: bun run test
 
-      - name: Production build
-        run: bun run build
+      - name: Verify local D1 backup and restore drill
+        run: bun run restore:drill:local
 
-      - name: Worker local smoke test
-        run: bun run smoke:worker
+      - name: Build Production bundle and verify Demo isolation
+        run: |
+          bun run build:production
+          bun run verify:bundle:production
 
+      - name: Build Demo bundle and run Worker smoke test
+        run: |
+          bun run build:demo
+          bun run smoke:worker

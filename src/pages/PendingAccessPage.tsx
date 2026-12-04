@@ -15,7 +15,14 @@ import type { AccessRequest, DemoClass } from '../types/domain';
 import { formatDateTimeVi } from '../utils/format';
 
 export function PendingAccessPage() {
-  const { session, dataService, refreshSession, signOut } = useAppServices();
+  const {
+    isDemoMode,
+    session,
+    dataService,
+    refreshSession,
+    syncProfileEmail,
+    signOut,
+  } = useAppServices();
   const navigate = useNavigate();
 
   const [classes, setClasses] = useState<DemoClass[]>([]);
@@ -29,18 +36,22 @@ export function PendingAccessPage() {
   const [selectedClassId, setSelectedClassId] = useState('');
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [syncingEmail, setSyncingEmail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!session) {
+    if (!session || session.status === 'owner_bootstrap_required') {
       navigate('/login', { replace: true });
       return;
     }
     if (session.status === 'active' && session.user) {
-      navigate(session.user.role === 'teacher' ? '/teacher' : '/student', {
-        replace: true,
-      });
+      navigate(
+        session.user.role === 'teacher' || session.user.role === 'owner'
+          ? '/teacher'
+          : '/student',
+        { replace: true }
+      );
       return;
     }
 
@@ -72,7 +83,7 @@ export function PendingAccessPage() {
     };
   }, [session, dataService, navigate]);
 
-  if (!session) {
+  if (!session || session.status === 'owner_bootstrap_required') {
     return null;
   }
 
@@ -116,9 +127,39 @@ export function PendingAccessPage() {
   const handleRefresh = async () => {
     const next = await refreshSession();
     if (next && next.status === 'active' && next.user) {
-      navigate(next.user.role === 'teacher' ? '/teacher' : '/student', {
-        replace: true,
-      });
+      navigate(
+        next.user.role === 'teacher' || next.user.role === 'owner'
+          ? '/teacher'
+          : '/student',
+        { replace: true }
+      );
+    }
+  };
+
+  const handleSyncEmail = async () => {
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      setSyncingEmail(true);
+      const next = await syncProfileEmail();
+      if (next && next.status === 'active' && next.user) {
+        navigate(
+          next.user.role === 'teacher' || next.user.role === 'owner'
+            ? '/teacher'
+            : '/student',
+          { replace: true }
+        );
+      } else {
+        setSuccessMessage('Đã đồng bộ email tài khoản Google mới.');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể đồng bộ email mới cho tài khoản.'
+      );
+    } finally {
+      setSyncingEmail(false);
     }
   };
 
@@ -153,6 +194,28 @@ export function PendingAccessPage() {
       <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6">
         <DemoModeBanner compact />
 
+        {session.emailMismatch && session.tokenEmail ? (
+          <div
+            className="mt-4 flex flex-col gap-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-sm text-[#92400E] sm:flex-row sm:items-center sm:justify-between"
+            role="status"
+          >
+            <p>
+              Email trên token Google (
+              <span className="font-mono font-medium">{session.tokenEmail}</span>)
+              khác với email hồ sơ hiện tại (
+              <span className="font-mono font-medium">{session.email}</span>).
+            </p>
+            <button
+              type="button"
+              disabled={syncingEmail}
+              onClick={() => void handleSyncEmail()}
+              className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-lg bg-[#B45309] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#92400E] disabled:opacity-60"
+            >
+              {syncingEmail ? 'Đang đồng bộ...' : 'Đồng bộ email Google mới'}
+            </button>
+          </div>
+        ) : null}
+
         {loading ? (
           <div className="mt-6">
             <LoadingState label="Đang kiểm tra trạng thái truy cập..." />
@@ -172,7 +235,8 @@ export function PendingAccessPage() {
                   <span className="font-mono font-medium text-[#172422]">
                     {session.email}
                   </span>{' '}
-                  hiện có trạng thái <strong className="text-[#B91C1C]">Bị khóa (blocked)</strong>{' '}
+                  hiện có trạng thái{' '}
+                  <strong className="text-[#B91C1C]">Bị khóa (blocked)</strong>{' '}
                   trong Accept List. Bạn không thể truy cập khóa học, ngân hàng
                   câu hỏi hoặc lịch sử làm bài cho đến khi giảng viên kích hoạt
                   lại.
@@ -276,7 +340,9 @@ export function PendingAccessPage() {
                     onClick={() => void handleSignOut()}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#DFE6E3] bg-white px-4 py-2 text-sm font-medium text-[#172422] hover:bg-[#F6F8F7]"
                   >
-                    Đăng xuất để thử tài khoản Giảng viên
+                    {isDemoMode
+                      ? 'Đăng xuất để thử tài khoản Giảng viên'
+                      : 'Đăng xuất để đổi tài khoản'}
                   </button>
                 </div>
               </div>
@@ -289,7 +355,9 @@ export function PendingAccessPage() {
               Email chưa có trong danh sách truy cập
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#5A6B68]">
-              Bạn đang đăng nhập mô phỏng bằng{' '}
+              {isDemoMode
+                ? 'Bạn đang đăng nhập mô phỏng bằng '
+                : 'Bạn đang đăng nhập bằng tài khoản Google '}
               <span className="font-mono font-medium text-[#172422]">
                 {session.email}
               </span>
@@ -407,7 +475,9 @@ export function PendingAccessPage() {
                   disabled={submitting}
                   className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[#0B5D56] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#084741] disabled:opacity-60"
                 >
-                  {submitting ? 'Đang gửi yêu cầu...' : 'Gửi yêu cầu quyền truy cập'}
+                  {submitting
+                    ? 'Đang gửi yêu cầu...'
+                    : 'Gửi yêu cầu quyền truy cập'}
                 </button>
                 <button
                   type="button"

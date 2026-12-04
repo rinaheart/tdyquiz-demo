@@ -41,7 +41,7 @@ function isAllowlistArray(val: unknown): val is AllowlistEntry[] {
       typeof item.email === 'string' &&
       typeof item.displayName === 'string' &&
       typeof item.classId === 'string' &&
-      (item.role === 'teacher' || item.role === 'student') &&
+      (item.role === 'teacher' || item.role === 'owner' || item.role === 'student') &&
       isValidAccessStatus(item.status)
   );
 }
@@ -116,7 +116,8 @@ function isAuthSessionOrNull(val: unknown): val is AuthSession | null {
     (val.status === 'active' ||
       val.status === 'pending' ||
       val.status === 'blocked' ||
-      val.status === 'unregistered')
+      val.status === 'unregistered' ||
+      val.status === 'owner_bootstrap_required')
   );
 }
 
