@@ -3,6 +3,11 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import {
+  buildWranglerSpawnSpec,
+  stopProcessTree,
+  type ProcessCleanupResult,
+} from './workerProcess';
 
 const FETCH_TIMEOUT_MS = 5000;
 const STARTUP_TIMEOUT_MS = 25000;
@@ -34,7 +39,9 @@ async function fetchWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(new Error(`Request timed out after ${timeoutMs}ms: ${init?.method ?? 'GET'} ${url}`));
+    controller.abort(
+      new Error(`Request timed out after ${timeoutMs}ms: ${init?.method ?? 'GET'} ${url}`),
+    );
   }, timeoutMs);
 
   try {
@@ -94,84 +101,12 @@ async function waitForHealth(
   );
 }
 
-function killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
-  if (proc.pid && process.platform !== 'win32') {
-    try {
-      process.kill(-proc.pid, signal);
-      return;
-    } catch {
-      // Fall back to direct child signal if process group already exited
-    }
-  }
-  proc.kill(signal);
-}
-
-async function stopProcess(proc: ChildProcess | null): Promise<{
-  stopped: boolean;
-  exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
-}> {
-  if (!proc) {
-    return { stopped: true, exitCode: null, signalCode: null };
-  }
-
-  if (proc.exitCode !== null || proc.signalCode !== null) {
-    return { stopped: true, exitCode: proc.exitCode, signalCode: proc.signalCode };
-  }
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(forceTimer);
-        clearTimeout(hardTimeout);
-        resolve();
-      }
-    };
-
-    const forceTimer = setTimeout(() => {
-      if (proc.exitCode === null && proc.signalCode === null) {
-        try {
-          killProcessTree(proc, 'SIGKILL');
-        } catch {
-          // Ignore already-dead process
-        }
-      }
-    }, 2500);
-
-    const hardTimeout = setTimeout(finish, 4000);
-    proc.once('exit', finish);
-
-    try {
-      killProcessTree(proc, 'SIGTERM');
-    } catch {
-      finish();
-    }
-  });
-
-  return {
-    stopped: proc.exitCode !== null || proc.signalCode !== null,
-    exitCode: proc.exitCode,
-    signalCode: proc.signalCode,
-  };
-}
-
-function resolveLocalWranglerBin(): string {
-  const binName = process.platform === 'win32' ? 'wrangler.cmd' : 'wrangler';
-  const localBin = path.resolve(process.cwd(), 'node_modules', '.bin', binName);
-  if (!fs.existsSync(localBin)) {
-    throw new Error(
-      `Local Wrangler binary not found at ${localBin}. Run \`bun install --frozen-lockfile\` first (smoke test never downloads Wrangler from network).`,
-    );
-  }
-  return localBin;
-}
-
 async function run(): Promise<void> {
-  const distIndex = path.resolve(process.cwd(), 'dist/index.html');
+  const distIndex = path.resolve(process.cwd(), 'dist', 'index.html');
   if (!fs.existsSync(distIndex)) {
-    throw new Error('dist/index.html not found. Run `bun run build` before running `bun run smoke:worker`.');
+    throw new Error(
+      'dist/index.html not found. Run `bun run build` before running `bun run smoke:worker`.',
+    );
   }
 
   const state: WorkerRuntimeState = {
@@ -183,47 +118,45 @@ async function run(): Promise<void> {
   const externalBaseUrl = process.env.SMOKE_BASE_URL?.trim();
   const port = externalBaseUrl ? null : await getFreePort();
   const baseUrl = externalBaseUrl ?? `http://127.0.0.1:${port}`;
-  let cleanupDone = false;
+  let shuttingDown = false;
+  let cleanupPromise: Promise<ProcessCleanupResult> | null = null;
 
-  const cleanup = async () => {
-    if (cleanupDone) {
-      return { stopped: true, exitCode: null, signalCode: null };
+  const cleanup = (): Promise<ProcessCleanupResult> => {
+    shuttingDown = true;
+    if (!cleanupPromise) {
+      cleanupPromise = stopProcessTree(state.proc);
     }
-    cleanupDone = true;
-    return stopProcess(state.proc);
+    return cleanupPromise;
   };
 
   const onSignal = (signal: NodeJS.Signals) => {
-    void cleanup().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+    void cleanup()
+      .then((result) => {
+        if (!result.stopped) {
+          console.error(`Worker cleanup failed on ${signal}:`, result);
+          process.exit(1);
+        }
+        process.exit(signal === 'SIGINT' ? 130 : 143);
+      })
+      .catch((error) => {
+        console.error(`Worker cleanup threw on ${signal}:`, error);
+        process.exit(1);
+      });
   };
 
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
 
+  let primaryError: unknown = null;
+
   try {
     if (!externalBaseUrl) {
-      const wranglerBin = resolveLocalWranglerBin();
-      const proc = spawn(
-        wranglerBin,
-        [
-          'dev',
-          '--local',
-          '--ip',
-          '127.0.0.1',
-          '--port',
-          String(port),
-          '--show-interactive-dev-session=false',
-        ],
-        {
-          cwd: process.cwd(),
-          detached: process.platform !== 'win32',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: {
-            ...process.env,
-            CI: '1',
-          },
-        },
-      );
+      assert.ok(port !== null, 'Expected allocated port when SMOKE_BASE_URL is not set');
+      const spawnSpec = buildWranglerSpawnSpec({
+        port,
+        cwd: process.cwd(),
+      });
+      const proc = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options);
 
       state.proc = proc;
       proc.stdout?.on('data', (chunk) => state.logs.push(String(chunk)));
@@ -234,7 +167,7 @@ async function run(): Promise<void> {
       });
 
       proc.once('exit', (code, signal) => {
-        if (!cleanupDone && code !== 0) {
+        if (!shuttingDown && code !== 0) {
           state.fatalError = new Error(
             `wrangler dev exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
           );
@@ -321,12 +254,19 @@ async function run(): Promise<void> {
     assert.match(cssContentType, /^text\/css\b/i);
     assert.ok(cssBody.length > 0, 'CSS asset body should not be empty');
 
+    // Assert process cleanup succeeded before reporting PASS
     const cleanupStatus = await cleanup();
+    assert.equal(
+      cleanupStatus.stopped && cleanupStatus.verified,
+      true,
+      `Worker process cleanup failed: ${JSON.stringify(cleanupStatus)}`,
+    );
 
     console.log(
       JSON.stringify(
         {
           baseUrl,
+          platform: process.platform,
           checks: {
             healthGet: {
               status: healthRes.status,
@@ -349,10 +289,26 @@ async function run(): Promise<void> {
         2,
       ),
     );
+  } catch (error) {
+    primaryError = error;
   } finally {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
-    await cleanup();
+
+    const finalCleanup = await cleanup();
+    if (!finalCleanup.stopped || !finalCleanup.verified) {
+      const cleanupError = new Error(
+        `Worker process cleanup verification failed: ${JSON.stringify(finalCleanup)}`,
+      );
+      if (primaryError) {
+        console.error(primaryError);
+      }
+      throw cleanupError;
+    }
+
+    if (primaryError) {
+      throw primaryError;
+    }
   }
 }
 

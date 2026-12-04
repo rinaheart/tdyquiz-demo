@@ -3,12 +3,39 @@ import type {
   AuthResolutionStatus,
   UserRole,
 } from '../src/types/domain';
+import { isValidEmail, normalizeEmail } from '../src/utils/email';
 
 export type SessionSystemRole = UserRole | 'owner';
 
+export type InvalidTokenErrorReason =
+  | 'malformed'
+  | 'expired'
+  | 'revoked'
+  | 'invalid-claims'
+  | 'unverified-email'
+  | 'invalid-provider';
+
+/**
+ * Raw verified identity returned by a TokenVerifier implementation before
+ * Worker-side email normalization and invariant checks.
+ */
 export interface VerifiedTokenIdentity {
   uid: string;
   email: string;
+  emailVerified: true;
+  authTime: number;
+}
+
+/**
+ * Canonical identity contract passed to AccountStateReader.
+ *
+ * Identity resolution prioritizes `firebaseUid` (immutable Firebase `sub` mapped
+ * via `user_identities.firebase_uid -> app_users.id`), paired with verified
+ * `normalizedEmail` (`trim().toLowerCase()`) per `(firebase_uid, normalized_email) -> app_users.id`.
+ */
+export interface NormalizedTokenIdentity {
+  firebaseUid: string;
+  normalizedEmail: string;
   emailVerified: true;
   authTime: number;
 }
@@ -48,7 +75,7 @@ export interface TokenVerifier {
 }
 
 export interface AccountStateReader {
-  findByIdentity(identity: VerifiedTokenIdentity): Promise<AccountStateRecord>;
+  findByIdentity(identity: NormalizedTokenIdentity): Promise<AccountStateRecord>;
 }
 
 export interface AuthSessionDependencies {
@@ -56,10 +83,32 @@ export interface AuthSessionDependencies {
   accountStateReader: AccountStateReader;
 }
 
+/**
+ * Thrown strictly when the caller's bearer token fails cryptographic/claim
+ * validation or revocation checks. Always maps to HTTP 401 without calling AccountStateReader.
+ */
 export class InvalidTokenError extends Error {
-  constructor(message = 'Invalid bearer credential') {
+  readonly reason: InvalidTokenErrorReason;
+
+  constructor(
+    message = 'Invalid bearer credential',
+    reason: InvalidTokenErrorReason = 'invalid-claims',
+  ) {
     super(message);
     this.name = 'InvalidTokenError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * Thrown when token verification cannot complete due to Firebase/JWKS network
+ * failures, outages, or Worker configuration errors. Always maps to HTTP 500
+ * without exposing internal details.
+ */
+export class TokenVerifierInfrastructureError extends Error {
+  constructor(message = 'Token verification service unavailable') {
+    super(message);
+    this.name = 'TokenVerifierInfrastructureError';
   }
 }
 
@@ -88,6 +137,10 @@ function unauthorizedResponse(): Response {
   });
 }
 
+function internalErrorResponse(): Response {
+  return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
+}
+
 export function extractBearerToken(authorizationHeader: string | null): string | null {
   if (!authorizationHeader) {
     return null;
@@ -102,21 +155,44 @@ export function extractBearerToken(authorizationHeader: string | null): string |
   return match[1];
 }
 
-function isValidVerifiedIdentity(identity: VerifiedTokenIdentity | null | undefined): boolean {
+export function normalizeVerifiedIdentity(
+  identity: VerifiedTokenIdentity | null | undefined,
+): NormalizedTokenIdentity | null {
   if (!identity) {
-    return false;
+    return null;
   }
 
-  return (
-    typeof identity.uid === 'string' &&
-    identity.uid.trim().length > 0 &&
-    typeof identity.email === 'string' &&
-    identity.email.trim().length > 0 &&
-    identity.emailVerified === true &&
-    typeof identity.authTime === 'number' &&
-    Number.isFinite(identity.authTime) &&
-    identity.authTime > 0
-  );
+  if (typeof identity.uid !== 'string') {
+    return null;
+  }
+  const firebaseUid = identity.uid.trim();
+  if (firebaseUid.length === 0 || firebaseUid.length > 128) {
+    return null;
+  }
+
+  if (identity.emailVerified !== true || typeof identity.email !== 'string') {
+    return null;
+  }
+
+  const normalizedEmail = normalizeEmail(identity.email);
+  if (!isValidEmail(normalizedEmail)) {
+    return null;
+  }
+
+  if (
+    typeof identity.authTime !== 'number' ||
+    !Number.isFinite(identity.authTime) ||
+    identity.authTime <= 0
+  ) {
+    return null;
+  }
+
+  return {
+    firebaseUid,
+    normalizedEmail,
+    emailVerified: true,
+    authTime: identity.authTime,
+  };
 }
 
 function isValidResolutionStatus(status: unknown): status is AuthResolutionStatus {
@@ -128,11 +204,65 @@ function isValidResolutionStatus(status: unknown): status is AuthResolutionStatu
   );
 }
 
+function isValidSystemRole(role: unknown): role is SessionSystemRole {
+  return role === 'owner' || role === 'teacher' || role === 'student';
+}
+
+function isValidSessionUserProfile(
+  user: SessionUserProfile,
+  expectedStatus: AccessStatus,
+): boolean {
+  if (typeof user.id !== 'string' || user.id.trim().length === 0) {
+    return false;
+  }
+  if (typeof user.email !== 'string' || !isValidEmail(user.email)) {
+    return false;
+  }
+  if (typeof user.displayName !== 'string') {
+    return false;
+  }
+  if (!isValidSystemRole(user.role)) {
+    return false;
+  }
+  if (user.accessStatus !== expectedStatus) {
+    return false;
+  }
+  if (!Array.isArray(user.classIds)) {
+    return false;
+  }
+  return true;
+}
+
+function isConsistentAccountState(record: AccountStateRecord | null | undefined): boolean {
+  if (!record || !isValidResolutionStatus(record.status)) {
+    return false;
+  }
+
+  if (record.status === 'unregistered') {
+    return record.user === null;
+  }
+
+  if (record.status === 'active') {
+    return record.user !== null && isValidSessionUserProfile(record.user, 'active');
+  }
+
+  // 'pending' | 'blocked': user profile may be null (e.g. pending request / pre-profile) or present
+  if (record.user === null) {
+    return true;
+  }
+
+  return isValidSessionUserProfile(record.user, record.status);
+}
+
+/**
+ * Standalone GET /api/auth/session handler using dependency injection.
+ * Strictly supports HTTP GET (returns 405 with `Allow: GET` for all other methods, including HEAD).
+ */
 export function createAuthSessionHandler(deps: AuthSessionDependencies) {
   return async function handleGetAuthSession(request: Request): Promise<Response> {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
+    if (request.method !== 'GET') {
       return jsonSessionResponse({ error: 'Method Not Allowed' }, 405, {
-        allow: 'GET, HEAD',
+        allow: 'GET',
       });
     }
 
@@ -141,48 +271,37 @@ export function createAuthSessionHandler(deps: AuthSessionDependencies) {
       return unauthorizedResponse();
     }
 
-    let identity: VerifiedTokenIdentity;
+    let rawIdentity: VerifiedTokenIdentity;
     try {
-      identity = await deps.tokenVerifier.verifyIdToken(token);
+      rawIdentity = await deps.tokenVerifier.verifyIdToken(token);
     } catch (error) {
       if (error instanceof InvalidTokenError) {
         return unauthorizedResponse();
       }
-      return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
+      return internalErrorResponse();
     }
 
-    if (!isValidVerifiedIdentity(identity)) {
+    const normalizedIdentity = normalizeVerifiedIdentity(rawIdentity);
+    if (!normalizedIdentity) {
       return unauthorizedResponse();
     }
 
     let accountState: AccountStateRecord;
     try {
-      accountState = await deps.accountStateReader.findByIdentity(identity);
+      accountState = await deps.accountStateReader.findByIdentity(normalizedIdentity);
     } catch {
-      return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
+      return internalErrorResponse();
     }
 
-    if (!accountState || !isValidResolutionStatus(accountState.status)) {
-      return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
+    if (!isConsistentAccountState(accountState)) {
+      return internalErrorResponse();
     }
 
-    if (accountState.status === 'active' && !accountState.user) {
-      return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
-    }
-
-    const normalizedEmail = identity.email.trim().toLowerCase();
     const payload: AuthSessionResponseBody = {
-      email: normalizedEmail,
+      email: normalizedIdentity.normalizedEmail,
       status: accountState.status,
-      user: accountState.status === 'unregistered' ? null : (accountState.user ?? null),
+      user: accountState.status === 'unregistered' ? null : accountState.user,
     };
-
-    if (request.method === 'HEAD') {
-      return new Response(null, {
-        status: 200,
-        headers: SESSION_HEADERS,
-      });
-    }
 
     return jsonSessionResponse(payload, 200);
   };

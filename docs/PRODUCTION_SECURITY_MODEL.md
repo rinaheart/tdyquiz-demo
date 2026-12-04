@@ -113,7 +113,10 @@
   8. **Check 8 — Top-Level JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
   9. **Check 9 — Hai Top-Level JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai top-level claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
   10. **Check 10 — Nested Field `firebase.sign_in_provider` (bên trong object claim `firebase`):** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
-  - Nếu bất kỳ điều kiện nào trong 10 điều kiện kiểm tra (11 fields/parameters) trên không thỏa mãn: trả về ngay `401 Unauthorized` và không truy cập database.
+  - **Phân loại lỗi TokenVerifier (Error Boundary Contract):**
+    - Nếu token vi phạm bất kỳ điều kiện nào trong 10 validation checks (malformed, hết hạn `exp`, bị thu hồi, sai `iss`/`aud`/`kid`/`alg`, thiếu/sai `email` hoặc `email_verified !== true`, sai `sign_in_provider`) → ném `InvalidTokenError` → Worker trả ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`, `Cache-Control: no-store`) và **không truy cập database**.
+    - Nếu gặp lỗi hạ tầng hoặc lỗi dịch vụ Firebase/JWKS (mạng/DNS/timeout tới Google JWKS endpoint, thiếu cấu hình `env.FIREBASE_PROJECT_ID`, lỗi D1) → ném `TokenVerifierInfrastructureError` (hoặc lỗi hệ thống) → Worker trả `500 Internal Server Error` (`Cache-Control: no-store`).
+    - Tuyệt đối không đưa bearer token, biến môi trường/secret hay thông điệp lỗi nội bộ vào HTTP response.
 
 ### 2.4. Giới hạn của Firebase ID Token & Cơ chế Khóa Tài khoản / Thu hồi Quyền Tức thời
 - **Bản chất giới hạn của Firebase ID Token:**
@@ -141,7 +144,7 @@ Thiết kế mới loại bỏ hoàn toàn sự phụ thuộc vào preflight `SE
 3. **Cốt thép ở tầng Schema bằng SQLite Trigger (`BEFORE INSERT` & `BEFORE DELETE/UPDATE` trên `system_settings`):** Ngăn chặn ở cấp độ engine cơ sở dữ liệu mọi khả năng chèn marker `'owner_bootstrapped'` khi chưa có đúng 1 Owner đang `active` khớp `bootstrapped_user_id` trong bảng `app_users`.
 
 #### 2.5.3. Điều kiện Trước Bootstrap (Pre-Bootstrap Conditions)
-Quy trình bootstrap chỉ được xem xét bên trong luồng khởi tạo phiên xác thực (`GET /api/auth/session` hoặc `POST /api/auth/session`) khi thỏa mãn tất cả điều kiện đầu vào:
+Quy trình bootstrap chỉ được xem xét bên trong luồng khởi tạo phiên xác thực (`GET /api/auth/session` — chỉ chấp nhận HTTP `GET`, trả về `405 Method Not Allowed` với header `Allow: GET` cho `HEAD`/`POST` và các method khác) khi thỏa mãn tất cả điều kiện đầu vào:
 1. Request có Firebase ID Token đã vượt qua toàn bộ **10 Validation Checks (11 fields/parameters)** ở Mục 2.3.
 2. Biến môi trường `env.INITIAL_OWNER_EMAIL` đã được cấu hình khác rỗng trên Worker, và `normalizeEmail(verifiedToken.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`.
 3. Hồ sơ người dùng của phiên đăng nhập đã được đồng bộ (upsert) vào bảng `app_users` và `user_identities` với `id = :targetUserId` và `email = :normalizedEmail`:
