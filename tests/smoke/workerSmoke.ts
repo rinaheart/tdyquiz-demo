@@ -232,6 +232,39 @@ async function run(): Promise<void> {
     assert.equal(authSessionPostCc, 'no-store');
     assert.deepEqual(JSON.parse(authSessionPostBody), { error: 'Method Not Allowed' });
 
+    // 2c. POST & GET /api/auth/bootstrap-owner contract checks on live local Worker runtime
+    const bootstrapUnauthPostRes = await fetchWithTimeout(`${baseUrl}/api/auth/bootstrap-owner`, {
+      method: 'POST',
+    });
+    const bootstrapUnauthCt = bootstrapUnauthPostRes.headers.get('content-type') ?? '';
+    const bootstrapUnauthCc = bootstrapUnauthPostRes.headers.get('cache-control') ?? '';
+    const bootstrapUnauthWww = bootstrapUnauthPostRes.headers.get('www-authenticate') ?? '';
+    const bootstrapUnauthBody = await bootstrapUnauthPostRes.text();
+    assert.equal(
+      bootstrapUnauthPostRes.status,
+      401,
+      `Expected 401 for unauthenticated POST /api/auth/bootstrap-owner, got ${bootstrapUnauthPostRes.status}`,
+    );
+    assert.match(bootstrapUnauthCt, /^application\/json\b/i);
+    assert.equal(bootstrapUnauthCc, 'no-store');
+    assert.equal(bootstrapUnauthWww, 'Bearer');
+    assert.deepEqual(JSON.parse(bootstrapUnauthBody), { error: 'Unauthorized' });
+
+    const bootstrapGetRes = await fetchWithTimeout(`${baseUrl}/api/auth/bootstrap-owner`, {
+      method: 'GET',
+    });
+    const bootstrapGetAllow = bootstrapGetRes.headers.get('allow') ?? '';
+    const bootstrapGetCc = bootstrapGetRes.headers.get('cache-control') ?? '';
+    const bootstrapGetBody = await bootstrapGetRes.text();
+    assert.equal(
+      bootstrapGetRes.status,
+      405,
+      `Expected 405 for GET /api/auth/bootstrap-owner, got ${bootstrapGetRes.status}`,
+    );
+    assert.equal(bootstrapGetAllow, 'POST');
+    assert.equal(bootstrapGetCc, 'no-store');
+    assert.deepEqual(JSON.parse(bootstrapGetBody), { error: 'Method Not Allowed' });
+
     // 3. Navigate-mode API 404 JSON checks (Sec-Fetch-Mode: navigate must NOT return SPA HTML)
     const navigateHeaders: Record<string, string> = {
       'Sec-Fetch-Mode': 'navigate',
@@ -323,6 +356,19 @@ async function run(): Promise<void> {
               allow: authSessionPostAllow,
               cacheControl: authSessionPostCc,
               body: authSessionPostBody,
+            },
+            authBootstrapOwnerUnauthenticatedPost: {
+              status: bootstrapUnauthPostRes.status,
+              contentType: bootstrapUnauthCt,
+              cacheControl: bootstrapUnauthCc,
+              wwwAuthenticate: bootstrapUnauthWww,
+              body: bootstrapUnauthBody,
+            },
+            authBootstrapOwnerGet: {
+              status: bootstrapGetRes.status,
+              allow: bootstrapGetAllow,
+              cacheControl: bootstrapGetCc,
+              body: bootstrapGetBody,
             },
             unknownApiNavigate: unknownApiResults,
             login: { status: loginRes.status, contentType: loginContentType },

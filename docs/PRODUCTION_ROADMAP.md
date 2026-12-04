@@ -32,13 +32,13 @@
 
 #### Slice 1: Firebase Authentication (11-Field / 10-Check JWT Verification) + Race-Free One-Time Owner Bootstrap (`/api/auth/*`)
 - **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **8 top-level JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`; và **1 nested field**: `firebase.sign_in_provider`) qua 10 validation checks; khởi tạo bảng `system_settings` (kèm SQLite triggers bảo vệ bất biến bootstrap), `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only); và thực thi **One-Time Owner Bootstrap không race condition** cho `INITIAL_OWNER_EMAIL` (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings.key = 'owner_bootstrapped'` và `audit_logs` khi `changes() = 1`).
-- **Tiến độ triển khai (Cập nhật Slice 1A — `2026-12-04`):**
-  - **Đã hoàn thành ở Slice 1A (Backend Auth Foundation & Local D1 Verification):**
-    - `worker/auth/firebaseTokenVerifier.ts` (xác minh chữ ký RS256 và đủ 11 fields/parameters qua 10 checks bằng `jose`, JWKS cache theo `Cache-Control: max-age`, single-flight deduplication, key rotation có cooldown).
+- **Tiến độ triển khai (Cập nhật Slice 1A & Phase B.1.1 — `2026-12-04`):**
+  - **Đã hoàn thành ở Slice 1A & Phase B.1.1 (Backend Auth Foundation, Runtime Security Hardening & Local D1 Verification):**
+    - `worker/auth/firebaseTokenVerifier.ts` (xác minh chữ ký RS256 và đủ 11 fields/parameters qua 10 checks bằng `jose`, JWKS cache tôn trọng đúng `Cache-Control: max-age` từ `0s` đến `6h` không áp sàn `60s`, single-flight deduplication, làm mới ngay lần xoay khóa `kid` đầu tiên không gây false `401` kèm bảo vệ cooldown `30s`).
     - `migrations/0001_auth_core.sql` (4 bảng core: `system_settings`, `app_users`, `user_identities`, `audit_logs` + 5 SQLite triggers bảo vệ bất biến bootstrap và append-only audit logs).
-    - `worker/auth/d1AccountStateReader.ts` (ưu tiên `firebase_uid`, liên kết `app_users` đã pre-provision, kiểm tra `min_valid_auth_time` trả `401` qua `StaleAuthTimeError`, fail-closed khi xung đột email/UID).
-    - `worker/auth/ownerBootstrap.ts` (chuỗi 3 câu lệnh `db.batch()` nguyên tử không race condition) + đăng ký route `GET /api/auth/session` trong `worker/index.ts`.
-    - Đã vượt qua toàn bộ unit tests và **local D1 integration tests** (`tests/unit/d1AuthIntegration.test.ts`).
+    - `worker/auth/d1AccountStateReader.ts` (**chỉ đọc 100% — `SELECT` only**, ưu tiên `firebase_uid`, phân giải `app_users` đã pre-provision mà không ghi vào DB trong `GET /api/auth/session`, kiểm tra `min_valid_auth_time` trả `401` qua `StaleAuthTimeError`, fail-closed khi xung đột email/UID).
+    - `worker/auth/ownerBootstrap.ts` (kiểm tra toàn vẹn định danh `user_identities`, chuỗi 3 câu lệnh `db.batch()` nguyên tử có `EXISTS (SELECT 1 FROM user_identities ...)` trong Statement 1) + đăng ký 2 route tách biệt `GET /api/auth/session` (read-only) và `POST /api/auth/bootstrap-owner` (write-intent) trong `worker/index.ts`.
+    - Đã vượt qua toàn bộ unit tests và **17 bài kiểm thử tích hợp trên Cloudflare D1 local** (`H1-01` → `H1-17` trong `tests/unit/d1AuthIntegration.test.ts`).
   - **Còn chờ ở Slice 1B (Frontend Integration & Production Provisioning — `PENDING`):**
     - Người dùng phê duyệt `ADR-001` (`ARCH-01`, `DEC-01` → `DEC-06`) và cung cấp biến môi trường runtime `FIREBASE_PROJECT_ID`, `INITIAL_OWNER_EMAIL` cùng cấu hình Firebase Web App công khai.
     - Tích hợp `FirebaseAuthService` ở frontend (`src/services/production/*`) và kiểm thử trên môi trường Cloudflare D1 remote / Firebase project thật.

@@ -24,16 +24,14 @@ export const GOOGLE_SECURETOKEN_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
 const DEFAULT_TIMEOUT_MS = 5000;
-const DEFAULT_CLOCK_TOLERANCE_SECONDS = 30;
-const MAX_CLOCK_TOLERANCE_SECONDS = 30;
-const DEFAULT_CACHE_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes fallback if Cache-Control max-age is absent
-const DEFAULT_MIN_CACHE_MAX_AGE_MS = 60 * 1000; // 1 minute lower bound
-const DEFAULT_MAX_CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours upper bound
-const DEFAULT_COOLDOWN_DURATION_MS = 30 * 1000; // 30 seconds minimum interval before unknown-kid rotation refetch
+export const DEFAULT_CLOCK_TOLERANCE_SECONDS = 30;
+export const MAX_CLOCK_TOLERANCE_SECONDS = 30;
+export const DEFAULT_FALLBACK_CACHE_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes fallback ONLY when Cache-Control max-age is absent/malformed
+export const DEFAULT_MAX_CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours local upper bound
+export const DEFAULT_COOLDOWN_DURATION_MS = 30 * 1000; // 30 seconds minimum interval between unknown-kid rotation refreshes
 
 export interface FirebaseJwksCacheOptions {
   defaultMaxAgeMs?: number;
-  minMaxAgeMs?: number;
   maxMaxAgeMs?: number;
   cooldownDurationMs?: number;
 }
@@ -51,34 +49,74 @@ export interface FirebaseTokenVerifierOptions {
 interface CachedJwksSnapshot {
   localKeyResolver: ReturnType<typeof createLocalJWKSet>;
   knownKids: Set<string>;
+  confirmedUnknownKids: Set<string>;
   fetchedAtMs: number;
   expiresAtMs: number;
 }
 
+/**
+ * Parses the HTTP `Cache-Control` response header to determine JWKS cache TTL in milliseconds.
+ *
+ * Security & HTTP compliance invariants (Phase B.1.1):
+ * - Respects upstream `max-age=<seconds>` without enforcing any artificial minimum TTL above upstream.
+ * - If `no-store` or `max-age=0` is present, returns `0` (do not cache across subsequent requests).
+ * - Caps upstream `max-age` at `bounds.maxMaxAgeMs` (default 6 hours) to prevent indefinite stale key caching.
+ * - Uses `bounds.defaultMaxAgeMs` (default 10 minutes) strictly as a fallback when `Cache-Control` is absent
+ *   or does not contain a valid non-negative integer `max-age` directive.
+ */
 export function parseCacheControlMaxAgeMs(
   cacheControlHeader: string | null,
-  bounds: {
-    defaultMaxAgeMs: number;
-    minMaxAgeMs: number;
-    maxMaxAgeMs: number;
+  bounds?: {
+    defaultMaxAgeMs?: number;
+    maxMaxAgeMs?: number;
   },
 ): number {
-  if (!cacheControlHeader) {
-    return bounds.defaultMaxAgeMs;
+  const defaultMaxAgeMs = bounds?.defaultMaxAgeMs ?? DEFAULT_FALLBACK_CACHE_MAX_AGE_MS;
+  const maxMaxAgeMs = bounds?.maxMaxAgeMs ?? DEFAULT_MAX_CACHE_MAX_AGE_MS;
+
+  if (!cacheControlHeader || typeof cacheControlHeader !== 'string') {
+    return defaultMaxAgeMs;
   }
 
-  const match = /(?:^|[,\s])max-age=(\d+)(?:$|[,\s;])/i.exec(cacheControlHeader);
-  if (!match?.[1]) {
-    return bounds.defaultMaxAgeMs;
+  const directives = cacheControlHeader
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  if (directives.length === 0) {
+    return defaultMaxAgeMs;
   }
 
-  const parsedSeconds = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(parsedSeconds) || parsedSeconds <= 0) {
-    return bounds.minMaxAgeMs;
+  let parsedMaxAgeSeconds: number | null = null;
+
+  for (const directive of directives) {
+    const lower = directive.toLowerCase();
+    if (lower === 'no-store') {
+      return 0;
+    }
+
+    if (lower.startsWith('max-age=')) {
+      const rawValue = directive.slice('max-age='.length).trim().replace(/^"|"$/g, '');
+      if (!/^\d+$/.test(rawValue)) {
+        return defaultMaxAgeMs;
+      }
+      const seconds = Number.parseInt(rawValue, 10);
+      if (!Number.isSafeInteger(seconds) || seconds < 0) {
+        return defaultMaxAgeMs;
+      }
+      parsedMaxAgeSeconds = seconds;
+    }
   }
 
-  const rawMs = parsedSeconds * 1000;
-  return Math.min(bounds.maxMaxAgeMs, Math.max(bounds.minMaxAgeMs, rawMs));
+  if (parsedMaxAgeSeconds === null) {
+    return defaultMaxAgeMs;
+  }
+
+  if (parsedMaxAgeSeconds === 0) {
+    return 0;
+  }
+
+  return Math.min(maxMaxAgeMs, parsedMaxAgeSeconds * 1000);
 }
 
 function validateProjectId(rawProjectId: string): string {
@@ -150,8 +188,7 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
     );
   }
 
-  const defaultMaxAgeMs = options.cacheOptions?.defaultMaxAgeMs ?? DEFAULT_CACHE_MAX_AGE_MS;
-  const minMaxAgeMs = options.cacheOptions?.minMaxAgeMs ?? DEFAULT_MIN_CACHE_MAX_AGE_MS;
+  const defaultMaxAgeMs = options.cacheOptions?.defaultMaxAgeMs ?? DEFAULT_FALLBACK_CACHE_MAX_AGE_MS;
   const maxMaxAgeMs = options.cacheOptions?.maxMaxAgeMs ?? DEFAULT_MAX_CACHE_MAX_AGE_MS;
   const cooldownDurationMs = options.cacheOptions?.cooldownDurationMs ?? DEFAULT_COOLDOWN_DURATION_MS;
 
@@ -168,10 +205,18 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
 
   let cachedSnapshot: CachedJwksSnapshot | null = null;
   let inFlightFetch: Promise<CachedJwksSnapshot> | null = null;
+  let lastRotationRefreshAtMs: number | null = null;
 
-  async function fetchAndCacheJwks(): Promise<CachedJwksSnapshot> {
+  async function fetchAndCacheJwks(reason: 'cache-miss' | 'rotation'): Promise<CachedJwksSnapshot> {
     if (inFlightFetch) {
+      if (reason === 'rotation') {
+        lastRotationRefreshAtMs = clock();
+      }
       return inFlightFetch;
+    }
+
+    if (reason === 'rotation') {
+      lastRotationRefreshAtMs = clock();
     }
 
     const currentFetch = (async (): Promise<CachedJwksSnapshot> => {
@@ -227,18 +272,23 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
       const nowMs = clock();
       const ttlMs = parseCacheControlMaxAgeMs(response.headers.get('cache-control'), {
         defaultMaxAgeMs,
-        minMaxAgeMs,
         maxMaxAgeMs,
       });
 
       const snapshot: CachedJwksSnapshot = {
         localKeyResolver,
         knownKids,
+        confirmedUnknownKids: new Set<string>(),
         fetchedAtMs: nowMs,
         expiresAtMs: nowMs + ttlMs,
       };
 
-      cachedSnapshot = snapshot;
+      // Only store snapshot across requests when ttlMs > 0 (respect max-age=0 / no-store)
+      cachedSnapshot = ttlMs > 0 ? snapshot : null;
+      if (reason === 'rotation') {
+        lastRotationRefreshAtMs = nowMs;
+      }
+
       return snapshot;
     })().finally(() => {
       if (inFlightFetch === currentFetch) {
@@ -259,19 +309,41 @@ export function createFirebaseTokenVerifier(options: FirebaseTokenVerifierOption
     let snapshot = cachedSnapshot;
 
     if (!snapshot || nowMs >= snapshot.expiresAtMs) {
-      snapshot = await fetchAndCacheJwks();
-    } else if (!snapshot.knownKids.has(kid)) {
-      // Unknown kid while cache is still fresh: only refresh if cooldown window has elapsed
-      const cooldownElapsed = nowMs - snapshot.fetchedAtMs >= cooldownDurationMs;
-      if (cooldownElapsed) {
-        snapshot = await fetchAndCacheJwks();
-      } else {
-        throw new InvalidTokenError('Unknown JWS key ID (kid) during cooldown window', 'invalid-claims');
+      // Initial fetch or normal TTL expiration
+      snapshot = await fetchAndCacheJwks('cache-miss');
+      if (!snapshot.knownKids.has(kid)) {
+        snapshot.confirmedUnknownKids.add(kid);
+        throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
       }
+      return snapshot.localKeyResolver(protectedHeader, tokenInput);
     }
 
     if (!snapshot.knownKids.has(kid)) {
-      throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
+      // If this exact kid was already checked against the current fresh JWKS and confirmed absent,
+      // reject immediately with 401 without making any network request.
+      if (snapshot.confirmedUnknownKids.has(kid)) {
+        throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
+      }
+
+      // Check whether an out-of-band rotation refresh is permitted or currently in-flight
+      const canRefreshForRotation =
+        inFlightFetch !== null ||
+        lastRotationRefreshAtMs === null ||
+        nowMs - lastRotationRefreshAtMs >= cooldownDurationMs;
+
+      if (canRefreshForRotation) {
+        snapshot = await fetchAndCacheJwks('rotation');
+        if (!snapshot.knownKids.has(kid)) {
+          snapshot.confirmedUnknownKids.add(kid);
+          throw new InvalidTokenError('Unknown JWS key ID (kid)', 'invalid-claims');
+        }
+      } else {
+        // Another unknown-kid rotation refresh already executed within cooldownDurationMs,
+        // so we cannot contact upstream right now to verify this uncached kid.
+        throw new TokenVerifierInfrastructureError(
+          'JWKS rotation refresh cooldown active; unable to verify uncached key ID',
+        );
+      }
     }
 
     return snapshot.localKeyResolver(protectedHeader, tokenInput);

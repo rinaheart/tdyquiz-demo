@@ -113,13 +113,16 @@
   8. **Check 8 — Top-Level JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
   9. **Check 9 — Hai Top-Level JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai top-level claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
   10. **Check 10 — Nested Field `firebase.sign_in_provider` (bên trong object claim `firebase`):** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
-  - **Chiến lược JWKS Cache & Key Rotation trong `worker/auth/firebaseTokenVerifier.ts` (đã kiểm chứng trên `jose@6.2.19`):**
+  - **Chiến lược JWKS Cache & Key Rotation trong `worker/auth/firebaseTokenVerifier.ts` (đã kiểm chứng trên `jose@6.2.19` & Hardened trong Phase B.1.1):**
     - Qua kiểm toán mã nguồn `jose@6.2.19` (`node_modules/jose/dist/webapi/jwks/remote.js`), hàm `createRemoteJWKSet` mặc định của thư viện chỉ dùng `cacheMaxAge` tĩnh (10 phút), không đọc `Cache-Control: max-age` từ HTTP response header và tắt deduplication `pendingFetch` trên Cloudflare Workers.
-    - Do đó, `createFirebaseTokenVerifier` sử dụng `createLocalJWKSet` + `jwtVerify` của `jose` kết hợp tầng quản lý cache JWKS theo Worker isolate: tự động phân tích `Cache-Control: max-age=<seconds>` từ endpoint `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com` (giới hạn an toàn trong khoảng `60s..6h`, fallback `10 phút`), gộp các request đồng thời bằng single-flight promise, và chỉ cho phép làm mới JWKS đúng 1 lần khi gặp `kid` lạ sau khoảng thời gian cooldown (`30 giây`) nhằm chống tấn công làm ngập mạng bằng `kid` giả.
+    - Do đó, `createFirebaseTokenVerifier` sử dụng `createLocalJWKSet` + `jwtVerify` của `jose` kết hợp tầng quản lý cache JWKS theo Worker isolate:
+      - Tự động phân tích `Cache-Control` từ endpoint `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`: tôn trọng chính xác `max-age=<seconds>` từ `0` giây trở lên (bao gồm `max-age=10`, `max-age=0`, `no-store` / `no-cache`, **tuyệt đối không áp đặt sàn 60 giây** cao hơn `max-age` của upstream), chỉ kẹp trần tối đa `6 giờ` (`maxMaxAgeMs`) và dùng fallback `10 phút` (`defaultMaxAgeMs`) duy nhất khi header `Cache-Control` vắng mặt hoặc sai cú pháp.
+      - Gộp các request đồng thời bằng single-flight promise (`inFlightFetch`).
+      - Tách riêng thời điểm `lastRotationRefreshAtMs` khỏi lần tải cache định kỳ ban đầu: lần đầu tiên gặp một `kid` mới chưa có trong `knownKids` (ví dụ Google vừa xoay khóa ngay sau khi Worker vừa tải cache định kỳ), verifier cho phép làm mới JWKS ngay lập tức qua single-flight để không từ chối nhầm (`401`) token hợp lệ dùng khóa mới; nếu sau khi làm mới mà `kid` vẫn không tồn tại trên Google JWKS, `kid` đó được ghi vào `confirmedUnknownKids` của snapshot để trả ngay `401 InvalidTokenError`; mọi `kid` lạ khác xuất hiện trong thời gian `30 giây` cooldown kể từ lần rotation refresh gần nhất sẽ bị chặn calling mạng và ném `TokenVerifierInfrastructureError` (`500`).
     - Không bao giờ đọc các header `jku`, `x5u` hay `jwk` từ token do client gửi lên.
   - **Phân loại lỗi TokenVerifier (Error Boundary Contract):**
     - Nếu token vi phạm bất kỳ điều kiện nào trong 10 validation checks (malformed, hết hạn `exp`, bị thu hồi theo `min_valid_auth_time`, sai `iss`/`aud`/`kid`/`alg`, thiếu/sai `email` hoặc `email_verified !== true`, sai `sign_in_provider`) → ném `InvalidTokenError` (hoặc lớp con `StaleAuthTimeError`) → Worker trả ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`, `Cache-Control: no-store`).
-    - Nếu gặp lỗi hạ tầng hoặc lỗi dịch vụ Firebase/JWKS (mạng/DNS/timeout tới Google JWKS endpoint, HTTP `5xx`, JWKS payload lỗi, thiếu cấu hình `env.FIREBASE_PROJECT_ID`, lỗi D1) → ném `TokenVerifierInfrastructureError` (hoặc lỗi hệ thống) → Worker trả `500 Internal Server Error` (`Cache-Control: no-store`).
+    - Nếu gặp lỗi hạ tầng hoặc lỗi dịch vụ Firebase/JWKS (mạng/DNS/timeout tới Google JWKS endpoint, HTTP `5xx`, JWKS payload lỗi, không thể xác minh `kid` chưa cache do đang trong cửa sổ rotation cooldown, thiếu cấu hình `env.FIREBASE_PROJECT_ID`, lỗi D1) → ném `TokenVerifierInfrastructureError` (hoặc lỗi hệ thống) → Worker trả `500 Internal Server Error` (`Cache-Control: no-store`).
     - Tuyệt đối không đưa bearer token, biến môi trường/secret hay thông điệp lỗi nội bộ vào HTTP response.
 
 ### 2.4. Giới hạn của Firebase ID Token & Cơ chế Khóa Tài khoản / Thu hồi Quyền Tức thời
@@ -128,11 +131,11 @@
   - Việc xác minh chữ ký RS256 bằng Google Public JWKS **không tự động chứng minh token chưa bị thu hồi trên máy chủ Firebase Auth** (trong Firebase Admin SDK, `verifyIdToken(token, true)` với `checkRevoked: true` đòi hỏi thêm một lời gọi mạng tới Firebase Auth backend và tra cứu `tokensValidAfterTime`). Hệ thống **không tuyên bố** đã kiểm tra trạng thái revocation trực tiếp từ máy chủ Firebase Auth trên mỗi request.
 - **Cơ chế Khóa Tài khoản & Vô hiệu hóa Phiên Cũ của TdyQuiz trên Cloudflare D1 (`worker/auth/d1AccountStateReader.ts`):**
   - TdyQuiz chỉ sử dụng Firebase ID Token để xác thực danh tính (`firebase_uid`, `normalized_email`, `email_verified === true`, `auth_time`), hoàn toàn **không lưu `role` hay `account_status` vào trong JWT claims**.
-  - Trên mỗi request, `D1AccountStateReader` tra cứu trực tiếp bảng `user_identities` và `app_users` trên D1:
+  - Trên mỗi request `GET /api/auth/session`, `D1AccountStateReader` là **tầng chỉ đọc 100% (`SELECT` only — tuyệt đối không thực hiện `INSERT`, `UPDATE`, `DELETE` hay tự động bootstrap)**, tra cứu trực tiếp bảng `user_identities` và `app_users` trên D1:
     1. **Cắt quyền theo thời điểm đăng nhập (`app_users.min_valid_auth_time`):** Nếu `app_users.min_valid_auth_time` khác `NULL`, mọi token có `payload.auth_time < app_users.min_valid_auth_time` bị ném `StaleAuthTimeError` (lớp con của `InvalidTokenError`, `reason = 'revoked'`) và trả về ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`). So sánh luôn dùng `auth_time` (thời điểm người dùng xác thực thực sự), không dùng nhầm `iat`.
-    2. **Khóa tài khoản tức thời (`app_users.account_status === 'blocked'`):** Trạng thái `blocked` hoặc `pending` được trả về trực tiếp từ D1 với độ trễ **0 giây** mà không cần chờ ID Token hết hạn 1 giờ.
+    2. **Khóa tài khoản tức thời (`app_users.account_status === 'blocked'`):** `GET /api/auth/session` trả về HTTP `200` với `status: 'blocked'` trong JSON payload (Option A — giúp frontend phân biệt rõ người dùng đã xác thực danh tính nhưng tài khoản bị khóa để điều hướng tới màn hình thông báo `/pending`, trong khi mọi API nghiệp vụ yêu cầu quyền `active` sẽ chặn bằng `403 Forbidden`) với độ trễ **0 giây** mà không cần chờ ID Token hết hạn 1 giờ.
 
-### 2.5. Cơ chế Khởi tạo Owner Một lần Duy nhất (`One-Time Secure Owner Bootstrap` — Đã Xử lý Triệt để Race Condition trong Phase B.0.2)
+### 2.5. Cơ chế Khởi tạo Owner Một lần Duy nhất (`One-Time Secure Owner Bootstrap` — Đã Xử lý Triệt để Race Condition trong Phase B.0.2 & Tách Riêng sang `POST /api/auth/bootstrap-owner` trong Phase B.1.1)
 
 #### 2.5.1. Tại sao thiết kế thứ tự câu lệnh của B.0.1 có lỗi Race Condition / Zero-Row Update?
 Trong bản B.0.1 trước đây, quy trình bootstrap thực hiện preflight `SELECT` rồi chạy `db.batch()` theo thứ tự: `(1) INSERT marker 'owner_bootstrapped' -> (2) UPDATE app_users SET system_role = 'owner' -> (3) INSERT audit_logs`.
@@ -141,19 +144,21 @@ Trong bản B.0.1 trước đây, quy trình bootstrap thực hiện preflight `
   - Trong SQLite/D1, một câu lệnh `UPDATE` hợp lệ về cú pháp nhưng **ảnh hưởng 0 dòng (`changes() = 0`) KHÔNG phải là lỗi SQL và KHÔNG kích hoạt rollback tự động**.
   - Do đó, nếu thực hiện `INSERT INTO system_settings` trước, rồi câu lệnh `UPDATE app_users` vì bất kỳ lý do gì ảnh hưởng 0 dòng (ví dụ: bản ghi `app_users` mục tiêu chưa tồn tại hoặc đang ở trạng thái `'blocked'`, hoặc một Owner khác vừa được tạo giữa bước preflight `SELECT` và `db.batch()`), thì `db.batch()` **vẫn commit thành công cả marker `'owner_bootstrapped'` lẫn bản ghi `audit_logs` giả**, khiến hệ thống rơi vào trạng thái bị khóa vĩnh viễn: đã có marker `'owner_bootstrapped'` nhưng không có bất kỳ Owner hợp lệ nào trong `app_users`.
 
-#### 2.5.2. Nguyên tắc Thiết kế Lại trong Phase B.0.2
-Thiết kế mới loại bỏ hoàn toàn sự phụ thuộc vào preflight `SELECT` và loại bỏ hoàn toàn giả định "UPDATE 0 dòng tự rollback" bằng **3 lớp bảo vệ đồng thời trong cùng một transaction**:
-1. **Đảo thứ tự thực thi trong `db.batch()`:** Câu lệnh `UPDATE app_users` có điều kiện đầy đủ chạy **đầu tiên** (Statement 1).
+#### 2.5.2. Nguyên tắc Thiết kế Lại trong Phase B.0.2 & Hardening trong Phase B.1.1
+Thiết kế loại bỏ hoàn toàn side effect khỏi `GET /api/auth/session`, đặt toàn bộ luồng ghi tại `POST /api/auth/bootstrap-owner`, và loại bỏ giả định "UPDATE 0 dòng tự rollback" bằng **3 lớp bảo vệ đồng thời trong cùng một transaction**:
+1. **Đảo thứ tự thực thi trong `db.batch()`:** Câu lệnh `UPDATE app_users` có điều kiện đầy đủ (bao gồm `EXISTS (SELECT 1 FROM user_identities ...)`) chạy **đầu tiên** (Statement 1).
 2. **Ràng buộc điều kiện dây chuyền bằng `INSERT INTO ... SELECT ... WHERE ... AND changes() = 1`:** Câu lệnh tạo marker `'owner_bootstrapped'` (Statement 2) và câu lệnh ghi `audit_logs` (Statement 3) không dùng `INSERT ... VALUES` vô điều kiện, mà dùng `INSERT INTO ... SELECT ...` chỉ chèn dòng khi câu lệnh ngay trước đó thực sự biến đổi đúng 1 dòng (`changes() = 1`) VÀ trạng thái dữ liệu trong transaction khớp tuyệt đối.
 3. **Cốt thép ở tầng Schema bằng SQLite Trigger (`BEFORE INSERT` & `BEFORE DELETE/UPDATE` trên `system_settings`):** Ngăn chặn ở cấp độ engine cơ sở dữ liệu mọi khả năng chèn marker `'owner_bootstrapped'` khi chưa có đúng 1 Owner đang `active` khớp `bootstrapped_user_id` trong bảng `app_users`.
 
-#### 2.5.3. Điều kiện Trước Bootstrap (Pre-Bootstrap Conditions)
-Quy trình bootstrap chỉ được xem xét bên trong luồng khởi tạo phiên xác thực (`GET /api/auth/session` — chỉ chấp nhận HTTP `GET`, trả về `405 Method Not Allowed` với header `Allow: GET` cho `HEAD`/`POST` và các method khác) khi thỏa mãn tất cả điều kiện đầu vào:
+#### 2.5.3. Điều kiện Trước Bootstrap tại `POST /api/auth/bootstrap-owner` (Pre-Bootstrap Conditions)
+Quy trình bootstrap chỉ được thực thi khi gọi trực tiếp endpoint có chủ đích **`POST /api/auth/bootstrap-owner`** (chỉ chấp nhận HTTP `POST`, trả về `405 Method Not Allowed` với header `Allow: POST` cho `GET`/`HEAD` và các method khác) khi thỏa mãn tất cả điều kiện đầu vào:
 1. Request có Firebase ID Token đã vượt qua toàn bộ **10 Validation Checks (11 fields/parameters)** ở Mục 2.3.
-2. Biến môi trường `env.INITIAL_OWNER_EMAIL` đã được cấu hình khác rỗng trên Worker, và `normalizeEmail(verifiedToken.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`.
-3. Hồ sơ người dùng của phiên đăng nhập đã được đồng bộ (upsert) vào bảng `app_users` và `user_identities` với `id = :targetUserId` và `email = :normalizedEmail`:
-   - Nếu đây là lần đăng nhập đầu tiên của tài khoản mới, bản ghi `app_users` vừa được tạo với trạng thái mặc định `system_role = 'student'`, `account_status = 'pending'`.
-   - **Chính sách đối với tài khoản bị khóa (`account_status = 'blocked'`):** Nếu bản ghi `app_users` của email đó đã tồn tại từ trước nhưng đang có `account_status = 'blocked'`, hệ thống **tuyệt đối không tự động kích hoạt lại và không nâng quyền Owner** (bảo đảm nguyên tắc không tự động mở khóa tài khoản bị khóa).
+2. Biến môi trường `env.INITIAL_OWNER_EMAIL` đã được cấu hình hợp lệ trên Worker (nếu thiếu hoặc sai cú pháp sẽ fail-closed `500 Internal Server Error`), và `normalizeEmail(verifiedToken.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)` (nếu không khớp trả `409 Conflict` với `status: 'email_mismatch'`).
+3. Hệ thống chưa có Owner và chưa có marker `'owner_bootstrapped'` (nếu đã có trả `409 Conflict` với `status: 'already_bootstrapped'`).
+4. Hồ sơ ứng viên Owner (`ensureInitialOwnerCandidate`) được đối chiếu nghiêm ngặt giữa `app_users` và `user_identities` cho bộ ba `(user_id, normalizedEmail, firebaseUid)`:
+   - Nếu `firebaseUid` đã liên kết với một `app_users` khác hoặc `normalizedEmail` đã liên kết với một `firebase_uid` khác → trả `409 Conflict` với `status: 'identity_conflict'` (tuyệt đối không ghi đè).
+   - Nếu bản ghi `app_users` của email đó đang có `account_status = 'blocked'` → trả `409 Conflict` với `status: 'account_blocked'` (**tuyệt đối không tự động mở khóa hay nâng quyền Owner**).
+   - Nếu chưa có bản ghi nào, tạo ứng viên `app_users` (`system_role = 'student'`, `account_status = 'pending'`) + `user_identities` liên kết chặt `(user_id, 'google.com', firebase_uid, normalized_email, email_verified = 1)`.
 
 #### 2.5.4. Các Câu lệnh SQL, Trigger Bảo vệ và Thứ tự Thực hiện trong `db.batch()`
 
@@ -207,7 +212,7 @@ Tham số truyền vào batch:
 - `?1` = `targetUserId` (`app_users.id` của người dùng đang đăng nhập)
 - `?2` = `normalizedEmail` (`normalizeEmail(verifiedToken.email)`, đã khớp `normalizeEmail(env.INITIAL_OWNER_EMAIL)`)
 - `?3` = `nowIso` (chuỗi thời gian ISO-8601 hiện tại của server)
-- `?4` = `auditLogId` (`crypto.randomUUID()`)
+- `?4` (trong Statement 1) = `firebaseUid` (`verifiedToken.uid`) / `?4` (trong Statement 3) = `auditLogId` (`crypto.randomUUID()`)
 
 ```sql
 -- ============================================================================
@@ -216,8 +221,9 @@ Tham số truyền vào batch:
 -- Chỉ cập nhật đúng 1 dòng khi:
 --   (a) Tài khoản mục tiêu tồn tại với đúng id (?1) và email (?2)
 --   (b) Tài khoản không bị khóa (account_status IN ('pending', 'active'))
---   (c) Chưa tồn tại bất kỳ Owner nào trong bảng app_users
---   (d) Chưa tồn tại marker 'owner_bootstrapped' trong bảng system_settings
+--   (c) Đã có liên kết định danh khớp tuyệt đối (user_id, 'google.com', firebase_uid=?4, provider_email=?2, email_verified=1)
+--   (d) Chưa tồn tại bất kỳ Owner nào trong bảng app_users
+--   (e) Chưa tồn tại marker 'owner_bootstrapped' trong bảng system_settings
 UPDATE app_users
 SET system_role = 'owner',
     account_status = 'active',
@@ -225,6 +231,15 @@ SET system_role = 'owner',
 WHERE id = ?1
   AND email = ?2
   AND account_status IN ('pending', 'active')
+  AND EXISTS (
+    SELECT 1
+    FROM user_identities ui
+    WHERE ui.user_id = app_users.id
+      AND ui.provider = 'google.com'
+      AND ui.firebase_uid = ?4
+      AND ui.provider_email = ?2
+      AND ui.email_verified = 1
+  )
   AND NOT EXISTS (
     SELECT 1 FROM app_users WHERE system_role = 'owner'
   )

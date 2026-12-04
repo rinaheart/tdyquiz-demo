@@ -5,6 +5,8 @@
 **Ngày báo cáo:** `2026-12-04`  
 **Trạng thái:** Hoàn thành Backend Authentication Foundation & Kiểm thử Tích hợp Local D1 (Frontend giữ nguyên 100% ở Demo Mode; chưa kết nối Firebase Project hoặc Cloudflare D1 từ xa).
 
+> **Cập nhật Phase B.1.1 (`docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md`):** Báo cáo này được lưu giữ nguyên vẹn làm hồ sơ lịch sử của Slice 1A. Trong vòng hardening **Phase B.1.1** ngay sau đó, các điểm sau đã được nâng cấp: (1) `GET /api/auth/session` và `D1AccountStateReader` trở thành **read-only 100%** (`SELECT` only, không gọi `INSERT` hay bootstrap); (2) luồng One-Time Owner Bootstrap được tách sang endpoint riêng **`POST /api/auth/bootstrap-owner`** với kiểm tra `EXISTS (SELECT 1 FROM user_identities ...)` ngay trong Statement 1; và (3) `parseCacheControlMaxAgeMs()` trong `firebaseTokenVerifier.ts` bỏ sàn `60s` giả tạo và cho phép làm mới JWKS ngay lần xoay khóa `kid` đầu tiên sau khi tải cache định kỳ. Xem chi tiết tại [`docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md`](PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md).
+
 ---
 
 ## 1. Executive Summary

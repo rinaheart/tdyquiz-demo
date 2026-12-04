@@ -6,6 +6,8 @@ test('isApiPath matches /api and /api/* only', () => {
   assert.equal(isApiPath('/api'), true);
   assert.equal(isApiPath('/api/'), true);
   assert.equal(isApiPath('/api/health'), true);
+  assert.equal(isApiPath('/api/auth/session'), true);
+  assert.equal(isApiPath('/api/auth/bootstrap-owner'), true);
   assert.equal(isApiPath('/api/unknown/nested'), true);
   assert.equal(isApiPath('/login'), false);
   assert.equal(isApiPath('/apiv2'), false);
@@ -152,3 +154,43 @@ test('/api/auth/session route is registered on Worker with strict GET, 401 on mi
   assert.deepEqual(JSON.parse(rawText), { error: 'Internal Server Error' });
 });
 
+test('/api/auth/bootstrap-owner route is registered on Worker with strict POST, 401 on missing token, and fail-closed 500 when runtime env is missing', async () => {
+  const envWithoutSecrets: WorkerEnv = {};
+
+  // 1. Missing bearer token on POST -> 401 JSON + WWW-Authenticate: Bearer + Cache-Control: no-store
+  const unauthRes = await worker.fetch(
+    new Request('http://localhost:8787/api/auth/bootstrap-owner', { method: 'POST' }),
+    envWithoutSecrets,
+  );
+  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get('cache-control'), 'no-store');
+  assert.equal(unauthRes.headers.get('www-authenticate'), 'Bearer');
+  assert.deepEqual(await unauthRes.json(), { error: 'Unauthorized' });
+
+  // 2. Non-POST methods (GET, HEAD, PUT, DELETE, PATCH, OPTIONS) -> 405 JSON + Allow: POST + Cache-Control: no-store
+  for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+    const methodRes = await worker.fetch(
+      new Request('http://localhost:8787/api/auth/bootstrap-owner', { method }),
+      envWithoutSecrets,
+    );
+    assert.equal(methodRes.status, 405, method);
+    assert.equal(methodRes.headers.get('allow'), 'POST', method);
+    assert.equal(methodRes.headers.get('cache-control'), 'no-store', method);
+    assert.deepEqual(await methodRes.json(), { error: 'Method Not Allowed' });
+  }
+
+  // 3. Bearer token provided when FIREBASE_PROJECT_ID is unconfigured -> fail-closed 500 without leaking env names
+  const missingConfigRes = await worker.fetch(
+    new Request('http://localhost:8787/api/auth/bootstrap-owner', {
+      method: 'POST',
+      headers: { authorization: 'Bearer some.jwt.token' },
+    }),
+    envWithoutSecrets,
+  );
+  assert.equal(missingConfigRes.status, 500);
+  assert.equal(missingConfigRes.headers.get('cache-control'), 'no-store');
+  const rawText = await missingConfigRes.text();
+  assert.equal(rawText.includes('FIREBASE_PROJECT_ID'), false);
+  assert.equal(rawText.includes('INITIAL_OWNER_EMAIL'), false);
+  assert.deepEqual(JSON.parse(rawText), { error: 'Internal Server Error' });
+});

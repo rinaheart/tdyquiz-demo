@@ -48,9 +48,9 @@ bun run dev:worker
 bun run smoke:worker
 ```
 
-> **Cảnh báo (Slice 0 & Slice 1A — Frontend vẫn ở Demo Mode):** Khi chạy frontend hoặc Worker local (`http://localhost:8787`), giao diện React SPA vẫn đang chạy **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 1A đã hoàn thiện **Backend Authentication Foundation** (`worker/auth/firebaseTokenVerifier.ts`, `migrations/0001_auth_core.sql`, `worker/auth/d1AccountStateReader.ts`, `worker/auth/ownerBootstrap.ts` và route `GET /api/auth/session`), nhưng chưa chuyển frontend sang Production Mode và chưa kết nối Firebase project hay Cloudflare D1 từ xa.
+> **Cảnh báo (Slice 0, Slice 1A & Phase B.1.1 — Frontend vẫn ở Demo Mode):** Khi chạy frontend hoặc Worker local (`http://localhost:8787`), giao diện React SPA vẫn đang chạy **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 1A và Phase B.1.1 đã hoàn thiện **Backend Authentication Foundation & Runtime Security Hardening** (`worker/auth/firebaseTokenVerifier.ts`, `migrations/0001_auth_core.sql`, `worker/auth/d1AccountStateReader.ts` **read-only 100%**, `worker/auth/ownerBootstrap.ts` với route riêng `POST /api/auth/bootstrap-owner` và route kiểm tra phiên `GET /api/auth/session`), nhưng chưa chuyển frontend sang Production Mode và chưa kết nối Firebase project hay Cloudflare D1 từ xa.
 
-### Kiểm chứng Worker Local, Static Assets & Auth Session Route (Slice 0 + Slice 1A)
+### Kiểm chứng Worker Local, Static Assets & Auth Routes (Slice 0 + Slice 1A + Phase B.1.1)
 
 Sau khi chạy `bun run build`, `bun run d1:migrate:local` và mở `bun run dev:worker` ở một terminal (mặc định tại `http://localhost:8787`, có thể cấu hình biến môi trường local qua `.dev.vars` sao chép từ `.dev.vars.example`), bạn có thể kiểm tra trực tiếp các hành vi routing hoặc chạy `bun run smoke:worker` (tự khởi tạo và xác minh dọn dẹp tiến trình `wrangler dev`):
 
@@ -58,15 +58,19 @@ Sau khi chạy `bun run build`, `bun run d1:migrate:local` và mở `bun run dev
    ```bash
    curl -i http://localhost:8787/api/health
    ```
-2. **`GET /api/auth/session`** → Chỉ chấp nhận HTTP `GET` (`POST`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: GET`); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`:
+2. **`GET /api/auth/session` (Read-Only 100%)** → Chỉ chấp nhận HTTP `GET` (`POST`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: GET`) và chỉ thực hiện truy vấn `SELECT` trên D1 (tuyệt đối không có side effect ghi dữ liệu hay tự động bootstrap); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`:
    ```bash
    curl -i http://localhost:8787/api/auth/session
    ```
-3. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json; charset=utf-8` (`{"error":"Not Found"}`), không bao giờ trả `index.html` kể cả ở chế độ `Sec-Fetch-Mode: navigate`:
+3. **`POST /api/auth/bootstrap-owner` (Dedicated One-Time Owner Bootstrap)** → Chỉ chấp nhận HTTP `POST` (`GET`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: POST`); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`; thực thi khởi tạo Owner một lần duy nhất an toàn (`200` khi vừa bootstrap thành công, `409 Conflict` khi không đủ điều kiện hoặc đã bootstrap):
+   ```bash
+   curl -i -X POST http://localhost:8787/api/auth/bootstrap-owner
+   ```
+4. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json; charset=utf-8` (`{"error":"Not Found"}`), không bao giờ trả `index.html` kể cả ở chế độ `Sec-Fetch-Mode: navigate`:
    ```bash
    curl -i http://localhost:8787/api/unknown-route
    ```
-4. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
+5. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
    ```bash
    curl -i http://localhost:8787/login
    ```
@@ -129,7 +133,9 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 - [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode, lộ trình 10 Vertical Slices và **Kế hoạch Kiểm thử Hiệu năng (50 / 100 / 150 concurrent users — trạng thái `PENDING`)**.
 - [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải cho quy mô ~300 sinh viên.
 
-### Tài liệu Triển khai & Kiểm thử Backend Foundation (Giai đoạn B.1 — Slice 0 & Slice 1A)
+### Tài liệu Triển khai & Kiểm thử Backend Foundation (Giai đoạn B.1 — Slice 0, Slice 1A & Phase B.1.1)
 - [`docs/SLICE_0_1_HARDENING_REPORT.md`](docs/SLICE_0_1_HARDENING_REPORT.md) — Báo cáo Hardening Slice 0 (Windows `cmd.exe` spawn, xác minh dọn dẹp tiến trình `taskkill` / POSIX process group, kết quả GitHub Actions Run #8 PASS trên cả Ubuntu & Windows) và chuẩn hóa contract Auth Session.
-- [`docs/SLICE_1A_AUTH_RUNTIME_REPORT.md`](docs/SLICE_1A_AUTH_RUNTIME_REPORT.md) — **Báo cáo triển khai & nghiệm thu Phase B.1 / Slice 1A** (Firebase ID Token Verifier dùng `jose`, JWKS cache & key rotation, migration D1 `0001_auth_core.sql` cho 4 bảng core + 5 triggers, `D1AccountStateReader`, `OwnerBootstrap` kèm bộ kiểm thử tích hợp trên D1 local).
+- [`docs/SLICE_1A_AUTH_RUNTIME_REPORT.md`](docs/SLICE_1A_AUTH_RUNTIME_REPORT.md) — Báo cáo triển khai & nghiệm thu Phase B.1 / Slice 1A (Firebase ID Token Verifier dùng `jose`, JWKS cache & key rotation, migration D1 `0001_auth_core.sql` cho 4 bảng core + 5 triggers, `D1AccountStateReader`, `OwnerBootstrap` kèm bộ kiểm thử tích hợp trên D1 local).
+- [`docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md`](docs/PHASE_B1_1_AUTH_RUNTIME_HARDENING_REPORT.md) — **Báo cáo Hardening Bảo mật Runtime Xác thực & Chuẩn hóa Owner Bootstrap (Phase B.1.1)** (loại bỏ hoàn toàn side effect khỏi `GET /api/auth/session`, tách riêng endpoint `POST /api/auth/bootstrap-owner` có kiểm tra toàn vẹn định danh `user_identities`, bỏ sàn `60s` giả tạo trong `parseCacheControlMaxAgeMs()`, cho phép làm mới xoay khóa `kid` lần đầu ngay lập tức không gây false `401`, và vượt qua toàn bộ 17 kịch bản kiểm thử tích hợp D1 local `H1-01` → `H1-17`).
+
 

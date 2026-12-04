@@ -9,10 +9,6 @@ import {
   type SessionUserProfile,
 } from '../authSession';
 import type { D1DatabaseLike } from './d1Types';
-import {
-  attemptOwnerBootstrap,
-  ensureInitialOwnerCandidate,
-} from './ownerBootstrap';
 
 export type AccountStateErrorCode =
   | 'AUTH_DB_ORPHAN_IDENTITY'
@@ -20,8 +16,7 @@ export type AccountStateErrorCode =
   | 'AUTH_DB_INVALID_USER_ROW'
   | 'AUTH_DB_INVALID_MIN_VALID_AUTH_TIME'
   | 'AUTH_IDENTITY_EMAIL_CONFLICT'
-  | 'AUTH_PREPROVISIONED_USER_ALREADY_LINKED'
-  | 'AUTH_PREPROVISIONED_LINK_RACE_CONFLICT';
+  | 'AUTH_PREPROVISIONED_USER_ALREADY_LINKED';
 
 export class AccountStateDataIntegrityError extends Error {
   readonly code: AccountStateErrorCode;
@@ -34,10 +29,6 @@ export class AccountStateDataIntegrityError extends Error {
 }
 
 export interface D1AccountStateReaderOptions {
-  initialOwnerEmail?: string;
-  enableOwnerCandidateAutoProvision?: boolean;
-  nowIso?: () => string;
-  idGenerator?: () => string;
   logger?: (code: AccountStateErrorCode, details?: Record<string, unknown>) => void;
 }
 
@@ -122,20 +113,6 @@ LEFT JOIN user_identities ui
   ON ui.user_id = u.id AND ui.provider = 'google.com'
 WHERE u.email = ?1
 LIMIT 1
-`.trim();
-
-const LINK_PREPROVISIONED_IDENTITY_SQL = `
-INSERT INTO user_identities (
-  id,
-  user_id,
-  provider,
-  firebase_uid,
-  provider_email,
-  email_verified,
-  linked_at
-)
-VALUES (?1, ?2, 'google.com', ?3, ?4, 1, ?5)
-ON CONFLICT (firebase_uid) DO NOTHING
 `.trim();
 
 function isValidRole(role: unknown): role is SessionSystemRole {
@@ -236,7 +213,7 @@ function toAccountStateRecord(user: ValidatedAppUserRow): AccountStateRecord {
     ...(user.studentCode ? { studentCode: user.studentCode } : {}),
     role: user.role,
     accessStatus: user.accessStatus,
-    // Slice 1A migrates the 4 auth core tables only; class_memberships belong to Slice 2.
+    // Slice 1A / B.1.1 migrates the 4 auth core tables only; class_memberships belong to Slice 2.
     classIds: [],
   };
 
@@ -253,12 +230,19 @@ function toAccountStateRecord(user: ValidatedAppUserRow): AccountStateRecord {
   };
 }
 
+/**
+ * Pure read-only D1 AccountStateReader for `GET /api/auth/session`.
+ *
+ * Security & Purity invariants (Phase B.1.1):
+ * - Executes SELECT queries only (`db.prepare(...).bind(...).first()`).
+ * - Never executes INSERT, UPDATE, DELETE, or `db.batch()`.
+ * - Never creates candidate users, links `user_identities`, promotes Owner,
+ *   writes `system_settings`, or appends `audit_logs`.
+ */
 export function createD1AccountStateReader(
   db: D1DatabaseLike,
   options?: D1AccountStateReaderOptions,
 ): AccountStateReader {
-  const nowIso = options?.nowIso ?? (() => new Date().toISOString());
-  const generateId = options?.idGenerator ?? (() => crypto.randomUUID());
   const logError =
     options?.logger ??
     ((code: AccountStateErrorCode) => {
@@ -270,62 +254,15 @@ export function createD1AccountStateReader(
     throw new AccountStateDataIntegrityError(code, message);
   }
 
-  async function maybeBootstrapInitialOwner(
-    targetUserId: string,
-    identity: NormalizedTokenIdentity,
-  ): Promise<boolean> {
-    const rawInitialOwner = options?.initialOwnerEmail;
-    if (typeof rawInitialOwner !== 'string' || rawInitialOwner.trim().length === 0) {
-      return false;
-    }
-
-    const normalizedOwnerEmail = normalizeEmail(rawInitialOwner);
-    if (identity.normalizedEmail !== normalizedOwnerEmail) {
-      return false;
-    }
-
-    const result = await attemptOwnerBootstrap(db, {
-      targetUserId,
-      identity,
-      initialOwnerEmail: normalizedOwnerEmail,
-      nowIso: nowIso(),
-      auditLogId: generateId(),
-    });
-
-    return result.bootstrapped;
-  }
-
   return {
     async findByIdentity(identity: NormalizedTokenIdentity): Promise<AccountStateRecord> {
       const normalizedEmail = normalizeEmail(identity.normalizedEmail);
 
-      // 1. Primary lookup by immutable Firebase UID (`user_identities.firebase_uid -> app_users.id`)
-      let byUidRow = await db
+      // 1. Primary read-only lookup by immutable Firebase UID (`user_identities.firebase_uid -> app_users.id`)
+      const byUidRow = await db
         .prepare(FIND_BY_FIREBASE_UID_SQL)
         .bind(identity.firebaseUid)
         .first<JoinedIdentityUserRow>();
-
-      // Optional candidate provisioning strictly for verified INITIAL_OWNER_EMAIL when enabled
-      if (
-        !byUidRow &&
-        options?.enableOwnerCandidateAutoProvision === true &&
-        typeof options.initialOwnerEmail === 'string' &&
-        options.initialOwnerEmail.trim().length > 0 &&
-        normalizedEmail === normalizeEmail(options.initialOwnerEmail)
-      ) {
-        await ensureInitialOwnerCandidate(db, {
-          identity,
-          initialOwnerEmail: options.initialOwnerEmail,
-          nowIso: nowIso(),
-          userIdGenerator: generateId,
-          identityIdGenerator: generateId,
-        });
-
-        byUidRow = await db
-          .prepare(FIND_BY_FIREBASE_UID_SQL)
-          .bind(identity.firebaseUid)
-          .first<JoinedIdentityUserRow>();
-      }
 
       if (byUidRow) {
         if (
@@ -350,14 +287,13 @@ export function createD1AccountStateReader(
           );
         }
 
-        let validatedUser = validateAppUserColumns(byUidRow, failClosed);
+        const validatedUser = validateAppUserColumns(byUidRow, failClosed);
 
-        // Enforce min_valid_auth_time before any further state resolution
+        // Enforce min_valid_auth_time before returning session state
         enforceMinValidAuthTime(identity.authTime, validatedUser.minValidAuthTime);
 
         // If the verified token email differs from the stored app_users.email,
         // verify that the new email does not collide with another app_users record.
-        // Do NOT silently mutate app_users.email.
         if (validatedUser.email !== normalizedEmail) {
           const conflictingUser = await db
             .prepare(CHECK_EMAIL_CONFLICT_SQL)
@@ -372,26 +308,10 @@ export function createD1AccountStateReader(
           }
         }
 
-        // If this verified user matches INITIAL_OWNER_EMAIL and is eligible for one-time bootstrap, attempt it
-        if (
-          validatedUser.email === normalizedEmail &&
-          validatedUser.accessStatus !== 'blocked' &&
-          validatedUser.role !== 'owner'
-        ) {
-          const promoted = await maybeBootstrapInitialOwner(validatedUser.id, identity);
-          if (promoted) {
-            validatedUser = {
-              ...validatedUser,
-              role: 'owner',
-              accessStatus: 'active',
-            };
-          }
-        }
-
         return toAccountStateRecord(validatedUser);
       }
 
-      // 2. Fallback lookup for pre-provisioned app_users by exact verified normalizedEmail
+      // 2. Read-only fallback lookup for pre-provisioned app_users by verified normalizedEmail
       const preProvisionedRow = await db
         .prepare(FIND_PREPROVISIONED_BY_EMAIL_SQL)
         .bind(normalizedEmail)
@@ -404,7 +324,7 @@ export function createD1AccountStateReader(
         };
       }
 
-      let validatedUser = validateAppUserColumns(preProvisionedRow, failClosed);
+      const validatedUser = validateAppUserColumns(preProvisionedRow, failClosed);
       if (validatedUser.email !== normalizedEmail) {
         failClosed(
           'AUTH_DB_INVALID_USER_ROW',
@@ -428,44 +348,8 @@ export function createD1AccountStateReader(
         }
       }
 
-      // Check min_valid_auth_time BEFORE linking identity
+      // Enforce min_valid_auth_time before returning session state
       enforceMinValidAuthTime(identity.authTime, validatedUser.minValidAuthTime);
-
-      // Link firebase_uid to the pre-provisioned app_users record without elevating role or unblocking
-      await db
-        .prepare(LINK_PREPROVISIONED_IDENTITY_SQL)
-        .bind(
-          generateId(),
-          validatedUser.id,
-          identity.firebaseUid,
-          normalizedEmail,
-          nowIso(),
-        )
-        .run();
-
-      // Verify link succeeded and belongs to this firebaseUid
-      const verifiedLink = await db
-        .prepare(FIND_BY_FIREBASE_UID_SQL)
-        .bind(identity.firebaseUid)
-        .first<JoinedIdentityUserRow>();
-
-      if (!verifiedLink || verifiedLink.user_id !== validatedUser.id) {
-        failClosed(
-          'AUTH_PREPROVISIONED_LINK_RACE_CONFLICT',
-          'Failed to verify user_identities link for pre-provisioned app_users record',
-        );
-      }
-
-      if (validatedUser.accessStatus !== 'blocked' && validatedUser.role !== 'owner') {
-        const promoted = await maybeBootstrapInitialOwner(validatedUser.id, identity);
-        if (promoted) {
-          validatedUser = {
-            ...validatedUser,
-            role: 'owner',
-            accessStatus: 'active',
-          };
-        }
-      }
 
       return toAccountStateRecord(validatedUser);
     },
