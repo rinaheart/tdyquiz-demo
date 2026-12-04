@@ -1,6 +1,6 @@
 # Nghiên cứu & So sánh các Phương án Kiến trúc Production (`ARCHITECTURE_OPTIONS`)
 
-**Dự án:** TdyQuiz — Phase B.0.1 Architecture Review & Decision Finalization  
+**Dự án:** TdyQuiz — Phase B.0.2 Architecture & Security Documentation Finalization  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
 **Ràng buộc cố định:**
@@ -16,9 +16,9 @@
 1. **Google Sign-In:** Người dùng nhấn "Đăng nhập bằng Google" trên `https://quiz.tdy.io.vn`. Firebase Web SDK (`signInWithPopup` / `signInWithRedirect` với `GoogleAuthProvider`) thực hiện luồng OAuth 2.0 / OIDC với Google.
 2. **Firebase tạo/cập nhật User:** Firebase Authentication ghi nhận tài khoản trong danh bạ Firebase project (hỗ trợ cả `@gmail.com` và Google Workspace).
 3. **Client nhận Firebase ID Token:** Trình duyệt gọi `currentUser.getIdToken()` để lấy JWT ngắn hạn (thời hạn 1 giờ, tự động làm mới bằng Refresh Token) và đính kèm vào header `Authorization: Bearer <firebase_id_token>`.
-4. **Backend xác minh chữ ký và đầy đủ 10 claims của ID Token:** Lớp Backend kiểm tra chữ ký `RS256` thông qua Google JWKS công khai cùng toàn bộ ràng buộc `alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, và `firebase.sign_in_provider`.
+4. **Backend xác minh chữ ký và đầy đủ 11 fields/parameters của ID Token (2 JOSE header parameters + 9 JWT payload claims qua 10 validation checks):** Lớp Backend kiểm tra chữ ký `RS256` thông qua Google JWKS công khai cùng toàn bộ ràng buộc trên **2 JOSE header parameters** (`alg`, `kid`) và **9 JWT payload claims** (`iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`).
 5. **Trích xuất Firebase UID và Verified Email:** Lấy `uid = payload.sub`, `email = normalizeEmail(payload.email)`, bắt buộc `payload.email_verified === true` và `payload.firebase?.sign_in_provider === 'google.com'`.
-6. **Tra cứu hoặc tạo Application User (`app_users`):** Ánh xạ `firebase_uid` và `email` sang bản ghi người dùng nội bộ có `id` (UUID nội bộ của TdyQuiz). Nếu là lần đầu hệ thống khởi chạy và email khớp `INITIAL_OWNER_EMAIL`, kiểm tra cơ chế **One-Time Owner Bootstrap** qua marker `owner_bootstrapped` trong bảng `system_settings`.
+6. **Tra cứu hoặc tạo Application User (`app_users`):** Ánh xạ `firebase_uid` và `email` sang bản ghi người dùng nội bộ có `id` (UUID nội bộ của TdyQuiz). Nếu là lần đầu hệ thống khởi chạy và email khớp `INITIAL_OWNER_EMAIL`, thực thi cơ chế **One-Time Owner Bootstrap** không race condition (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn marker `owner_bootstrapped` vào `system_settings` và ghi `audit_logs` khi `changes() = 1` kèm SQLite Trigger bảo vệ).
 7. **Đối chiếu Accept List phía Server:** Kiểm tra bảng `email_allowlist` và `class_memberships`. Nếu email nằm trong `email_allowlist` có `status = 'active'`, tự động kích hoạt `app_users.account_status = 'active'` và tạo `class_memberships`.
 8. **Xác định Vai trò (`owner | teacher | student`) và Trạng thái từ Database:** Vai trò và trạng thái hoạt động được đọc trực tiếp từ bảng `app_users` và `class_memberships` trong database trên mỗi request — tuyệt đối không tin bất kỳ tham số role nào do client gửi lên.
 9. **Thực thi API theo quyền:** Cho phép hoặc từ chối (`401 Unauthorized` / `403 Forbidden`) thao tác tương ứng.
@@ -44,20 +44,21 @@ Với quy mô MVP của TdyQuiz (**~300 sinh viên** thuộc 10 lớp + giảng 
 
 ### 1.3. Cấu trúc Kỹ thuật của Firebase ID Token & Cơ chế Xác minh Không cần Admin SDK
 
-Firebase ID Token là một JSON Web Token (JWT) ký bằng thuật toán **`RS256`**. Backend bắt buộc xác minh đầy đủ **10 trường** sau:
+Firebase ID Token là một JSON Web Token (JWT) ký bằng thuật toán **`RS256`**. Để chính xác tuyệt đối về mặt thuật ngữ chuẩn RFC 7515 / RFC 7519, Backend bắt buộc xác minh đầy đủ **11 fields/parameters** (gồm **2 JOSE header parameters** và **9 JWT payload claims**, được tổ chức thành **10 điều kiện kiểm tra / 10 validation checks**):
 
-| STT | Trường (Claim) | Vị trí | Yêu cầu bắt buộc khi xác minh phía Server |
-|---|---|---|---|
-| 1 | `alg` | Header | Phải bằng đúng `"RS256"` (chặn tấn công `alg: none` hoặc hạ cấp `HS256`). |
-| 2 | `kid` | Header | Chuỗi khác rỗng, phải khớp với một Key ID đang hoạt động trong bộ khóa công khai của Google SecureToken. |
-| 3 | `iss` (Issuer) | Payload | Phải bằng chính xác `https://securetoken.google.com/<FIREBASE_PROJECT_ID>`. |
-| 4 | `aud` (Audience) | Payload | Phải bằng chính xác `<FIREBASE_PROJECT_ID>`. |
-| 5 | `exp` (Expiration) | Payload | Thời điểm hết hạn (UNIX timestamp giây) phải lớn hơn thời gian hiện tại của server (`now < exp`, cho phép sai số đồng hồ tối đa 30 giây). Mỗi ID token có vòng đời cố định **3.600 giây (1 giờ)**. |
-| 6 | `iat` (Issued At) | Payload | Thời điểm cấp token phải ở trong quá khứ (`iat <= now + 30s`). |
-| 7 | `auth_time` (Auth Time) | Payload | Số nguyên dương biểu thị thời điểm người dùng thực sự đăng nhập; bắt buộc ở trong quá khứ (`auth_time <= now + 30s` và `auth_time <= iat + 30s`). |
-| 8 | `sub` (Subject) | Payload | Chuỗi khác rỗng (tối đa 128 ký tự), chính là **Firebase UID** duy nhất của người dùng. |
-| 9 | `email_verified` | Payload | Phải bằng **`true`** (kèm `email` là chuỗi email hợp lệ). |
-| 10 | `firebase.sign_in_provider` | Payload | Phải bằng **`"google.com"`** (đảm bảo đúng chính sách chỉ chấp nhận đăng nhập Google). |
+| STT Field | Tên Field / Parameter | Phân loại chuẩn RFC | Thuộc Điều kiện Kiểm tra (Validation Check) | Yêu cầu bắt buộc khi xác minh phía Server |
+|---|---|---|---|---|
+| 1 | `alg` | **JOSE Header Parameter (1/2)** | Check #1 | Phải bằng đúng `"RS256"` (chặn tấn công `alg: none` hoặc hạ cấp `HS256`). |
+| 2 | `kid` | **JOSE Header Parameter (2/2)** | Check #2 | Chuỗi khác rỗng, phải khớp với một Key ID đang hoạt động trong bộ khóa công khai của Google SecureToken. |
+| 3 | `iss` (Issuer) | **JWT Payload Claim (1/9)** | Check #3 | Phải bằng chính xác `https://securetoken.google.com/<FIREBASE_PROJECT_ID>`. |
+| 4 | `aud` (Audience) | **JWT Payload Claim (2/9)** | Check #4 | Phải bằng chính xác `<FIREBASE_PROJECT_ID>`. |
+| 5 | `exp` (Expiration) | **JWT Payload Claim (3/9)** | Check #5 | Thời điểm hết hạn (UNIX timestamp giây) phải lớn hơn thời gian hiện tại của server (`now < exp`, cho phép sai số đồng hồ tối đa 30 giây). Mỗi ID token có vòng đời cố định **3.600 giây (1 giờ)**. |
+| 6 | `iat` (Issued At) | **JWT Payload Claim (4/9)** | Check #6 | Thời điểm cấp token phải ở trong quá khứ (`iat <= now + 30s`). |
+| 7 | `auth_time` (Auth Time) | **JWT Payload Claim (5/9)** | Check #7 | Số nguyên dương biểu thị thời điểm người dùng thực sự đăng nhập; bắt buộc ở trong quá khứ (`auth_time <= now + 30s` và `auth_time <= iat + 30s`). |
+| 8 | `sub` (Subject) | **JWT Payload Claim (6/9)** | Check #8 | Chuỗi khác rỗng (tối đa 128 ký tự), chính là **Firebase UID** duy nhất của người dùng. |
+| 9 | `email` | **JWT Payload Claim (7/9)** | Check #9 *(nhóm cùng `email_verified`)* | Chuỗi email khác rỗng, đúng định dạng sau khi chuẩn hóa `trim().toLowerCase()`. |
+| 10 | `email_verified` | **JWT Payload Claim (8/9)** | Check #9 *(nhóm cùng `email`)* | Phải bằng **`true`** (kiểm tra đồng thời cùng `email` để xác nhận định danh email Google hợp lệ). |
+| 11 | `firebase.sign_in_provider` | **JWT Payload Claim (9/9)** | Check #10 | Phải bằng **`"google.com"`** (đảm bảo đúng chính sách chỉ chấp nhận đăng nhập Google). |
 
 #### Endpoint Khóa Công khai (Public Keys / JWKS) của Google:
 - **Chuẩn JWK Set (dùng trực tiếp với `jose` `createRemoteJWKSet` trên Cloudflare Workers):**
@@ -76,7 +77,7 @@ Firebase ID Token là một JSON Web Token (JWT) ký bằng thuật toán **`RS2
 
 | Khía cạnh | Hướng A: Firebase Auth + Cloudflare Worker API | Hướng B: Firebase Auth + Supabase Third-Party Auth |
 |---|---|---|
-| **Cách xác minh JWT** | Worker dùng `jose` + Web Crypto xác minh chữ ký RS256 qua Google JWKS công khai và kiểm tra đủ 10 claims. | Supabase PostgREST tự xác minh chữ ký Firebase JWT khi đăng ký Firebase Project ID trong mục Third-Party Auth. |
+| **Cách xác minh JWT** | Worker dùng `jose` + Web Crypto xác minh chữ ký RS256 qua Google JWKS công khai và kiểm tra đủ **11 fields/parameters (2 JOSE header parameters + 9 JWT payload claims qua 10 validation checks)**. | Supabase PostgREST tự xác minh chữ ký Firebase JWT khi đăng ký Firebase Project ID trong mục Third-Party Auth. |
 | **Có cần Custom Claim `role: 'authenticated'` không?** | **KHÔNG CẦN.** Worker tự kiểm tra JWT hợp lệ rồi tra bảng `app_users` trong D1. | **BẮT BUỘC CẦN.** Theo tài liệu chính thức của Supabase (`guides/auth/third-party/firebase-auth`), nếu JWT không có claim `role: "authenticated"`, Postgres không chuyển sang role `authenticated` cho RLS. |
 | **Cách cấp Custom Claim & Chi phí phát sinh** | Không dùng Custom Claims → **Không cần Firebase Admin SDK, không cần Cloud Functions, giữ nguyên gói Spark $0 (không cần thẻ tín dụng).** | Để tự động gắn `role: "authenticated"` khi user đăng nhập lần đầu, cách chuẩn của Supabase là dùng Firebase Cloud Function `functions.auth.user().onCreate`, vốn **bắt buộc nâng cấp Firebase lên gói Blaze (phải gắn thẻ thanh toán)**; hoặc phải tự dựng thêm một Worker/Server giữ Firebase Service Account Private Key để gọi Admin API `setCustomUserClaims` rồi bắt client `getIdToken(true)`. |
 | **Ánh xạ Firebase UID → App UUID** | Bảng `app_users` có `id TEXT PRIMARY KEY` (UUID v4) và bảng `user_identities` có `firebase_uid TEXT UNIQUE`. | Trong Supabase RLS, `auth.uid()` không dùng được trực tiếp vì `sub` của Firebase không phải UUID chuẩn 128-bit; mọi policy RLS phải viết `(auth.jwt() ->> 'sub')` kết hợp subquery sang bảng `app_users`. |
@@ -94,14 +95,15 @@ Firebase ID Token là một JSON Web Token (JWT) ký bằng thuật toán **`RS2
    │  3. Gọi https://quiz.tdy.io.vn/api/* kèm Authorization: Bearer <Firebase_ID_Token>
    ▼
 [Cloudflare Worker API (Cùng Origin https://quiz.tdy.io.vn)]
-   ├── Middleware 1: Xác minh Firebase JWT qua Google JWKS (đủ 10 claims: alg, kid, iss, aud, exp, iat, auth_time, sub, email_verified, sign_in_provider)
+   ├── Middleware 1: Xác minh Firebase JWT qua Google JWKS (11 fields/parameters: 2 JOSE header params [alg, kid] + 9 payload claims [iss, aud, exp, iat, auth_time, sub, email, email_verified, sign_in_provider])
    ├── Middleware 2: Tra cứu thời gian thực app_users / system_settings (one-time bootstrap) / email_allowlist / class_memberships
    ├── Service Layer: Dùng chung pure functions từ src/utils/{email,quiz,scoring}.ts
    ▼
-[Cloudflare D1 (Serverless SQLite Relational DB - $0 + Time Travel 7 ngày + Định kỳ Export .sql)]
-   ├── system_settings, app_users, user_identities, classes, class_memberships, email_allowlist, access_requests
-   ├── courses (1 môn), chapters, lessons, topics (~10 bài), questions (~500 câu, ẩn đáp án với Student)
-   └── attempts, attempt_items, attempt_responses (monotonic revision), attempt_results, audit_logs (append-only)
+[Cloudflare D1 (Serverless SQLite Relational DB - 20 bảng tổng cộng = 19 nghiệp vụ + 1 system_settings)]
+   ├── Bảng 0 (System): system_settings (key = 'owner_bootstrapped' + SQLite Triggers)
+   ├── Bảng 1–6: app_users, user_identities, classes, email_allowlist, class_memberships, access_requests
+   ├── Bảng 7–13: courses (1 môn), course_classes, chapters, lessons, topics (~10 bài), questions (~500 câu), question_options
+   └── Bảng 14–19: exam_sessions, attempts, attempt_items, attempt_responses, attempt_results, audit_logs (append-only)
 ```
 
 - **Đánh giá kỹ thuật & Giới hạn D1 cần nắm rõ:**
@@ -151,7 +153,7 @@ Firebase ID Token là một JSON Web Token (JWT) ký bằng thuật toán **`RS2
 
 | Tiêu chí | Option A: Firebase Auth + Cloudflare Worker API + D1 (KHUYẾN NGHỊ) | Option B: Firebase Auth + Supabase PostgreSQL | Option C: Firebase Auth + Cloud Firestore Spark |
 |---|---|---|---|
-| **1. Authentication integration** | **Xuất sắc:** Worker xác minh trực tiếp Firebase JWT qua Google JWKS (đủ 10 claims); không cần Custom Claims, không cần Service Account secret. | **Phức tạp:** Bắt buộc gán custom claim `role: 'authenticated'` vào Firebase JWT để RLS hoạt động; cần thêm backend hoặc Blaze Cloud Function. | **Tốt** cho Auth, nhưng thiếu tầng compute server-side miễn phí trên Spark. |
+| **1. Authentication integration** | **Xuất sắc:** Worker xác minh trực tiếp Firebase JWT qua Google JWKS (đủ 11 fields/parameters = 2 JOSE header params + 9 payload claims); không cần Custom Claims, không cần Service Account secret. | **Phức tạp:** Bắt buộc gán custom claim `role: 'authenticated'` vào Firebase JWT để RLS hoạt động; cần thêm backend hoặc Blaze Cloud Function. | **Tốt** cho Auth, nhưng thiếu tầng compute server-side miễn phí trên Spark. |
 | **2. Relational data (FK, Transactions)** | **Rất tốt:** SQLite quan hệ chuẩn, hỗ trợ `FOREIGN KEY`, `UNIQUE`, `INDEX` và `db.batch()` atomic batching. | **Xuất sắc:** PostgreSQL đầy đủ, ACID transactions, constraints mạnh. | **Kém:** NoSQL Document, không có Foreign Key, không có JOIN. |
 | **3. Authorization** | **Rất tốt:** Tập trung tại Worker Middleware + D1 lookup theo thời gian thực (khóa tài khoản có hiệu lực tức thì 0 giây). | **Rất tốt:** PostgreSQL RLS kết hợp `auth.jwt()->>'sub'`, nhưng cấu hình phức tạp hơn do Firebase `uid` không phải UUID. | **Trung bình:** Firestore Rules khó biểu diễn quan hệ N-N lớp học – môn học phức tạp. |
 | **4. Question security (Không lộ đáp án)** | **Tuyệt đối:** Bảng `questions` (~500 câu) nằm trong D1 chỉ Worker đọc được; API `/api/attempts/start` chỉ trả `StudentQuestionPayload`. | **Tuyệt đối:** Dùng RLS chặn bảng `questions` và chỉ mở qua RPC `SECURITY DEFINER`. | **Kém trên Spark:** Không có Stored Procedure; nếu không thêm Worker/Blaze Function thì không thể chấm điểm bí mật. |

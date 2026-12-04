@@ -1,79 +1,93 @@
 # Đề xuất Mô hình Dữ liệu Quan hệ & Chiến lược Sao lưu Production (`DATA_MODEL_PROPOSAL`)
 
-**Dự án:** TdyQuiz — Phase B.0.1 Logical Database Schema & Backup Strategy  
+**Dự án:** TdyQuiz — Phase B.0.2 Logical Database Schema & Backup Strategy  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Phạm vi:** Thiết kế ở mức **Logical Relational Schema** (tương thích hoàn toàn với cả Cloudflare D1 / SQLite và PostgreSQL; **chưa viết file SQL migration** trong Phase B.0.1).
+**Phạm vi:** Thiết kế ở mức **Logical Relational Schema** (tương thích hoàn toàn với cả Cloudflare D1 / SQLite và PostgreSQL; **chưa viết file SQL migration** trong Phase B.0.2).
 
 ---
 
 ## 1. Nguyên tắc Tinh gọn & Lựa chọn Bảng (Table Selection Rationale)
 
-Chúng tôi rà soát toàn bộ các nhóm bảng ứng viên và chốt **19 bảng thực sự cần thiết** (bao gồm bảng trạng thái hệ thống `system_settings` phục vụ cơ chế **One-Time Owner Bootstrap**) cho nghiệp vụ Production MVP + mở rộng Exam Mode:
+Chúng tôi rà soát toàn bộ các nhóm bảng ứng viên và chốt **20 bảng tổng cộng**, bao gồm:
+- **19 bảng nghiệp vụ (Bảng 1 → Bảng 19):** Quản lý người dùng, định danh, lớp học, danh sách email được phép, yêu cầu truy cập, danh mục học tập 4 tầng, ngân hàng câu hỏi, phiên thi, lượt làm bài, kết quả chấm điểm và nhật ký kiểm toán (`audit_logs`).
+- **1 bảng quản lý trạng thái hệ thống (`system_settings` — Bảng 0):** Lưu trạng thái cấu hình và cờ khởi tạo cấp toàn cục, đặc biệt phục vụ cơ chế **One-Time Owner Bootstrap**.
 
-| Nhóm bảng xem xét | Quyết định trong Logical Schema | Lý do kỹ thuật |
-|---|---|---|
-| `system_settings` | **Bổ sung (Mới trong B.0.1)** | Lưu trạng thái hệ thống cấp toàn cục, đặc biệt là khóa đánh dấu `key = 'owner_bootstrapped'` để bảo đảm cơ chế khởi tạo Owner chỉ chạy đúng 1 lần duy nhất và không bao giờ tự động cấp lại quyền sau khi đã thu hồi. |
-| `app_users`, `user_identities` | **Giữ cả 2** | Tách biệt hoàn toàn `app_users.id` (UUID nội bộ của TdyQuiz) khỏi `firebase_uid` (external identity). |
-| `teacher_profiles` | **Không tách bảng riêng** | Thông tin hiển thị của giảng viên (`display_name`) đặt ngay trên `app_users` để tránh một phép `JOIN` thừa. |
-| `classes`, `class_memberships`, `email_allowlist`, `access_requests` | **Giữ cả 4** | Phân tách rõ: Lớp học (`classes`, ~10 lớp trong MVP), Danh sách email duyệt trước theo lớp (`email_allowlist`), Thành viên chính thức N-N (`class_memberships`, ~30 SV/lớp), và Yêu cầu xin vào lớp (`access_requests`). |
-| `courses`, `chapters`, `lessons`, `topics`, `course_classes` | **Giữ cả 5** | Giữ đúng phân cấp học tập 4 tầng (1 môn học → các chương → ~10 bài/chủ đề) và bảng nối `course_classes` (quyền truy cập môn học theo lớp). |
-| `questions`, `question_options` | **Giữ cả 2** | Quản lý ~500 câu hỏi trắc nghiệm (~50 câu/bài) kèm cột `version` và `status` (`draft \| published \| archived`). Hỗ trợ nhập hàng loạt qua **CSV/JSON** trong Phase B.1 (`DEC-04`). |
-| `question_versions`, `question_tags` | **Hợp nhất / Trì hoãn** | Dùng cột `questions.version` + lưu **snapshot câu hỏi/đáp án đã chấm** trong `attempt_results.graded_items_json`. Vừa giữ nguyên kết quả lịch sử bất biến vừa tiết kiệm 50% D1 Rows Read. |
-| `quiz_definitions`, `quiz_rules`, `exam_sessions` | **Hợp nhất cấu hình Practice vào `topics` + giữ `exam_sessions` (Phase B.2)** | Trong Practice Mode, cấu hình mặc định (`default_question_count`, tỷ lệ `30/50/20`, `pass_threshold_percent = 80`) gắn trực tiếp trên `topics`. Bảng `exam_sessions` thiết kế sẵn cho Phase B.2. |
-| `attempts`, `attempt_items`, `attempt_responses`, `attempt_results` | **Giữ cả 4** | Đảm bảo cố định thứ tự câu hỏi/đáp án (`attempt_items`), autosave đơn điệu (`attempt_responses`) và kết quả chấm điểm idempotent (`attempt_results`). |
-| `audit_logs` | **Giữ (Append-Only)** | Lưu vết bắt buộc cho mọi thao tác quản trị và phân quyền, có trigger chặn `UPDATE`/`DELETE`. |
+| Nhóm bảng xem xét | Số lượng bảng được chọn | Quyết định trong Logical Schema | Lý do kỹ thuật |
+|---|---|---|---|
+| `system_settings` (Bảng 0) | **1 bảng hệ thống** | **Bổ sung & Củng cố (B.0.1 / B.0.2)** | Lưu trạng thái hệ thống cấp toàn cục, đặc biệt là khóa đánh dấu `key = 'owner_bootstrapped'` đi kèm SQLite Triggers bảo vệ để cơ chế khởi tạo Owner chỉ chạy đúng 1 lần duy nhất khi `UPDATE app_users` thực sự thành công và không bao giờ tự động cấp lại quyền sau khi đã thu hồi. |
+| `app_users`, `user_identities` (Bảng 1–2) | **2 bảng nghiệp vụ** | **Giữ cả 2** | Tách biệt hoàn toàn `app_users.id` (UUID nội bộ của TdyQuiz) khỏi `firebase_uid` (external identity). |
+| `teacher_profiles` | **0 (Hợp nhất)** | **Không tách bảng riêng** | Thông tin hiển thị của giảng viên (`display_name`) đặt ngay trên `app_users` để tránh một phép `JOIN` thừa. |
+| `classes`, `email_allowlist`, `class_memberships`, `access_requests` (Bảng 3–6) | **4 bảng nghiệp vụ** | **Giữ cả 4** | Phân tách rõ: Lớp học (`classes`, ~10 lớp trong MVP), Danh sách email duyệt trước theo lớp (`email_allowlist`), Thành viên chính thức N-N (`class_memberships`, ~30 SV/lớp), và Yêu cầu xin vào lớp (`access_requests`). |
+| `courses`, `course_classes`, `chapters`, `lessons`, `topics` (Bảng 7–11) | **5 bảng nghiệp vụ** | **Giữ cả 5** | Giữ đúng phân cấp học tập 4 tầng (1 môn học → các chương → ~10 bài/chủ đề) và bảng nối `course_classes` (quyền truy cập môn học theo lớp). |
+| `questions`, `question_options` (Bảng 12–13) | **2 bảng nghiệp vụ** | **Giữ cả 2** | Quản lý ~500 câu hỏi trắc nghiệm (~50 câu/bài) kèm cột `version` và `status` (`draft \| published \| archived`). Hỗ trợ nhập hàng loạt qua **CSV/JSON** trong Phase B.1 (`DEC-04`). |
+| `question_versions`, `question_tags` | **0 (Hợp nhất / Trì hoãn)** | **Hợp nhất / Trì hoãn** | Dùng cột `questions.version` + lưu **snapshot câu hỏi/đáp án đã chấm** trong `attempt_results.graded_items_json`. Vừa giữ nguyên kết quả lịch sử bất biến vừa tiết kiệm 50% D1 Rows Read. |
+| `quiz_definitions`, `quiz_rules`, `exam_sessions` (Bảng 14) | **1 bảng nghiệp vụ** | **Hợp nhất cấu hình Practice vào `topics` + giữ `exam_sessions` (Phase B.2)** | Trong Practice Mode, cấu hình mặc định (`default_question_count`, tỷ lệ `30/50/20`, `pass_threshold_percent = 80`) gắn trực tiếp trên `topics`. Bảng `exam_sessions` thiết kế sẵn cho Phase B.2. |
+| `attempts`, `attempt_items`, `attempt_responses`, `attempt_results` (Bảng 15–18) | **4 bảng nghiệp vụ** | **Giữ cả 4** | Đảm bảo cố định thứ tự câu hỏi/đáp án (`attempt_items`), autosave đơn điệu (`attempt_responses`) và kết quả chấm điểm idempotent (`attempt_results`). |
+| `audit_logs` (Bảng 19) | **1 bảng nghiệp vụ** | **Giữ (Append-Only)** | Lưu vết bắt buộc cho mọi thao tác quản trị và phân quyền, có trigger chặn `UPDATE`/`DELETE`. |
+| **Tổng cộng** | **20 bảng tổng cộng** | **19 bảng nghiệp vụ (Bảng 1–19) + 1 bảng quản lý trạng thái hệ thống (`system_settings` — Bảng 0)** | Đầy đủ, chặt chẽ, không dư thừa bảng phụ. |
 
 ---
 
-## 2. Sơ đồ Quan hệ Thực thể (Entity-Relationship Overview)
+## 2. Sơ đồ Quan hệ Thực thể (Entity-Relationship Overview — 20 Bảng)
 
 ```text
-[system_settings] (key = 'owner_bootstrapped' -> One-Time Atomic Bootstrap Guard)
+[Bảng 0: system_settings] (key = 'owner_bootstrapped' -> One-Time Atomic Bootstrap Guard + Triggers)
 
-[app_users] 1 ──── N [user_identities] (firebase_uid, provider='google.com')
+[Bảng 1: app_users] 1 ──── N [Bảng 2: user_identities] (firebase_uid, provider='google.com')
      │
-     ├──── N [class_memberships] N ──── 1 [classes (~10 lớp)]
-     │                                        │
-     │                                        ├──── N [email_allowlist] (UNIQUE email + class_id)
-     │                                        ├──── N [access_requests]
-     │                                        └──── N [course_classes] N ──── 1 [courses (1 môn học)]
-     │                                                                              │
-     │                                                                        N [chapters]
-     │                                                                              │
-     │                                                                        N [lessons]
-     │                                                                              │
-     │                                                                        N [topics (~10 bài)]
-     │                                                                              │
-     │                                                                        N [questions (~50 câu/bài)]
-     │                                                                              │
-     │                                                                        N [question_options]
+     ├──── N [Bảng 5: class_memberships] N ──── 1 [Bảng 3: classes (~10 lớp)]
+     │                                                   │
+     │                                                   ├──── N [Bảng 4: email_allowlist] (UNIQUE email + class_id)
+     │                                                   ├──── N [Bảng 6: access_requests]
+     │                                                   └──── N [Bảng 8: course_classes] N ──── 1 [Bảng 7: courses (1 môn học)]
+     │                                                                                                    │
+     │                                                                                              N [Bảng 9: chapters]
+     │                                                                                                    │
+     │                                                                                              N [Bảng 10: lessons]
+     │                                                                                                    │
+     │                                                                                              N [Bảng 11: topics (~10 bài)]
+     │                                                                                                    │
+     │                                                                                              N [Bảng 12: questions (~50 câu/bài)]
+     │                                                                                                    │
+     │                                                                                              N [Bảng 13: question_options]
      │
-     └──── N [attempts] 1 ──── N [attempt_items] (display_order, option_order_json)
-                 │
-                 ├──── N [attempt_responses] (PK: attempt_id + question_id, monotonic revision)
-                 └──── 1 [attempt_results]   (1-1 idempotent result + graded_items_json snapshot)
+     ├──── N [Bảng 15: attempts] (FK tùy chọn -> [Bảng 14: exam_sessions])
+     │            │
+     │            ├──── N [Bảng 16: attempt_items]     (display_order, option_order_json)
+     │            ├──── N [Bảng 17: attempt_responses] (PK: attempt_id + question_id, monotonic revision)
+     │            └──── 1 [Bảng 18: attempt_results]   (1-1 idempotent result + graded_items_json snapshot)
+     │
+     └──── N [Bảng 19: audit_logs] (Append-only audit trail + BEFORE UPDATE/DELETE triggers)
 ```
 
 ---
 
-## 3. Đặc tả Chi tiết Từng Bảng (Logical Schema Specification)
+## 3. Đặc tả Chi tiết Từng Bảng (Logical Schema Specification — 20 Bảng: Bảng 0 → Bảng 19)
 
-### 3.0. Nhóm Cấu hình & Trạng thái Khởi tạo Hệ thống (`System State`)
+### 3.0. Nhóm Cấu hình & Trạng thái Khởi tạo Hệ thống (`System State` — 1 Bảng)
 
 #### Bảng 0: `system_settings`
-Lưu các cờ trạng thái hệ thống toàn cục, đặc biệt phục vụ **One-Time Owner Bootstrap**.
+Lưu các cờ trạng thái hệ thống toàn cục, đặc biệt phục vụ **One-Time Owner Bootstrap** không race condition.
 - **Primary Key:** `key` (`TEXT`, ví dụ `'owner_bootstrapped'`)
 - **Columns:**
-  - `value_json` (`TEXT NOT NULL`) — Ví dụ: `'{"bootstrapped":true,"user_id":"...","email":"...","bootstrapped_at":"..."}'`.
+  - `value_json` (`TEXT NOT NULL`) — Ví dụ: `'{"bootstrapped":true,"bootstrapped_user_id":"...","bootstrapped_email":"...","bootstrapped_at":"..."}'`.
   - `updated_at` (`TIMESTAMP / TEXT NOT NULL`)
-- **Quy tắc One-Time Atomic Bootstrap:**
-  - Khi người dùng đăng nhập có `email_verified === true` và `normalizeEmail(token.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`:
-  - Kiểm tra `SELECT key FROM system_settings WHERE key = 'owner_bootstrapped'` VÀ `SELECT COUNT(*) FROM app_users WHERE system_role = 'owner'`.
-  - Chỉ khi cả hai đều rỗng/bằng 0, Worker mới chạy `db.batch([...])` gồm:
-    1. `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('owner_bootstrapped', ?1, ?2)` (nếu khóa `'owner_bootstrapped'` đã tồn tại, câu lệnh này lỗi khóa chính và rollback toàn bộ batch).
-    2. Cập nhật `app_users.system_role = 'owner'`, `account_status = 'active'`.
-    3. Ghi `INSERT INTO audit_logs (...)` với `action = 'OWNER_BOOTSTRAPPED'`.
+- **Database Triggers Bảo vệ Bất biến Bootstrap trên `system_settings`:**
+  1. `trg_system_settings_owner_bootstrap_guard` (`BEFORE INSERT ON system_settings WHEN NEW.key = 'owner_bootstrapped'`): Kiểm tra trong cùng transaction phải có đúng 1 dòng trong `app_users` khớp `(id = json_extract(NEW.value_json, '$.bootstrapped_user_id'), email = json_extract(NEW.value_json, '$.bootstrapped_email'), system_role = 'owner', account_status = 'active')` và tổng số `COUNT(*) FROM app_users WHERE system_role = 'owner'` bằng đúng `1`; nếu không thỏa mãn thì gọi `RAISE(ABORT, ...)` để rollback toàn bộ transaction.
+  2. `trg_system_settings_no_delete_bootstrap_marker` (`BEFORE DELETE ON system_settings WHEN OLD.key = 'owner_bootstrapped'`): Gọi `RAISE(ABORT, 'owner_bootstrapped marker is immutable and cannot be deleted')`.
+  3. `trg_system_settings_no_update_bootstrap_marker` (`BEFORE UPDATE ON system_settings WHEN OLD.key = 'owner_bootstrapped'`): Gọi `RAISE(ABORT, 'owner_bootstrapped marker is immutable and cannot be updated')`.
+- **Quy tắc One-Time Atomic Bootstrap Không Race Condition (Đã sửa lỗi Zero-Row Update trong B.0.2):**
+  - Không phụ thuộc vào preflight `SELECT` để đảm bảo tính đúng đắn và không giả định `UPDATE` 0 dòng sẽ tự rollback.
+  - Khi người dùng đăng nhập có Firebase ID Token hợp lệ (vượt qua đủ 10 validation checks trên 11 fields/parameters), khớp `normalizeEmail(token.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)` và đã có bản ghi `app_users` hợp lệ (`account_status != 'blocked'`), Worker thực thi `env.DB.batch([stmt1, stmt2, stmt3])` theo đúng thứ tự:
+    1. **Statement 1 (`Conditional UPDATE app_users`):**
+       `UPDATE app_users SET system_role = 'owner', account_status = 'active', updated_at = ?3 WHERE id = ?1 AND email = ?2 AND account_status IN ('pending', 'active') AND NOT EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner') AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped') RETURNING id, email, system_role, account_status;`
+    2. **Statement 2 (`Conditional INSERT INTO system_settings`):**
+       `INSERT INTO system_settings (key, value_json, updated_at) SELECT 'owner_bootstrapped', json_object('bootstrapped', json('true'), 'bootstrapped_user_id', u.id, 'bootstrapped_email', u.email, 'bootstrapped_at', ?3), ?3 FROM app_users u WHERE u.id = ?1 AND u.email = ?2 AND u.system_role = 'owner' AND u.account_status = 'active' AND changes() = 1 RETURNING key, value_json, updated_at;`
+       *(Chỉ chèn marker khi Statement 1 thực sự cập nhật đúng 1 dòng với `changes() = 1` và được kiểm chứng thêm bởi trigger `trg_system_settings_owner_bootstrap_guard`).*
+    3. **Statement 3 (`Conditional INSERT INTO audit_logs`):**
+       `INSERT INTO audit_logs (id, actor_user_id, actor_email, action, target_type, target_id, metadata_json, created_at) SELECT ?4, u.id, u.email, 'OWNER_BOOTSTRAPPED', 'system', 'owner_bootstrapped', s.value_json, ?3 FROM app_users u INNER JOIN system_settings s ON s.key = 'owner_bootstrapped' WHERE u.id = ?1 AND u.email = ?2 AND u.system_role = 'owner' AND u.account_status = 'active' AND json_extract(s.value_json, '$.bootstrapped_user_id') = u.id AND changes() = 1 RETURNING id, action, created_at;`
+       *(Chỉ ghi nhật ký `OWNER_BOOTSTRAPPED` khi Statement 2 vừa chèn thành công marker với `changes() = 1`).*
   - Một khi dòng `key = 'owner_bootstrapped'` đã tồn tại, cơ chế tự động bootstrap không bao giờ kích hoạt lại nữa, kể cả khi quyền Owner của tài khoản ban đầu bị thu hồi về sau.
 
 ---

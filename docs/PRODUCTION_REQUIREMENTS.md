@@ -1,7 +1,7 @@
 # Yêu cầu Nghiệp vụ & Kỹ thuật Production — TdyQuiz (`PRODUCTION_REQUIREMENTS`)
 
 **Dự án:** TdyQuiz  
-**Giai đoạn:** Phase B.0.1 — Architecture Review & Decision Finalization  
+**Giai đoạn:** Phase B.0.2 — Final Documentation & Security Architecture Fixes  
 **Base Commit tham chiếu:** `4107216ab191d368158c86ea61a36fff7b4c7ad7` (Demo MVP đã nghiệm thu Phase A.1)  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai Production MVP thực tế:**
@@ -58,12 +58,15 @@ Trong môi trường thực tế, hệ thống phân biệt 3 vai trò hệ th�
 1. **Owner / System Administrator (`owner`):**
    - Tài khoản quản trị cao nhất dùng để khởi tạo (bootstrap) hệ thống lần đầu.
    - Quyền hạn: tất cả quyền của Teacher, cộng thêm quyền **bổ nhiệm hoặc thu hồi quyền Teacher/Owner** cho email khác, quản lý danh mục môn học cấp hệ thống và xem nhật ký kiểm toán (`audit_logs`).
-   - **Cơ chế One-Time Owner Bootstrap (Chỉ chạy đúng 1 lần duy nhất):**
+   - **Cơ chế One-Time Owner Bootstrap Không Race Condition (Đã củng cố trong Phase B.0.2):**
      - Định nghĩa email Owner khởi tạo qua biến môi trường phía server (`INITIAL_OWNER_EMAIL`).
-     - Database có bảng trạng thái hệ thống `system_settings` lưu khóa đánh dấu `key = 'owner_bootstrapped'`.
-     - Khi một người dùng đăng nhập qua Firebase Google Sign-In có `email_verified === true` và `normalizeEmail(token.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`:
-       - Server kiểm tra trong một **atomic transaction / conditional guard**: chỉ thực hiện bootstrap nếu **chưa tồn tại bản ghi `system_settings.key = 'owner_bootstrapped'` VÀ trong bảng `app_users` chưa có bất kỳ tài khoản nào mang `system_role = 'owner'`**.
-       - Trong cùng một transaction (`db.batch`), hệ thống: (1) chèn `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('owner_bootstrapped', ..., ...)` (nếu trùng khóa thì hủy bootstrap); (2) nâng `app_users.system_role = 'owner'` và `account_status = 'active'`; (3) ghi bản ghi `OWNER_BOOTSTRAPPED` vào `audit_logs`.
+     - Database có bảng quản lý trạng thái hệ thống `system_settings` (Bảng 0 trong tổng số 20 bảng) lưu khóa đánh dấu `key = 'owner_bootstrapped'` kèm SQLite Triggers bảo vệ bất biến.
+     - Không phụ thuộc vào preflight `SELECT` và không dựa vào giả định "`UPDATE` ảnh hưởng 0 dòng sẽ tự rollback".
+     - Khi người dùng đăng nhập qua Firebase Google Sign-In có ID Token hợp lệ (vượt qua đủ **10 validation checks trên 11 fields/parameters**) và `normalizeEmail(token.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`:
+       - Sau khi đồng bộ hồ sơ cơ bản vào `app_users`, hệ thống thực thi một `db.batch([stmt1, stmt2, stmt3])` nguyên tử theo thứ tự nghiêm ngặt:
+         1. **Statement 1 (`Conditional UPDATE app_users`):** Cập nhật `system_role = 'owner', account_status = 'active'` với mệnh đề `WHERE id = ?1 AND email = ?2 AND account_status IN ('pending', 'active') AND NOT EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner') AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped') RETURNING id, email, system_role, account_status`. (Không tự động mở khóa nếu tài khoản đang bị `'blocked'`).
+         2. **Statement 2 (`Conditional INSERT INTO system_settings`):** Chèn marker `'owner_bootstrapped'` qua `INSERT INTO system_settings ... SELECT ... FROM app_users u WHERE u.id = ?1 AND u.system_role = 'owner' AND u.account_status = 'active' AND changes() = 1 RETURNING key` (chỉ tạo marker khi Statement 1 thực sự cập nhật đúng 1 dòng, đồng thời được kiểm chứng bởi trigger `trg_system_settings_owner_bootstrap_guard`).
+         3. **Statement 3 (`Conditional INSERT INTO audit_logs`):** Ghi bản ghi `OWNER_BOOTSTRAPPED` vào `audit_logs` qua `INSERT INTO audit_logs ... SELECT ... FROM app_users u INNER JOIN system_settings s ON s.key = 'owner_bootstrapped' WHERE u.id = ?1 AND u.system_role = 'owner' AND changes() = 1 RETURNING id` (chỉ ghi audit log khi Statement 2 thực sự vừa tạo marker).
      - **Chống tự động cấp lại quyền sau khi đã thu hồi:** Một khi marker `owner_bootstrapped` đã tồn tại trong `system_settings`, cơ chế tự động bootstrap từ `INITIAL_OWNER_EMAIL` bị **vô hiệu hóa vĩnh viễn**. Nếu về sau quyền Owner được chuyển cho người khác và tài khoản ban đầu bị hạ xuống `teacher`/`student` hoặc bị khóa, việc đăng nhập lại bằng `INITIAL_OWNER_EMAIL` sẽ **không bao giờ tự động cấp lại quyền Owner**.
      - **Không có API công khai tự đăng ký Owner:** Tuyệt đối không có endpoint nào cho phép người dùng bất kỳ tự gọi để nhận quyền Owner.
 2. **Giảng viên (`teacher`):**
@@ -89,7 +92,7 @@ Với quy mô MVP **~10 lớp × ~30 sinh viên/lớp (~300 sinh viên)** cùng 
 | **5. Access Request** | `access_requests` | Yêu cầu xin vào một lớp cụ thể (`email`, `user_id`, `requested_class_id`, `status`: `pending \| approved \| rejected`, `reviewed_by`, `reviewed_at`). |
 
 #### Quy trình đối chiếu khi Sinh viên đăng nhập Google:
-1. Sinh viên đăng nhập Google qua Firebase Auth → Backend xác minh ID Token đầy đủ (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified === true`, `firebase.sign_in_provider === 'google.com'`).
+1. Sinh viên đăng nhập Google qua Firebase Auth → Backend xác minh ID Token đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`, `firebase.sign_in_provider === 'google.com'`) thông qua 10 validation checks.
 2. Backend chuẩn hóa `email = normalizeEmail(token.email)`.
 3. Tìm hoặc tạo bản ghi `app_users` và `user_identities` gắn với `firebase_uid` và `email`.
 4. Nếu `app_users.account_status === 'blocked'` → chặn toàn bộ API học tập và cả API gửi yêu cầu mới.
@@ -161,11 +164,11 @@ Cấu trúc phân cấp 4 tầng đã kiểm chứng tốt trong Demo MVP và gi
 
 ## 3. Các Giả định & Quyết định Nghiệp vụ Cần Người dùng Phê duyệt
 
-Trước khi chuyển sang Phase B.1 (viết SQL schema & backend API), người dùng cần xác nhận bảng quyết định đã được chuẩn hóa theo quy mô thực tế (1 môn, ~10 bài × ~50 câu, ~10 lớp × ~30 SV):
+Trước khi chuyển sang Phase B.1 (viết SQL schema & backend API), người dùng cần xác nhận bảng quyết định đã được chuẩn hóa theo quy mô thực tế (1 môn, ~10 bài × ~50 câu, ~10 lớp × ~30 SV; 20 bảng dữ liệu = 19 bảng nghiệp vụ + 1 bảng `system_settings`):
 
-| Mã | Câu hỏi quyết định | Đề xuất mặc định của Kiến trúc sư (Đã đồng bộ Phase B.0.1) |
+| Mã | Câu hỏi quyết định | Đề xuất mặc định của Kiến trúc sư (Đã đồng bộ Phase B.0.2) |
 |---|---|---|
-| **DEC-01** | **Email Owner khởi tạo hệ thống (`INITIAL_OWNER_EMAIL`)** là địa chỉ email Google nào? | Cấu hình qua biến môi trường Worker (`INITIAL_OWNER_EMAIL`) kết hợp cơ chế **One-Time Bootstrap Marker (`owner_bootstrapped`)** trong bảng `system_settings` (chỉ chạy đúng 1 lần đầu tiên khi hệ thống chưa có Owner). |
+| **DEC-01** | **Email Owner khởi tạo hệ thống (`INITIAL_OWNER_EMAIL`)** là địa chỉ email Google nào? | Cấu hình qua biến môi trường Worker (`INITIAL_OWNER_EMAIL`) kết hợp cơ chế **One-Time Owner Bootstrap không race condition** (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn marker `owner_bootstrapped` vào `system_settings` và ghi `audit_logs` khi `changes() = 1` kèm SQLite Trigger bảo vệ). |
 | **DEC-02** | **Quan hệ Sinh viên – Lớp học:** Một sinh viên có thể tham gia nhiều lớp không? | **Có (`N-N` qua `class_memberships`)** để hỗ trợ chuyển lớp hoặc học nhiều lớp; giao diện thêm nhanh Accept List vẫn cho phép chọn 1 lớp mục tiêu mỗi lần thao tác (trong ~10 lớp của MVP). |
 | **DEC-03** | **Phạm vi truy cập Môn học theo Lớp:** Môn học mở cho lớp nào? | **Sử dụng bảng `course_classes(course_id, class_id)`** gán môn học MVP cho 10 lớp được phép truy cập. |
 | **DEC-04** | **Quản lý Ngân hàng câu hỏi (~500 câu) trong Phase B.1:** | **Chốt triển khai giao diện CRUD câu hỏi trên web + Nhập hàng loạt qua định dạng CSV / JSON trong Phase B.1.** Chuyển tính năng đọc trực tiếp tệp `.xlsx` sang Phase B.2 (trừ khi giảng viên có lý do nghiệp vụ bắt buộc). |

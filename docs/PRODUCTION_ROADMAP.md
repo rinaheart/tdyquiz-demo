@@ -1,10 +1,10 @@
 # Lộ trình Chuyển đổi sang Production & Kế hoạch Kiểm thử Hiệu năng (`PRODUCTION_ROADMAP`)
 
-**Dự án:** TdyQuiz — Phase B.0.1 Migration Strategy, Vertical Slices & Performance Validation Plan  
+**Dự án:** TdyQuiz — Phase B.0.2 Migration Strategy, Vertical Slices & Performance Validation Plan  
 **Ngày cập nhật:** `2026-12-04`  
-**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 trên `https://quiz.tdy.io.vn`.  
+**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 (20 bảng tổng cộng = 19 bảng nghiệp vụ + 1 bảng `system_settings`) trên `https://quiz.tdy.io.vn`.  
 **Quy mô MVP thực tế:** 1 môn học (~10 bài × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Trạng thái:** Kế hoạch triển khai và kiểm thử — **CHƯA triển khai code và CHƯA chạy load test trong Phase B.0.1**.
+**Trạng thái:** Kế hoạch triển khai và kiểm thử — **CHƯA triển khai code và CHƯA chạy load test trong Phase B.0.2**.
 
 ---
 
@@ -22,7 +22,7 @@
    - `VITE_APP_MODE=production` (khi build bản Production cho `quiz.tdy.io.vn`): khởi tạo `FirebaseAuthService` + `ApiDataService`, ẩn `DemoModeBanner`.
 5. **Tách biệt Hoàn toàn Dữ liệu Seed Production và Dữ liệu Demo:**
    - Bộ seed Demo (`sv01@example.test`, `teacher@example.test`) chỉ dùng cho `MockDemoStore` và môi trường kiểm thử.
-   - Môi trường Production D1 khởi tạo bằng schema sạch, tài khoản Owner thực tế (`INITIAL_OWNER_EMAIL` qua cơ chế One-Time Bootstrap), danh sách ~10 lớp thật và bộ ~500 câu hỏi của môn học.
+   - Môi trường Production D1 khởi tạo bằng schema sạch (20 bảng tổng cộng = 19 bảng nghiệp vụ + 1 bảng `system_settings`), tài khoản Owner thực tế (`INITIAL_OWNER_EMAIL` qua cơ chế One-Time Bootstrap không race condition), danh sách ~10 lớp thật và bộ ~500 câu hỏi của môn học.
 
 ---
 
@@ -30,12 +30,13 @@
 
 ### Giai đoạn B.1 — Production MVP Cốt lõi (Slices 1 → 8)
 
-#### Slice 1: Firebase Authentication (10-Claim Verification) + One-Time Owner Bootstrap (`/api/auth/*`)
-- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **10 claims** (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, `firebase.sign_in_provider`), khởi tạo bảng `system_settings`, `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only), và thực thi **One-Time Owner Bootstrap** cho `INITIAL_OWNER_EMAIL` bằng atomic guard trên `system_settings.key = 'owner_bootstrapped'`.
+#### Slice 1: Firebase Authentication (11-Field / 10-Check JWT Verification) + Race-Free One-Time Owner Bootstrap (`/api/auth/*`)
+- **Mục tiêu:** Đăng nhập Google thật qua Firebase Auth, xác minh RS256 JWT bằng Google JWKS trên Cloudflare Worker với đầy đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`) qua 10 validation checks; khởi tạo bảng `system_settings` (kèm SQLite triggers bảo vệ bất biến bootstrap), `app_users`, `user_identities`, `audit_logs` (kèm SQLite triggers append-only); và thực thi **One-Time Owner Bootstrap không race condition** cho `INITIAL_OWNER_EMAIL` (chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings.key = 'owner_bootstrapped'` và `audit_logs` khi `changes() = 1`).
 - **Phụ thuộc:** Người dùng phê duyệt ADR-001 và cung cấp `FIREBASE_PROJECT_ID` + `INITIAL_OWNER_EMAIL`.
 - **Kiểm thử nghiệm thu:**
-  - Token giả, hết hạn, thiếu/sai `auth_time`, sai `aud`/`iss`, sai `kid`/`alg`, `sign_in_provider !== 'google.com'` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
+  - Token giả, hết hạn, thiếu/sai `auth_time`, sai `aud`/`iss`, sai `kid`/`alg`, `sign_in_provider !== 'google.com'`, thiếu/sai `email` hoặc `email_verified = false` bị chặn với `401 Unauthorized`.
   - Email khớp `INITIAL_OWNER_EMAIL` nhận đúng role `owner` trong lần đầu tiên, ghi `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')`.
+  - Kiểm thử 2 request bootstrap đồng thời và kiểm thử trường hợp tài khoản mục tiêu không hợp lệ / bị khóa (`account_status = 'blocked'`): bảo đảm không bao giờ tạo marker `'owner_bootstrapped'` hoặc audit log giả khi `UPDATE app_users` ảnh hưởng 0 dòng.
   - Sau khi đã bootstrap, nếu quyền Owner của tài khoản đó bị thu hồi trong DB, đăng nhập lại bằng `INITIAL_OWNER_EMAIL` **không bao giờ tự động cấp lại quyền Owner**.
   - Thử chạy lệnh `UPDATE` hoặc `DELETE` trên `audit_logs` bị SQLite trigger chặn ngay lập tức.
 
@@ -87,14 +88,14 @@
 
 ## 3. Kế hoạch Kiểm thử Hiệu năng & Chịu tải Đồng thời (`Performance Validation Plan`)
 
-> **Nguyên tắc trung thực kỹ thuật:** Hệ thống **CHƯA được kiểm thử tải thực tế** ở giai đoạn thiết kế Phase B.0.1. Vì Cloudflare D1 xử lý tuần tự các truy vấn trên một single-threaded Durable Object và giới hạn **50 queries/Worker invocation** trên gói Free, chúng tôi **không tuyên bố trước rằng hệ thống đã chịu tải thành công 50–150 người dùng đồng thời**. Mọi đánh giá chịu tải phải dựa trên kết quả chạy kịch bản kiểm thử thực nghiệm dưới đây trong Phase B.1 (trước khi mở cho 10 lớp sinh viên sử dụng).
+> **Nguyên tắc trung thực kỹ thuật:** Hệ thống **CHƯA được kiểm thử tải thực tế** ở giai đoạn thiết kế Phase B.0.2. Vì Cloudflare D1 xử lý tuần tự các truy vấn trên một single-threaded Durable Object và giới hạn **50 queries/Worker invocation** trên gói Free, chúng tôi **không tuyên bố trước rằng hệ thống đã chịu tải thành công 50–150 người dùng đồng thời**. Mọi đánh giá chịu tải phải dựa trên kết quả chạy kịch bản kiểm thử thực nghiệm dưới đây trong Phase B.1 (trước khi mở cho 10 lớp sinh viên sử dụng).
 
 ### 3.1. Bối cảnh Quy mô Kiểm thử
 - Tổng quy mô: **~10 lớp × ~30 sinh viên = ~300 sinh viên**, **1 môn học (~10 bài × ~50 câu = ~500 câu)**.
 - Các mốc đồng thời cần kiểm chứng:
-  - **Mốc 1 — `50 Concurrent Users (50 CCU)`:** Tương ứng ~1,5–2 lớp cùng làm bài trắc nghiệm tại cùng một thời điểm.
-  - **Mốc 2 — `100 Concurrent Users (100 CCU)`:** Tương ứng ~3–4 lớp cùng làm bài đồng thời.
-  - **Mốc 3 — `150 Concurrent Users (150 CCU)`:** Tương ứng ~5 lớp (một nửa tổng số sinh viên toàn khóa) cùng ôn tập/kiểm tra đồng thời.
+   - **Mốc 1 — `50 Concurrent Users (50 CCU)`:** Tương ứng ~1,5–2 lớp cùng làm bài trắc nghiệm tại cùng một thời điểm.
+   - **Mốc 2 — `100 Concurrent Users (100 CCU)`:** Tương ứng ~3–4 lớp cùng làm bài đồng thời.
+   - **Mốc 3 — `150 Concurrent Users (150 CCU)`:** Tương ứng ~5 lớp (một nửa tổng số sinh viên toàn khóa) cùng ôn tập/kiểm tra đồng thời.
 
 ### 3.2. Ba Kịch bản Kiểm thử Đồng thời Bắt buộc (Workload Scenarios)
 
@@ -137,15 +138,15 @@ Bảng dưới đây là mẫu thu thập số liệu bắt buộc khi chạy c�
 ## 4. Chiến lược Kiểm thử Chức năng & Tiêu chí Phát hành Production (Release Gate)
 
 ### 4.1. Ba Tầng Kiểm thử Bắt buộc
-1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, 10-claim JWT validator) không phụ thuộc mạng.
-2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ ràng buộc khóa ngoại, partial unique index, one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
+1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, 11-field / 10-check JWT validator) không phụ thuộc mạng.
+2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ 20 bảng (19 bảng nghiệp vụ + 1 bảng `system_settings`), ràng buộc khóa ngoại, partial unique index, race-free one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
 3. **End-to-End Browser Verification (Playwright) & Load Test (50/100/150 CCU):** Kiểm thử toàn bộ kịch bản **Test A → Test G** trên giao diện thật, kiểm tra Restore Drill từ file backup `.sql`, và ghi nhận số liệu thực tế vào bảng Mục 3.3.
 
 ### 4.2. Checklist Nghiệm thu Trước khi Mở Domain `https://quiz.tdy.io.vn` (Release Gate)
 - [ ] `bun run lint`, `bun run test`, `bun run build` đạt 100% trên CI.
 - [ ] Demo Mode (`VITE_APP_MODE=demo`) vẫn hoạt động độc lập, không bị ảnh hưởng bởi mã nguồn Production.
-- [ ] Xác minh Firebase ID Token kiểm tra đủ 10 claims (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, `firebase.sign_in_provider`).
-- [ ] One-Time Owner Bootstrap chỉ chạy đúng 1 lần khi chưa có `system_settings('owner_bootstrapped')`, không tự cấp lại quyền sau khi đã thu hồi.
+- [ ] Xác minh Firebase ID Token kiểm tra đủ **11 fields/parameters** (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`) qua 10 validation checks.
+- [ ] One-Time Owner Bootstrap không race condition: chạy `UPDATE app_users` có điều kiện trước, chỉ chèn `system_settings('owner_bootstrapped')` và `audit_logs('OWNER_BOOTSTRAPPED')` khi `changes() = 1` (kèm trigger bảo vệ trên `system_settings`), không tự cấp lại quyền sau khi đã thu hồi.
 - [ ] Bảng `audit_logs` thực thi nghiêm ngặt append-only ở cả API lẫn SQLite Trigger.
 - [ ] Kiểm tra bảo mật Network payload: `POST /api/attempts/start` và `GET /api/attempts/:id` tuyệt đối không chứa `correctOptionId` hay `explanation`.
 - [ ] Kiểm tra D1 `EXPLAIN QUERY PLAN` cho mọi truy vấn: 100% sử dụng Index, số queries/invocation << 50.

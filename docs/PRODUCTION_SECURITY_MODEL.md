@@ -1,6 +1,6 @@
 # Mô hình Bảo mật & Ranh giới Tin cậy Production (`PRODUCTION_SECURITY_MODEL`)
 
-**Dự án:** TdyQuiz — Phase B.0.1 Security Architecture Review  
+**Dự án:** TdyQuiz — Phase B.0.2 Final Security & Architecture Documentation Fixes  
 **Ngày cập nhật:** `2026-12-04`  
 **Kiến trúc tham chiếu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 trên `https://quiz.tdy.io.vn`.  
 **Quy mô MVP mục tiêu:** 1 môn học (~10 bài × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = ~300 sinh viên.
@@ -29,12 +29,15 @@
 ==================== RANH GIỚI TIN CẬY SỐ 1 (API TRUST BOUNDARY) ================
   [Backend API / Authorization Layer (Cloudflare Worker API)]
    1. CORS & Origin Guard: Chỉ chấp nhận origin https://quiz.tdy.io.vn (và localhost khi dev)
-   2. JWT Verification (Đủ 10 trường):
-      alg ('RS256'), kid (khớp Google JWKS), iss, aud, exp, iat, auth_time, sub,
-      email_verified (true), firebase.sign_in_provider ('google.com')
+   2. JWT Verification (11 fields/parameters = 2 JOSE header params + 9 payload claims,
+      thực thi qua 10 validation checks):
+      - JOSE Header (2): alg ('RS256'), kid (khớp Google JWKS)
+      - JWT Payload (9): iss, aud, exp, iat, auth_time, sub, email,
+                         email_verified (true), firebase.sign_in_provider ('google.com')
    3. Database Identity & One-Time Bootstrap Resolution:
       - Ánh xạ (firebase_uid, normalized_email) -> app_users.id
-      - Kiểm tra one-time bootstrap marker ('owner_bootstrapped') trong system_settings
+      - Thực thi One-Time Owner Bootstrap không race condition (Conditional UPDATE trước,
+        Conditional INSERT marker & audit_logs theo changes() = 1 + SQLite Trigger Guard)
    4. Real-time Access & Role Guard (Khắc phục giới hạn stateless 1h của JWT):
       - Đọc trực tiếp system_role ('owner' | 'teacher' | 'student') và account_status
         ('active' | 'pending' | 'blocked') từ D1 trên mỗi request
@@ -48,18 +51,17 @@
         | Parameterized Prepared Statements + Strict Identifier Whitelisting
         v
 =================== RANH GIỚI TIN CẬY SỐ 2 (DATA TRUST BOUNDARY) ================
-  [Database Layer (Cloudflare D1)]
+  [Database Layer (Cloudflare D1 — 20 bảng tổng cộng = 19 bảng nghiệp vụ + 1 bảng hệ thống)]
         |
-        +-- system_settings (Lưu one-time marker 'owner_bootstrapped')
-        +-- app_users & user_identities (UUID nội bộ <-> Firebase UID)
-        +-- classes & class_memberships (Phân quyền lớp học N-N cho ~10 lớp)
-        +-- email_allowlist & access_requests (Danh sách duyệt & yêu cầu chờ)
-        +-- courses / chapters / lessons / topics (1 môn học, ~10 bài)
-        +-- questions & question_options (~500 câu hỏi + correct_option_id bí mật)
-        +-- attempts & attempt_items (Đề bài đã khóa thứ tự câu & phương án)
-        +-- attempt_responses (Lưu câu trả lời với monotonic revision)
-        +-- attempt_results (Kết quả chấm điểm đã chốt idempotent)
-        +-- audit_logs (Nhật ký append-only có trigger bảo vệ chống UPDATE/DELETE)
+        +-- Bảng 0 (1 bảng quản lý trạng thái hệ thống):
+        |     system_settings (Lưu one-time marker 'owner_bootstrapped' + Trigger Guard)
+        +-- Bảng 1–19 (19 bảng nghiệp vụ):
+              1-2.   app_users & user_identities (UUID nội bộ <-> Firebase UID)
+              3-6.   classes, email_allowlist, class_memberships, access_requests (~10 lớp)
+              7-11.  courses, course_classes, chapters, lessons, topics (1 môn, ~10 bài)
+              12-13. questions & question_options (~500 câu + correct_option_id bí mật)
+              14-18. exam_sessions, attempts, attempt_items, attempt_responses, attempt_results
+              19.    audit_logs (Nhật ký append-only có trigger bảo vệ chống UPDATE/DELETE)
 ================================================================================
 ```
 
@@ -91,19 +93,26 @@
   - Ở Production, xóa bỏ hoàn toàn cơ chế đăng nhập bằng email tự nhập trên API.
   - Địa chỉ email của người dùng hiện tại **chỉ được trích xuất duy nhất từ claim `payload.email` bên trong Firebase ID Token đã xác minh chữ ký số**, và luôn được chuẩn hóa `normalizeEmail(payload.email)` (`trim().toLowerCase()`).
 
-### 2.3. Xác minh JWT Đầy đủ 10 Trường (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified`, `firebase.sign_in_provider`)
-- **Kiểm soát:** Sử dụng thư viện chuẩn `jose` (`jwtVerify` + `createRemoteJWKSet`) trên Cloudflare Worker kết hợp hàm kiểm tra claims hậu xác minh chữ ký. Một token chỉ được coi là hợp lệ khi thỏa mãn **đồng thời cả 10 điều kiện**:
-  1. **Header `alg`:** Phải bằng chính xác `"RS256"` (từ chối mọi thuật toán khác).
-  2. **Header `kid`:** Chuỗi khác rỗng, khớp với một khóa công khai đang hoạt động tại endpoint Google JWKS (`https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`).
-  3. **Payload `iss` (Issuer):** Phải bằng chính xác `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`.
-  4. **Payload `aud` (Audience):** Phải bằng chính xác `${env.FIREBASE_PROJECT_ID}`.
-  5. **Payload `exp` (Expiration Time):** Số nguyên UNIX timestamp (giây); phải ở tương lai (`exp > now - clockSkewSeconds`, với `clockSkewSeconds <= 30`).
-  6. **Payload `iat` (Issued At):** Số nguyên UNIX timestamp (giây); phải ở quá khứ (`iat <= now + clockSkewSeconds`).
-  7. **Payload `auth_time` (Authentication Time):** Số nguyên dương UNIX timestamp (giây) ghi nhận thời điểm người dùng thực sự đăng nhập; bắt buộc phải có mặt, nằm trong quá khứ (`typeof payload.auth_time === 'number' && payload.auth_time > 0 && payload.auth_time <= now + clockSkewSeconds && payload.auth_time <= payload.iat + clockSkewSeconds`).
-  8. **Payload `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
-  9. **Payload `email_verified` & `email`:** `payload.email_verified === true` và `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`.
-  10. **Payload `firebase.sign_in_provider`:** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
-  - Nếu bất kỳ điều kiện nào trong 10 điều kiện trên không thỏa mãn: trả về ngay `401 Unauthorized` và không truy cập database.
+### 2.3. Xác minh Đầy đủ 11 Fields/Parameters của JWT (2 JOSE Header Parameters + 9 JWT Payload Claims — 10 Validation Checks)
+- **Chuẩn hóa thuật ngữ kỹ thuật (RFC 7515 / RFC 7519):**
+  - Theo chuẩn JSON Web Signature (RFC 7515) và JSON Web Token (RFC 7519), các thuộc tính trong phần Header của token được gọi chính xác là **JOSE Header Parameters**, còn các thuộc tính trong phần Payload mới được gọi là **JWT Payload Claims**.
+  - Do đó, quy trình xác minh Firebase ID Token của TdyQuiz kiểm tra tổng cộng **11 fields/parameters**, bao gồm:
+    - **2 JOSE Header Parameters:** `alg`, `kid`.
+    - **9 JWT Payload Claims:** `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified`, `firebase.sign_in_provider`.
+  - Khi triển khai trong bộ xác thực (validator), 11 fields/parameters này được tổ chức thành **10 điều kiện kiểm tra (10 Validation Checks)**, trong đó 2 payload claims `email` và `email_verified` được gom chung vào **Điều kiện kiểm tra số 9 (Verified Email Identity Check)** vì địa chỉ `email` chỉ có giá trị định danh trong TdyQuiz khi đi kèm trạng thái `email_verified === true` trong cùng một phép kiểm tra bất biến.
+- **Danh sách 10 Điều kiện Kiểm tra (10 Validation Checks trên 11 Fields/Parameters):**
+  Sử dụng thư viện chuẩn `jose` (`jwtVerify` + `createRemoteJWKSet`) trên Cloudflare Worker kết hợp hàm kiểm tra claims hậu xác minh chữ ký. Một token chỉ được coi là hợp lệ khi thỏa mãn **đồng thời cả 10 điều kiện kiểm tra** (bao phủ đủ 2 JOSE header parameters và 9 JWT payload claims):
+  1. **Check 1 — JOSE Header Parameter `alg`:** Phải bằng chính xác `"RS256"` (từ chối mọi thuật toán khác như `none` hoặc `HS256`).
+  2. **Check 2 — JOSE Header Parameter `kid`:** Chuỗi khác rỗng, khớp với một khóa công khai đang hoạt động tại endpoint Google JWKS (`https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`).
+  3. **Check 3 — JWT Payload Claim `iss` (Issuer):** Phải bằng chính xác `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`.
+  4. **Check 4 — JWT Payload Claim `aud` (Audience):** Phải bằng chính xác `${env.FIREBASE_PROJECT_ID}`.
+  5. **Check 5 — JWT Payload Claim `exp` (Expiration Time):** Số nguyên UNIX timestamp (giây); phải ở tương lai (`exp > now - clockSkewSeconds`, với `clockSkewSeconds <= 30`).
+  6. **Check 6 — JWT Payload Claim `iat` (Issued At):** Số nguyên UNIX timestamp (giây); phải ở quá khứ (`iat <= now + clockSkewSeconds`).
+  7. **Check 7 — JWT Payload Claim `auth_time` (Authentication Time):** Số nguyên dương UNIX timestamp (giây) ghi nhận thời điểm người dùng thực sự đăng nhập; bắt buộc phải có mặt và nằm trong quá khứ (`typeof payload.auth_time === 'number' && payload.auth_time > 0 && payload.auth_time <= now + clockSkewSeconds && payload.auth_time <= payload.iat + clockSkewSeconds`).
+  8. **Check 8 — JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
+  9. **Check 9 — Hai JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
+  10. **Check 10 — JWT Payload Claim `firebase.sign_in_provider`:** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
+  - Nếu bất kỳ điều kiện nào trong 10 điều kiện kiểm tra (11 fields/parameters) trên không thỏa mãn: trả về ngay `401 Unauthorized` và không truy cập database.
 
 ### 2.4. Giới hạn của Firebase ID Token & Cơ chế Khóa Tài khoản / Thu hồi Quyền Tức thời
 - **Bản chất giới hạn của Firebase ID Token:**
@@ -115,21 +124,193 @@
     - Nếu `app_users.account_status === 'blocked'` (hoặc `'pending'`), middleware lập tức trả về `403 Forbidden` kèm mã lỗi `ACCOUNT_BLOCKED` để giao diện chuyển ngay người dùng về trang `/pending` — **có hiệu lực tức thời (0 giây độ trễ)** mà không cần chờ ID Token hết hạn 1 giờ.
     - Nếu cần buộc đăng xuất toàn bộ phiên cũ sau một sự cố bảo mật, bảng `app_users` hỗ trợ thêm cột tùy chọn `min_valid_auth_time INTEGER`: nếu `payload.auth_time < app_users.min_valid_auth_time`, Worker từ chối token cũ với `401 Unauthorized` và yêu cầu đăng nhập lại.
 
-### 2.5. Cơ chế Khởi tạo Owner Một lần Duy nhất (`One-Time Secure Owner Bootstrap`)
-- **Rủi ro cần phòng tránh:**
-  1. Nếu tạo API công khai `/api/bootstrap-owner` không kiểm soát, kẻ tấn công có thể chiếm quyền Owner.
-  2. Nếu chỉ kiểm tra điều kiện đơn giản `if (token.email === env.INITIAL_OWNER_EMAIL) setRole('owner')` trên mỗi lần đăng nhập, thì trong trường hợp sau này tài khoản `INITIAL_OWNER_EMAIL` đã chuyển giao quyền Owner cho người khác và bị thu hồi quyền (hoặc bị khóa), chỉ cần người đó đăng nhập lại là hệ thống lại tự động cấp quyền Owner trái phép!
-- **Thiết kế One-Time Bootstrap có Atomic Guard & Audit Log:**
-  1. **Không có API công khai tự đăng ký Owner:** Quy trình kiểm tra chỉ chạy nội bộ bên trong luồng khởi tạo phiên đăng nhập (`GET /api/auth/session`) khi và chỉ khi `normalizeEmail(verifiedToken.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`.
-  2. **Bảng Trạng thái Hệ thống (`system_settings`):** Lưu khóa `'owner_bootstrapped'`.
-  3. **Điều kiện Kép (Double Guard):** Việc bootstrap chỉ được kích hoạt khi:
-     - Chưa tồn tại dòng `key = 'owner_bootstrapped'` trong bảng `system_settings`, **VÀ**
-     - Chưa tồn tại bất kỳ bản ghi nào trong `app_users` có `system_role = 'owner'`.
-  4. **Thực thi Nguyên tử (`db.batch` Atomic Transaction):**
-     - Câu lệnh 1: `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('owner_bootstrapped', json_object('bootstrapped_user_id', ?1, 'bootstrapped_email', ?2, 'bootstrapped_at', ?3), ?3)` — Nhờ `PRIMARY KEY (key)`, nếu có 2 request đồng thời, câu lệnh của request thứ hai sẽ thất bại do vi phạm khóa chính và toàn bộ batch bị rollback.
-     - Câu lệnh 2: Cập nhật `app_users` của người dùng đó thành `system_role = 'owner'`, `account_status = 'active'` (chỉ khi `(SELECT COUNT(*) FROM app_users WHERE system_role = 'owner') = 0`).
-     - Câu lệnh 3: Chèn bản ghi kiểm toán `action = 'OWNER_BOOTSTRAPPED'` vào bảng `audit_logs`.
-  5. **Không bao giờ tự cấp lại sau khi đã thu hồi:** Một khi dòng `'owner_bootstrapped'` đã được ghi vào `system_settings`, nhánh code bootstrap sẽ không bao giờ chạy lại nữa. Mọi thay đổi quyền Owner về sau phải thực hiện qua thao tác quản trị có ghi `audit_logs` và luôn bảo đảm hệ thống còn ít nhất 1 Owner đang `active`.
+### 2.5. Cơ chế Khởi tạo Owner Một lần Duy nhất (`One-Time Secure Owner Bootstrap` — Đã Xử lý Triệt để Race Condition trong Phase B.0.2)
+
+#### 2.5.1. Tại sao thiết kế thứ tự câu lệnh của B.0.1 có lỗi Race Condition / Zero-Row Update?
+Trong bản B.0.1 trước đây, quy trình bootstrap thực hiện preflight `SELECT` rồi chạy `db.batch()` theo thứ tự: `(1) INSERT marker 'owner_bootstrapped' -> (2) UPDATE app_users SET system_role = 'owner' -> (3) INSERT audit_logs`.
+- **Cơ sở kỹ thuật từ tài liệu chính thức Cloudflare D1 & SQLite (`https://developers.cloudflare.com/d1/sql-api/transactions/`, `https://developers.cloudflare.com/d1/worker-api/d1-database/`):**
+  - `env.DB.batch([...])` thực thi tuần tự các câu lệnh bên trong một SQLite transaction duy nhất và tự động rollback toàn bộ batch **chỉ khi có một câu lệnh phát sinh lỗi runtime hoặc vi phạm ràng buộc SQL** (`UNIQUE`, `PRIMARY KEY`, `CHECK`, `FOREIGN KEY`, `NOT NULL`, hoặc `RAISE(ABORT, ...)` từ trigger).
+  - Trong SQLite/D1, một câu lệnh `UPDATE` hợp lệ về cú pháp nhưng **ảnh hưởng 0 dòng (`changes() = 0`) KHÔNG phải là lỗi SQL và KHÔNG kích hoạt rollback tự động**.
+  - Do đó, nếu thực hiện `INSERT INTO system_settings` trước, rồi câu lệnh `UPDATE app_users` vì bất kỳ lý do gì ảnh hưởng 0 dòng (ví dụ: bản ghi `app_users` mục tiêu chưa tồn tại hoặc đang ở trạng thái `'blocked'`, hoặc một Owner khác vừa được tạo giữa bước preflight `SELECT` và `db.batch()`), thì `db.batch()` **vẫn commit thành công cả marker `'owner_bootstrapped'` lẫn bản ghi `audit_logs` giả**, khiến hệ thống rơi vào trạng thái bị khóa vĩnh viễn: đã có marker `'owner_bootstrapped'` nhưng không có bất kỳ Owner hợp lệ nào trong `app_users`.
+
+#### 2.5.2. Nguyên tắc Thiết kế Lại trong Phase B.0.2
+Thiết kế mới loại bỏ hoàn toàn sự phụ thuộc vào preflight `SELECT` và loại bỏ hoàn toàn giả định "UPDATE 0 dòng tự rollback" bằng **3 lớp bảo vệ đồng thời trong cùng một transaction**:
+1. **Đảo thứ tự thực thi trong `db.batch()`:** Câu lệnh `UPDATE app_users` có điều kiện đầy đủ chạy **đầu tiên** (Statement 1).
+2. **Ràng buộc điều kiện dây chuyền bằng `INSERT INTO ... SELECT ... WHERE ... AND changes() = 1`:** Câu lệnh tạo marker `'owner_bootstrapped'` (Statement 2) và câu lệnh ghi `audit_logs` (Statement 3) không dùng `INSERT ... VALUES` vô điều kiện, mà dùng `INSERT INTO ... SELECT ...` chỉ chèn dòng khi câu lệnh ngay trước đó thực sự biến đổi đúng 1 dòng (`changes() = 1`) VÀ trạng thái dữ liệu trong transaction khớp tuyệt đối.
+3. **Cốt thép ở tầng Schema bằng SQLite Trigger (`BEFORE INSERT` & `BEFORE DELETE/UPDATE` trên `system_settings`):** Ngăn chặn ở cấp độ engine cơ sở dữ liệu mọi khả năng chèn marker `'owner_bootstrapped'` khi chưa có đúng 1 Owner đang `active` khớp `bootstrapped_user_id` trong bảng `app_users`.
+
+#### 2.5.3. Điều kiện Trước Bootstrap (Pre-Bootstrap Conditions)
+Quy trình bootstrap chỉ được xem xét bên trong luồng khởi tạo phiên xác thực (`GET /api/auth/session` hoặc `POST /api/auth/session`) khi thỏa mãn tất cả điều kiện đầu vào:
+1. Request có Firebase ID Token đã vượt qua toàn bộ **10 Validation Checks (11 fields/parameters)** ở Mục 2.3.
+2. Biến môi trường `env.INITIAL_OWNER_EMAIL` đã được cấu hình khác rỗng trên Worker, và `normalizeEmail(verifiedToken.email) === normalizeEmail(env.INITIAL_OWNER_EMAIL)`.
+3. Hồ sơ người dùng của phiên đăng nhập đã được đồng bộ (upsert) vào bảng `app_users` và `user_identities` với `id = :targetUserId` và `email = :normalizedEmail`:
+   - Nếu đây là lần đăng nhập đầu tiên của tài khoản mới, bản ghi `app_users` vừa được tạo với trạng thái mặc định `system_role = 'student'`, `account_status = 'pending'`.
+   - **Chính sách đối với tài khoản bị khóa (`account_status = 'blocked'`):** Nếu bản ghi `app_users` của email đó đã tồn tại từ trước nhưng đang có `account_status = 'blocked'`, hệ thống **tuyệt đối không tự động kích hoạt lại và không nâng quyền Owner** (bảo đảm nguyên tắc không tự động mở khóa tài khoản bị khóa).
+
+#### 2.5.4. Các Câu lệnh SQL, Trigger Bảo vệ và Thứ tự Thực hiện trong `db.batch()`
+
+**A. Ràng buộc Schema & Triggers bảo vệ trên bảng `system_settings` (khai báo trong schema D1):**
+```sql
+-- 1. Trigger chặn việc chèn marker 'owner_bootstrapped' nếu trong cùng transaction
+--    tài khoản mục tiêu chưa thực sự là Owner đang 'active' hoặc tổng số Owner khác 1.
+CREATE TRIGGER trg_system_settings_owner_bootstrap_guard
+BEFORE INSERT ON system_settings
+WHEN NEW.key = 'owner_bootstrapped'
+BEGIN
+  SELECT CASE
+    WHEN (
+      SELECT COUNT(*)
+      FROM app_users
+      WHERE id = json_extract(NEW.value_json, '$.bootstrapped_user_id')
+        AND email = json_extract(NEW.value_json, '$.bootstrapped_email')
+        AND system_role = 'owner'
+        AND account_status = 'active'
+    ) != 1
+    THEN RAISE(ABORT, 'BOOTSTRAP_INVARIANT_VIOLATION: target user is not an active owner')
+    WHEN (
+      SELECT COUNT(*)
+      FROM app_users
+      WHERE system_role = 'owner'
+    ) != 1
+    THEN RAISE(ABORT, 'BOOTSTRAP_INVARIANT_VIOLATION: total owner count must be exactly 1')
+  END;
+END;
+
+-- 2. Trigger bảo vệ tính bất biến (immutability) của marker 'owner_bootstrapped'
+--    sau khi đã tạo: cấm xóa hoặc sửa key này trong vận hành thông thường.
+CREATE TRIGGER trg_system_settings_no_delete_bootstrap_marker
+BEFORE DELETE ON system_settings
+WHEN OLD.key = 'owner_bootstrapped'
+BEGIN
+  SELECT RAISE(ABORT, 'owner_bootstrapped marker is immutable and cannot be deleted');
+END;
+
+CREATE TRIGGER trg_system_settings_no_update_bootstrap_marker
+BEFORE UPDATE ON system_settings
+WHEN OLD.key = 'owner_bootstrapped'
+BEGIN
+  SELECT RAISE(ABORT, 'owner_bootstrapped marker is immutable and cannot be updated');
+END;
+```
+
+**B. Ba câu lệnh thực thi tuần tự trong một lời gọi `env.DB.batch([stmt1, stmt2, stmt3])` duy nhất:**
+
+Tham số truyền vào batch:
+- `?1` = `targetUserId` (`app_users.id` của người dùng đang đăng nhập)
+- `?2` = `normalizedEmail` (`normalizeEmail(verifiedToken.email)`, đã khớp `normalizeEmail(env.INITIAL_OWNER_EMAIL)`)
+- `?3` = `nowIso` (chuỗi thời gian ISO-8601 hiện tại của server)
+- `?4` = `auditLogId` (`crypto.randomUUID()`)
+
+```sql
+-- ============================================================================
+-- STATEMENT 1: Nâng quyền tài khoản mục tiêu thành Owner CÓ ĐIỀU KIỆN
+-- ============================================================================
+-- Chỉ cập nhật đúng 1 dòng khi:
+--   (a) Tài khoản mục tiêu tồn tại với đúng id (?1) và email (?2)
+--   (b) Tài khoản không bị khóa (account_status IN ('pending', 'active'))
+--   (c) Chưa tồn tại bất kỳ Owner nào trong bảng app_users
+--   (d) Chưa tồn tại marker 'owner_bootstrapped' trong bảng system_settings
+UPDATE app_users
+SET system_role = 'owner',
+    account_status = 'active',
+    updated_at = ?3
+WHERE id = ?1
+  AND email = ?2
+  AND account_status IN ('pending', 'active')
+  AND NOT EXISTS (
+    SELECT 1 FROM app_users WHERE system_role = 'owner'
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped'
+  )
+RETURNING id, email, system_role, account_status;
+
+-- ============================================================================
+-- STATEMENT 2: Chỉ tạo marker 'owner_bootstrapped' NẾU Statement 1 vừa cập nhật 1 dòng
+-- ============================================================================
+-- Trong SQLite/D1, hàm changes() bên trong mệnh đề SELECT của Statement 2 trả về
+-- số dòng bị thay đổi bởi câu lệnh DML ngay liền trước đó trên cùng kết nối (Statement 1).
+-- Nếu Statement 1 cập nhật 0 dòng -> changes() = 0 VÀ u.system_role = 'owner' là FALSE
+-- -> SELECT trả về 0 dòng -> Statement 2 không chèn bất kỳ dòng nào vào system_settings.
+INSERT INTO system_settings (key, value_json, updated_at)
+SELECT
+  'owner_bootstrapped',
+  json_object(
+    'bootstrapped', json('true'),
+    'bootstrapped_user_id', u.id,
+    'bootstrapped_email', u.email,
+    'bootstrapped_at', ?3
+  ),
+  ?3
+FROM app_users u
+WHERE u.id = ?1
+  AND u.email = ?2
+  AND u.system_role = 'owner'
+  AND u.account_status = 'active'
+  AND changes() = 1
+RETURNING key, value_json, updated_at;
+
+-- ============================================================================
+-- STATEMENT 3: Chỉ ghi audit_logs 'OWNER_BOOTSTRAPPED' NẾU Statement 2 vừa chèn 1 dòng
+-- ============================================================================
+-- Lúc này changes() trong mệnh đề SELECT của Statement 3 phản ánh số dòng vừa được
+-- Statement 2 chèn vào system_settings (bằng 1 nếu và chỉ nếu Statement 2 vừa chèn
+-- thành công marker 'owner_bootstrapped'; bằng 0 nếu Statement 2 không chèn dòng nào).
+INSERT INTO audit_logs (
+  id,
+  actor_user_id,
+  actor_email,
+  action,
+  target_type,
+  target_id,
+  metadata_json,
+  created_at
+)
+SELECT
+  ?4,
+  u.id,
+  u.email,
+  'OWNER_BOOTSTRAPPED',
+  'system',
+  'owner_bootstrapped',
+  s.value_json,
+  ?3
+FROM app_users u
+INNER JOIN system_settings s
+  ON s.key = 'owner_bootstrapped'
+WHERE u.id = ?1
+  AND u.email = ?2
+  AND u.system_role = 'owner'
+  AND u.account_status = 'active'
+  AND json_extract(s.value_json, '$.bootstrapped_user_id') = u.id
+  AND changes() = 1
+RETURNING id, action, created_at;
+```
+
+#### 2.5.5. Cơ chế Bảo đảm Atomicity & Cách Xác định Bootstrap Thực sự Thành công
+1. **Bảo đảm Atomicity:**
+   - Theo tài liệu chính thức của Cloudflare D1 (`https://developers.cloudflare.com/d1/worker-api/d1-database/#batch`), `await env.DB.batch([stmt1, stmt2, stmt3])` gửi cả 3 câu lệnh tới D1 và thực thi chúng tuần tự trong **một SQLite transaction duy nhất**.
+   - Nếu cả 3 câu lệnh đều thỏa điều kiện, cả 3 thay đổi (`app_users`, `system_settings`, `audit_logs`) cùng được commit.
+   - Nếu Statement 1 ảnh hưởng `0` dòng (`changes() = 0`), thì nhờ mệnh đề `WHERE ... AND u.system_role = 'owner' AND changes() = 1`, cả Statement 2 và Statement 3 đều chọn `0` dòng và chèn `0` dòng — toàn bộ batch kết thúc dưới dạng **no-op nguyên tử (0 dòng thay đổi trên cả 3 bảng)**, hoàn toàn không phụ thuộc vào việc `UPDATE 0 rows` có ném lỗi hay không.
+   - Nếu có bất kỳ vi phạm bất biến nào (ví dụ lỗi khóa chính `PRIMARY KEY (key)` trên `system_settings` hoặc `RAISE(ABORT, ...)` từ trigger `trg_system_settings_owner_bootstrap_guard`), SQLite tự động rollback toàn bộ transaction.
+2. **Cách Worker xác định `UPDATE` và Bootstrap thực sự thành công:**
+   - Worker nhận mảng kết quả `const [updateRes, markerRes, auditRes] = await env.DB.batch([stmt1, stmt2, stmt3])`.
+   - Quá trình bootstrap được xác nhận là **vừa kích hoạt thành công trong request này** khi và chỉ khi:
+     `updateRes.results.length === 1 && markerRes.results.length === 1 && auditRes.results.length === 1` (đồng thời `updateRes.meta.changes === 1`, `markerRes.meta.changes === 1`, `auditRes.meta.changes === 1`).
+   - Nếu cả 3 mảng `results` đều có độ dài `0` (`length === 0`), nghĩa là hệ thống đã được bootstrap từ trước (hoặc tài khoản không đủ điều kiện) và batch vừa chạy là một **no-op an toàn**; Worker chỉ cần đọc bản ghi `app_users` hiện tại để trả về thông tin phiên đăng nhập thực tế.
+   - Nếu xảy ra bất kỳ trạng thái lệch nào (không thể xảy ra trên SQLite thực tế nhờ điều kiện dây chuyền và trigger, nhưng vẫn kiểm tra phòng thủ ở tầng ứng dụng: ví dụ `updateRes.results.length !== markerRes.results.length`), Worker lập tức ghi log cảnh báo nghiêm trọng và trả lỗi `500 Internal Server Error`.
+
+#### 2.5.6. Phân tích Hành vi trên 5 Kịch bản Biên & Đồng thời (Edge Cases & Concurrency)
+
+| Kịch bản | Trạng thái đầu vào | Diễn biến thực thi trong D1 Transaction (`db.batch`) | Kết quả cuối cùng |
+|---|---|---|---|
+| **1. Hai request bootstrap đồng thời (Concurrent Requests A & B)** | Chủ sở hữu mở 2 tab hoặc nhấp đúp đăng nhập cùng lúc khi hệ thống mới tinh. | D1 thực thi tuần tự từng transaction trên single-threaded Durable Object:<br>• **Request A (vào trước):** Stmt 1 cập nhật 1 dòng (`system_role='owner'`, `changes()=1`) → Stmt 2 chèn 1 dòng `'owner_bootstrapped'` (`changes()=1`) → Stmt 3 chèn 1 dòng `audit_logs`. Commit thành công.<br>• **Request B (vào ngay sau):** Stmt 1 thấy `NOT EXISTS (... owner)` = FALSE và `NOT EXISTS (... 'owner_bootstrapped')` = FALSE → Stmt 1 cập nhật **0 dòng** (`changes()=0`). Stmt 2 thấy `changes()=1` là FALSE → chèn **0 dòng** (không bị lỗi trùng PK). Stmt 3 thấy `changes()=1` là FALSE → chèn **0 dòng**. | • Có đúng **1 Owner**.<br>• Có đúng **1 marker `'owner_bootstrapped'`**.<br>• Có đúng **1 bản ghi `OWNER_BOOTSTRAPPED` trong `audit_logs`**.<br>• Cả 2 tab của người dùng đều nhận phiên đăng nhập Owner hợp lệ, không tab nào bị lỗi 500. |
+| **2. Đã tồn tại một Owner khác (hoặc một Owner khác vừa được tạo gần như đồng thời)** | Trong `app_users` đã có 1 tài khoản mang `system_role = 'owner'`. | • Stmt 1 kiểm tra `NOT EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner')` → kết quả **FALSE** → Stmt 1 cập nhật **0 dòng** (`changes()=0`).<br>• Stmt 2 kiểm tra `u.system_role = 'owner'` (FALSE đối với user đang xét) và `changes() = 1` (FALSE) → chèn **0 dòng**.<br>• Stmt 3 kiểm tra `changes() = 1` (FALSE) → chèn **0 dòng**. | • Tài khoản mục tiêu **không** được nâng quyền.<br>• Không tạo marker giả, không tạo audit log giả. |
+| **3. Tài khoản mục tiêu không hợp lệ (chưa tồn tại hoặc đang bị khóa `account_status = 'blocked'`)** | Bản ghi `app_users` không khớp `(id, email)` hoặc có `account_status = 'blocked'`. | • Stmt 1 kiểm tra `WHERE id = ?1 AND email = ?2 AND account_status IN ('pending', 'active')` → kết quả **FALSE** → Stmt 1 cập nhật **0 dòng** (`changes()=0`).<br>• Stmt 2 thấy `u.system_role = 'owner'` = FALSE và `changes() = 1` = FALSE → chèn **0 dòng**.<br>• Stmt 3 thấy `changes() = 1` = FALSE → chèn **0 dòng**. | • Tài khoản bị khóa **tuyệt đối không bị tự động mở khóa hay nâng quyền**.<br>• Không để lại marker `'owner_bootstrapped'` mồ côi.<br>• Hệ thống vẫn cho phép bootstrap hợp lệ sau khi quản trị viên xử lý đúng tài khoản. |
+| **4. Bootstrap thất bại giữa chừng do lỗi constraint / trigger** | Giả sử có lỗi runtime hoặc vi phạm trigger `trg_system_settings_owner_bootstrap_guard`. | • Trigger hoặc SQLite constraint ném lỗi `ABORT`.<br>• D1 tự động **ROLLBACK toàn bộ `db.batch()`** (bao gồm cả Stmt 1). | • Không có thay đổi nào được lưu trên cả `app_users`, `system_settings` và `audit_logs`. |
+| **5. Owner ban đầu bị thu hồi quyền hoặc bị xóa về sau** | Marker `'owner_bootstrapped'` đã tồn tại trong `system_settings`; tài khoản `INITIAL_OWNER_EMAIL` đã bị hạ xuống `'teacher'`/`'student'` hoặc `'blocked'`. | • Khi `INITIAL_OWNER_EMAIL` đăng nhập lại, Stmt 1 thấy `NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped')` = **FALSE** → cập nhật **0 dòng**.<br>• Stmt 2 và Stmt 3 đều chèn **0 dòng**.<br>• Marker `'owner_bootstrapped'` được bảo vệ bởi `trg_system_settings_no_delete_bootstrap_marker`. | • **Không bao giờ tự động cấp lại quyền Owner** sau khi đã thu hồi.<br>• Nếu xảy ra sự cố mất toàn bộ Owner, việc khôi phục bắt buộc thực hiện qua quy trình Break-Glass Recovery riêng được phê duyệt trên D1 CLI kèm ghi `audit_logs`. |
+
+---
 
 ### 2.6. Bảo vệ Tuyệt đối Đáp án & Giải thích (`Question & Answer Key Protection`)
 - **Kiểm soát:**
@@ -189,10 +370,10 @@
 
 | Mã | Mối đe dọa (Threat) | Phân loại | Biện pháp giảm thiểu trong Kiến trúc Đề xuất |
 |---|---|---|---|
-| **T-01** | Giả mạo danh tính hoặc dùng email chưa xác minh để khớp Accept List | **Spoofing** | Xác minh đầy đủ 10 trường của Firebase ID Token (`alg`, `kid`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email_verified === true`, `sign_in_provider === 'google.com'`). |
+| **T-01** | Giả mạo danh tính hoặc dùng email chưa xác minh để khớp Accept List | **Spoofing** | Xác minh đầy đủ **11 fields/parameters** của Firebase ID Token (**2 JOSE header parameters**: `alg`, `kid`; **9 JWT payload claims**: `iss`, `aud`, `exp`, `iat`, `auth_time`, `sub`, `email`, `email_verified === true`, `firebase.sign_in_provider === 'google.com'`) qua 10 validation checks. |
 | **T-02** | Sửa đổi gói tin autosave hoặc gửi gói tin cũ đè đáp án mới | **Tampering** | Kiểm tra quyền sở hữu `attempt.user_id`, kiểm tra `option_id` thuộc câu hỏi, và enforce `incoming_revision > existing_revision` ngay trong câu lệnh SQL. |
 | **T-03** | Chối bỏ hoặc xóa dấu vết duyệt/xóa sinh viên, thay đổi quyền | **Repudiation** | Bảng `audit_logs` thực thi chính sách **append-only** ở cả tầng API/Repository (chỉ có `INSERT`) và tầng Database (SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers chặn sửa/xóa). |
 | **T-04** | Trích xuất đáp án đúng từ bundle JS hoặc từ API khi đang làm bài | **Information Disclosure** | Xóa ngân hàng ~500 câu hỏi Production khỏi frontend bundle; API `startAttempt`/`getAttempt` chỉ chiếu các cột của `StudentQuestionPayload`. |
 | **T-05** | Xem kết quả hoặc sửa bài làm của sinh viên khác qua `attemptId` (IDOR) | **Information Disclosure / Tampering** | Dùng UUID v4 kết hợp kiểm tra `attempt.user_id === verifiedUser.id` trên mọi endpoint. |
-| **T-06** | Tài khoản đã bị khóa (`blocked`) tiếp tục dùng JWT còn hạn 1 giờ hoặc email `INITIAL_OWNER_EMAIL` đã bị thu hồi quyền tự kích hoạt lại Owner | **Elevation of Privilege / Broken Access Control** | Tra cứu trực tiếp `app_users.account_status` trong D1 trên mỗi request (chặn tức thì 0 giây); khóa bootstrap vĩnh viễn bằng one-time marker `'owner_bootstrapped'` trong bảng `system_settings`. |
+| **T-06** | Tài khoản đã bị khóa (`blocked`) tiếp tục dùng JWT còn hạn 1 giờ hoặc email `INITIAL_OWNER_EMAIL` đã bị thu hồi quyền tự kích hoạt lại Owner | **Elevation of Privilege / Broken Access Control** | Tra cứu trực tiếp `app_users.account_status` trong D1 trên mỗi request (chặn tức thì 0 giây); khóa bootstrap vĩnh viễn bằng one-time marker `'owner_bootstrapped'` trong bảng `system_settings` (chỉ được chèn sau khi `UPDATE app_users` thực sự thành công với `changes() = 1` và được bảo vệ bởi SQLite trigger). |
 | **T-07** | Làm cạn kiệt hạn mức Free-tier (100k Worker req/ngày hoặc 100k D1 writes/ngày) | **Denial of Service** | Static Assets miễn phí không giới hạn gánh toàn bộ tải giao diện; debounce autosave 350ms ở client; cấu hình Cloudflare WAF Rate Limiting rule cho `/api/*`; đánh Index đầy đủ để mỗi query D1 chỉ quét số dòng tối thiểu. |

@@ -1,6 +1,6 @@
 # Nghiên cứu Chi tiết Hạn mức Free-Tier & Chính sách Dịch vụ (`FREE_TIER_OPTIONS`)
 
-**Dự án:** TdyQuiz — Phase B.0.1 Architecture Review & Decision Finalization  
+**Dự án:** TdyQuiz — Phase B.0.2 Architecture Review & Decision Finalization  
 **Ngày xác minh nguồn chính thức:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu trắc nghiệm), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
 **Mục tiêu chi phí nền tảng:** `$0 USD/tháng` (không tính chi phí đăng ký/gia hạn tên miền `tdy.io.vn`).  
