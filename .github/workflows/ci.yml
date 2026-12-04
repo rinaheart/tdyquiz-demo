@@ -33,7 +33,10 @@ jobs:
       - name: TypeScript check
         run: bun run lint
 
-      - name: Run unit tests
+      - name: Verify local D1 migration
+        run: bun run d1:migrate:local
+
+      - name: Run unit and local D1 integration tests
         run: bun run test
 
       - name: Production build
@@ -41,3 +44,4 @@ jobs:
 
       - name: Worker local smoke test
         run: bun run smoke:worker
+

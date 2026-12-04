@@ -113,20 +113,24 @@
   8. **Check 8 — Top-Level JWT Payload Claim `sub` (Subject / Firebase UID):** Chuỗi khác rỗng (`typeof payload.sub === 'string' && payload.sub.trim().length > 0 && payload.sub.length <= 128`).
   9. **Check 9 — Hai Top-Level JWT Payload Claims `email` & `email_verified` (Verified Email Identity Check):** Kiểm tra đồng thời hai top-level claims: `payload.email_verified === true` VÀ `typeof payload.email === 'string' && isValidEmail(normalizeEmail(payload.email))`. *(Lý do nhóm thành 1 điều kiện kiểm tra: trong mô hình bảo mật TdyQuiz, một claim `email` chưa xác minh hoặc một cờ `email_verified = true` nhưng thiếu chuỗi `email` hợp lệ đều vô nghĩa về mặt định danh; hai claims này tạo thành một cặp điều kiện nguyên tử duy nhất).*
   10. **Check 10 — Nested Field `firebase.sign_in_provider` (bên trong object claim `firebase`):** `payload.firebase?.sign_in_provider === 'google.com'` (chặn mọi phương thức đăng nhập ngoài Google).
+  - **Chiến lược JWKS Cache & Key Rotation trong `worker/auth/firebaseTokenVerifier.ts` (đã kiểm chứng trên `jose@6.2.19`):**
+    - Qua kiểm toán mã nguồn `jose@6.2.19` (`node_modules/jose/dist/webapi/jwks/remote.js`), hàm `createRemoteJWKSet` mặc định của thư viện chỉ dùng `cacheMaxAge` tĩnh (10 phút), không đọc `Cache-Control: max-age` từ HTTP response header và tắt deduplication `pendingFetch` trên Cloudflare Workers.
+    - Do đó, `createFirebaseTokenVerifier` sử dụng `createLocalJWKSet` + `jwtVerify` của `jose` kết hợp tầng quản lý cache JWKS theo Worker isolate: tự động phân tích `Cache-Control: max-age=<seconds>` từ endpoint `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com` (giới hạn an toàn trong khoảng `60s..6h`, fallback `10 phút`), gộp các request đồng thời bằng single-flight promise, và chỉ cho phép làm mới JWKS đúng 1 lần khi gặp `kid` lạ sau khoảng thời gian cooldown (`30 giây`) nhằm chống tấn công làm ngập mạng bằng `kid` giả.
+    - Không bao giờ đọc các header `jku`, `x5u` hay `jwk` từ token do client gửi lên.
   - **Phân loại lỗi TokenVerifier (Error Boundary Contract):**
-    - Nếu token vi phạm bất kỳ điều kiện nào trong 10 validation checks (malformed, hết hạn `exp`, bị thu hồi, sai `iss`/`aud`/`kid`/`alg`, thiếu/sai `email` hoặc `email_verified !== true`, sai `sign_in_provider`) → ném `InvalidTokenError` → Worker trả ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`, `Cache-Control: no-store`) và **không truy cập database**.
-    - Nếu gặp lỗi hạ tầng hoặc lỗi dịch vụ Firebase/JWKS (mạng/DNS/timeout tới Google JWKS endpoint, thiếu cấu hình `env.FIREBASE_PROJECT_ID`, lỗi D1) → ném `TokenVerifierInfrastructureError` (hoặc lỗi hệ thống) → Worker trả `500 Internal Server Error` (`Cache-Control: no-store`).
+    - Nếu token vi phạm bất kỳ điều kiện nào trong 10 validation checks (malformed, hết hạn `exp`, bị thu hồi theo `min_valid_auth_time`, sai `iss`/`aud`/`kid`/`alg`, thiếu/sai `email` hoặc `email_verified !== true`, sai `sign_in_provider`) → ném `InvalidTokenError` (hoặc lớp con `StaleAuthTimeError`) → Worker trả ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`, `Cache-Control: no-store`).
+    - Nếu gặp lỗi hạ tầng hoặc lỗi dịch vụ Firebase/JWKS (mạng/DNS/timeout tới Google JWKS endpoint, HTTP `5xx`, JWKS payload lỗi, thiếu cấu hình `env.FIREBASE_PROJECT_ID`, lỗi D1) → ném `TokenVerifierInfrastructureError` (hoặc lỗi hệ thống) → Worker trả `500 Internal Server Error` (`Cache-Control: no-store`).
     - Tuyệt đối không đưa bearer token, biến môi trường/secret hay thông điệp lỗi nội bộ vào HTTP response.
 
 ### 2.4. Giới hạn của Firebase ID Token & Cơ chế Khóa Tài khoản / Thu hồi Quyền Tức thời
-- **Bản chất giới hạn của Firebase ID Token:**
+- **Bản chất giới hạn của Firebase ID Token (Stateless JWT vs Server-Side Revocation):**
   - Firebase ID Token là một **stateless JWT có vòng đời 1 giờ (3.600 giây)**.
-  - Khi một token đã được phát hành xuống trình duyệt, chữ ký mật mã của nó vẫn hợp lệ cho tới thời điểm `exp`. Trên gói Spark (khi không gọi Firebase Admin Revocation API qua mạng trên mỗi request), bản thân việc kiểm tra chữ ký JWT qua JWKS **không tự biết** tài khoản đó vừa bị giảng viên khóa hay vừa bị xóa khỏi lớp cách đây 5 giây.
-- **Cơ chế Khóa Tài khoản Tức thời của TdyQuiz (Real-time D1 Authorization Check):**
-  - TdyQuiz chỉ sử dụng Firebase ID Token để trả lời câu hỏi **Authentication** (*"Người dùng này sở hữu `firebase_uid` và `email` Google đã xác minh nào?"*), hoàn toàn **không lưu `role` hay `account_status` vào trong JWT claims**.
-  - Ở bước **Authorization** trên mỗi request `/api/*`, Worker luôn thực hiện truy vấn nhẹ theo khóa chính/unique index vào bảng `app_users` (và `class_memberships` khi truy cập học phần):
-    - Nếu `app_users.account_status === 'blocked'` (hoặc `'pending'`), middleware lập tức trả về `403 Forbidden` kèm mã lỗi `ACCOUNT_BLOCKED` để giao diện chuyển ngay người dùng về trang `/pending` — **có hiệu lực tức thời (0 giây độ trễ)** mà không cần chờ ID Token hết hạn 1 giờ.
-    - Nếu cần buộc đăng xuất toàn bộ phiên cũ sau một sự cố bảo mật, bảng `app_users` hỗ trợ thêm cột tùy chọn `min_valid_auth_time INTEGER`: nếu `payload.auth_time < app_users.min_valid_auth_time`, Worker từ chối token cũ với `401 Unauthorized` và yêu cầu đăng nhập lại.
+  - Việc xác minh chữ ký RS256 bằng Google Public JWKS **không tự động chứng minh token chưa bị thu hồi trên máy chủ Firebase Auth** (trong Firebase Admin SDK, `verifyIdToken(token, true)` với `checkRevoked: true` đòi hỏi thêm một lời gọi mạng tới Firebase Auth backend và tra cứu `tokensValidAfterTime`). Hệ thống **không tuyên bố** đã kiểm tra trạng thái revocation trực tiếp từ máy chủ Firebase Auth trên mỗi request.
+- **Cơ chế Khóa Tài khoản & Vô hiệu hóa Phiên Cũ của TdyQuiz trên Cloudflare D1 (`worker/auth/d1AccountStateReader.ts`):**
+  - TdyQuiz chỉ sử dụng Firebase ID Token để xác thực danh tính (`firebase_uid`, `normalized_email`, `email_verified === true`, `auth_time`), hoàn toàn **không lưu `role` hay `account_status` vào trong JWT claims**.
+  - Trên mỗi request, `D1AccountStateReader` tra cứu trực tiếp bảng `user_identities` và `app_users` trên D1:
+    1. **Cắt quyền theo thời điểm đăng nhập (`app_users.min_valid_auth_time`):** Nếu `app_users.min_valid_auth_time` khác `NULL`, mọi token có `payload.auth_time < app_users.min_valid_auth_time` bị ném `StaleAuthTimeError` (lớp con của `InvalidTokenError`, `reason = 'revoked'`) và trả về ngay `401 Unauthorized` (`WWW-Authenticate: Bearer`). So sánh luôn dùng `auth_time` (thời điểm người dùng xác thực thực sự), không dùng nhầm `iat`.
+    2. **Khóa tài khoản tức thời (`app_users.account_status === 'blocked'`):** Trạng thái `blocked` hoặc `pending` được trả về trực tiếp từ D1 với độ trễ **0 giây** mà không cần chờ ID Token hết hạn 1 giờ.
 
 ### 2.5. Cơ chế Khởi tạo Owner Một lần Duy nhất (`One-Time Secure Owner Bootstrap` — Đã Xử lý Triệt để Race Condition trong Phase B.0.2)
 
@@ -306,9 +310,9 @@ RETURNING id, action, created_at;
    - Nếu cả 3 mảng `results` đều có độ dài `0` (`length === 0`), nghĩa là hệ thống đã được bootstrap từ trước (hoặc tài khoản không đủ điều kiện) và batch vừa chạy là một **no-op an toàn**; Worker chỉ cần đọc bản ghi `app_users` hiện tại để trả về thông tin phiên đăng nhập thực tế.
    - Nếu xảy ra bất kỳ trạng thái lệch nào (không thể xảy ra theo đặc tả SQLite nhờ điều kiện dây chuyền và trigger, nhưng vẫn kiểm tra phòng thủ ở tầng ứng dụng: ví dụ `updateRes.results.length !== markerRes.results.length`), Worker lập tức ghi log cảnh báo nghiêm trọng và trả lỗi `500 Internal Server Error`.
 
-#### 2.5.6. Phân tích Thiết kế Logic trên 5 Kịch bản Biên & Đồng thời (Logical Design Analysis — Sẽ Kiểm thử Tích hợp Thực tế ở Phase B.1)
+#### 2.5.6. Phân tích Thiết kế Logic & Kết quả Kiểm thử Tích hợp D1 Local (Verified on Local D1 in Phase B.1 / Slice 1A)
 
-> **Lưu ý trung thực kỹ thuật:** Bảng dưới đây là **kết quả phân tích và kiểm chứng thiết kế logic** dựa trên ngữ nghĩa SQLite/D1 chính thức trong giai đoạn tài liệu Phase B.0.2. Hệ thống **chưa chạy kiểm thử tích hợp hoặc kiểm thử concurrency trên instance Cloudflare D1 thực tế** ở giai đoạn này; toàn bộ 5 kịch bản dưới đây là các bài kiểm thử tích hợp bắt buộc (`PENDING — Mandatory in Phase B.1 Slice 1`).
+> **Cập nhật trạng thái thực nghiệm (Slice 1A):** Toàn bộ 5 kịch bản biên & đồng thời dưới đây (cùng kịch bản thứ 6 kiểm tra trực tiếp 5 SQLite triggers bảo vệ `system_settings` và `audit_logs`) **đã được triển khai trong `migrations/0001_auth_core.sql` + `worker/auth/ownerBootstrap.ts` và vượt qua kiểm thử tích hợp trên engine Cloudflare D1 local (`tests/unit/d1AuthIntegration.test.ts`)**. Việc chạy trên Cloudflare D1 remote Production vẫn ở trạng thái `PENDING` cho tới khi người dùng phê duyệt `ADR-001` / `DEC-01` và cung cấp `FIREBASE_PROJECT_ID`, `INITIAL_OWNER_EMAIL`.
 
 | Kịch bản | Trạng thái đầu vào | Diễn biến thực thi theo thiết kế trong D1 Transaction (`db.batch`) | Kết quả kỳ vọng (Sẽ kiểm thử tích hợp ở Phase B.1) |
 |---|---|---|---|

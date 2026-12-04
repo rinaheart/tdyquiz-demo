@@ -101,6 +101,18 @@ export class InvalidTokenError extends Error {
 }
 
 /**
+ * Thrown when a verified token's `auth_time` is older than the user's
+ * `app_users.min_valid_auth_time` revocation threshold in D1.
+ * Maps to HTTP 401 Unauthorized.
+ */
+export class StaleAuthTimeError extends InvalidTokenError {
+  constructor(message = 'Token auth_time predates min_valid_auth_time') {
+    super(message, 'revoked');
+    this.name = 'StaleAuthTimeError';
+  }
+}
+
+/**
  * Thrown when token verification cannot complete due to Firebase/JWKS network
  * failures, outages, or Worker configuration errors. Always maps to HTTP 500
  * without exposing internal details.
@@ -289,7 +301,10 @@ export function createAuthSessionHandler(deps: AuthSessionDependencies) {
     let accountState: AccountStateRecord;
     try {
       accountState = await deps.accountStateReader.findByIdentity(normalizedIdentity);
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidTokenError) {
+        return unauthorizedResponse();
+      }
       return internalErrorResponse();
     }
 

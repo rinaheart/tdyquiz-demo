@@ -1,15 +1,79 @@
+import { createD1AccountStateReader } from './auth/d1AccountStateReader';
+import type { D1DatabaseLike } from './auth/d1Types';
+import { createFirebaseTokenVerifier } from './auth/firebaseTokenVerifier';
+import {
+  createAuthSessionHandler,
+  TokenVerifierInfrastructureError,
+  type AuthSessionDependencies,
+  type TokenVerifier,
+} from './authSession';
+
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
 export interface WorkerEnv {
   ASSETS?: AssetsBinding;
+  DB?: D1DatabaseLike;
+  FIREBASE_PROJECT_ID?: string;
+  INITIAL_OWNER_EMAIL?: string;
 }
 
 const JSON_HEADERS: Record<string, string> = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
 };
+
+// Isolate-scoped verifier cache keyed by trimmed FIREBASE_PROJECT_ID so JWKS
+// public keys are reused across requests within the same Cloudflare Worker isolate.
+const isolateVerifierCache = new Map<string, TokenVerifier>();
+
+function getOrCreateIsolateTokenVerifier(projectId: string | undefined): TokenVerifier {
+  const trimmed = typeof projectId === 'string' ? projectId.trim() : '';
+  if (trimmed.length === 0 || /[\s/]/.test(trimmed)) {
+    return {
+      async verifyIdToken() {
+        console.error('[worker] AUTH_CONFIG_MISSING_FIREBASE_PROJECT_ID');
+        throw new TokenVerifierInfrastructureError('Missing valid runtime auth configuration');
+      },
+    };
+  }
+
+  let verifier = isolateVerifierCache.get(trimmed);
+  if (!verifier) {
+    verifier = createFirebaseTokenVerifier({
+      firebaseProjectId: trimmed,
+    });
+    isolateVerifierCache.set(trimmed, verifier);
+  }
+  return verifier;
+}
+
+function buildRuntimeAuthSessionHandler(
+  env?: WorkerEnv,
+  depsOverride?: Partial<AuthSessionDependencies>,
+) {
+  const tokenVerifier: TokenVerifier =
+    depsOverride?.tokenVerifier ?? getOrCreateIsolateTokenVerifier(env?.FIREBASE_PROJECT_ID);
+
+  const accountStateReader =
+    depsOverride?.accountStateReader ??
+    (env?.DB
+      ? createD1AccountStateReader(env.DB, {
+          initialOwnerEmail: env.INITIAL_OWNER_EMAIL,
+        })
+      : {
+          async findByIdentity() {
+            console.error('[worker] AUTH_CONFIG_MISSING_D1_BINDING');
+            throw new Error('D1 binding is not configured');
+          },
+        });
+
+  return createAuthSessionHandler({
+    tokenVerifier,
+    accountStateReader,
+  });
+}
 
 function jsonResponse(
   body: unknown,
@@ -29,7 +93,11 @@ export function isApiPath(pathname: string): boolean {
   return pathname === '/api' || pathname.startsWith('/api/');
 }
 
-export async function handleApiRequest(request: Request): Promise<Response> {
+export async function handleApiRequest(
+  request: Request,
+  env?: WorkerEnv,
+  authDepsOverride?: Partial<AuthSessionDependencies>,
+): Promise<Response> {
   const { pathname } = new URL(request.url);
 
   if (pathname === '/api/health') {
@@ -48,6 +116,11 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     });
   }
 
+  if (pathname === '/api/auth/session') {
+    const handleAuthSession = buildRuntimeAuthSessionHandler(env, authDepsOverride);
+    return handleAuthSession(request);
+  }
+
   return jsonResponse({ error: 'Not Found' }, 404);
 }
 
@@ -56,7 +129,7 @@ const worker = {
     const { pathname } = new URL(request.url);
 
     if (isApiPath(pathname)) {
-      return handleApiRequest(request);
+      return handleApiRequest(request, env);
     }
 
     if (env.ASSETS) {

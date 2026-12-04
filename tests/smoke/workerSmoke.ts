@@ -199,6 +199,39 @@ async function run(): Promise<void> {
     assert.match(headHealthContentType, /^application\/json\b/i);
     assert.equal(headHealthBodyText, '', 'Expected empty body for HEAD /api/health');
 
+    // 2b. GET & POST /api/auth/session contract checks on live local Worker runtime
+    const authSessionUnauthRes = await fetchWithTimeout(`${baseUrl}/api/auth/session`, {
+      method: 'GET',
+    });
+    const authSessionUnauthCt = authSessionUnauthRes.headers.get('content-type') ?? '';
+    const authSessionUnauthCc = authSessionUnauthRes.headers.get('cache-control') ?? '';
+    const authSessionUnauthWww = authSessionUnauthRes.headers.get('www-authenticate') ?? '';
+    const authSessionUnauthBody = await authSessionUnauthRes.text();
+    assert.equal(
+      authSessionUnauthRes.status,
+      401,
+      `Expected 401 for unauthenticated GET /api/auth/session, got ${authSessionUnauthRes.status}`,
+    );
+    assert.match(authSessionUnauthCt, /^application\/json\b/i);
+    assert.equal(authSessionUnauthCc, 'no-store');
+    assert.equal(authSessionUnauthWww, 'Bearer');
+    assert.deepEqual(JSON.parse(authSessionUnauthBody), { error: 'Unauthorized' });
+
+    const authSessionPostRes = await fetchWithTimeout(`${baseUrl}/api/auth/session`, {
+      method: 'POST',
+    });
+    const authSessionPostAllow = authSessionPostRes.headers.get('allow') ?? '';
+    const authSessionPostCc = authSessionPostRes.headers.get('cache-control') ?? '';
+    const authSessionPostBody = await authSessionPostRes.text();
+    assert.equal(
+      authSessionPostRes.status,
+      405,
+      `Expected 405 for POST /api/auth/session, got ${authSessionPostRes.status}`,
+    );
+    assert.equal(authSessionPostAllow, 'GET');
+    assert.equal(authSessionPostCc, 'no-store');
+    assert.deepEqual(JSON.parse(authSessionPostBody), { error: 'Method Not Allowed' });
+
     // 3. Navigate-mode API 404 JSON checks (Sec-Fetch-Mode: navigate must NOT return SPA HTML)
     const navigateHeaders: Record<string, string> = {
       'Sec-Fetch-Mode': 'navigate',
@@ -277,6 +310,19 @@ async function run(): Promise<void> {
               status: headHealthRes.status,
               contentType: headHealthContentType,
               bodyLength: headHealthBodyText.length,
+            },
+            authSessionUnauthenticatedGet: {
+              status: authSessionUnauthRes.status,
+              contentType: authSessionUnauthCt,
+              cacheControl: authSessionUnauthCc,
+              wwwAuthenticate: authSessionUnauthWww,
+              body: authSessionUnauthBody,
+            },
+            authSessionPost: {
+              status: authSessionPostRes.status,
+              allow: authSessionPostAllow,
+              cacheControl: authSessionPostCc,
+              body: authSessionPostBody,
             },
             unknownApiNavigate: unknownApiResults,
             login: { status: loginRes.status, contentType: loginContentType },

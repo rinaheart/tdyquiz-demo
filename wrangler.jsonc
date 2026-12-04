@@ -8,5 +8,15 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/api"]
-  }
+  },
+  // Local/test D1 binding configuration only.
+  // database_id below is an all-zero local placeholder (NOT a remote Cloudflare D1 database ID).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tdyquiz-local-dev",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ]
 }

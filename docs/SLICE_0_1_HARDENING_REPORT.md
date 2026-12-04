@@ -1,8 +1,9 @@
 # Báo cáo Hardening Slice 0 & Chuẩn hóa Contract Slice 1 (`SLICE_0_1_HARDENING_REPORT`)
 
 **Dự án:** TdyQuiz (`quiz.tdy.io.vn`)  
-**Ngày báo cáo:** `2026-12-04`  
-**Trạng thái Checkpoint:** Hoàn tất vòng Hardening Slice 0 & Contract Auth Session Slice 1 (chưa đăng ký `/api/auth/session` vào `worker/index.ts`, chưa chuyển sang Slice 1 integration hay Slice 2).
+**Ngày lập báo cáo IDE ban đầu:** `2026-12-04` (trước khi push commit `09c8252b10cfd8b83dd70a44b93a5483eff8dba9`)  
+**Cập nhật hậu kiểm sau khi push & chạy CI:** Commit `09c8252b10cfd8b83dd70a44b93a5483eff8dba9` đã được push lên `main` và hoàn tất **GitHub Actions Run #8** (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47327799211`) với kết quả **PASS** trên cả `ubuntu-latest` và `windows-latest`.  
+**Trạng thái Checkpoint:** Hoàn tất vòng Hardening Slice 0 & Contract Auth Session Slice 1 (đã nghiệm thu CI đa nền tảng ở Run #8 trước khi bước sang Slice 1A).
 
 ---
 
@@ -76,11 +77,14 @@
 
 ## 5. Cross-Platform Test Results
 
-- **Môi trường đã thực thi thực tế trong phiên này:** **Linux (`ubuntu`/container sandbox hiện tại)** — **ĐÃ CHẠY & PASS**.
-- **Môi trường Windows (`windows-latest`):** **CHƯA CHẠY THỰC TẾ** (chỉ kiểm chứng bằng unit tests giả lập trên Linux và cấu hình `.github/workflows/ci.yml` để runner `windows-latest` thực thi khi push). Không ghi PASS cho chạy thật trên Windows native trước khi GitHub Actions hoàn tất.
-- **Đánh giá tương thích Wrangler/Miniflare trên Windows:**
-  - `wrangler@4.171.0` kéo `miniflare@5.20261201.0-beta` và `workerd@1.20261201.1`, trong đó `workerd` có gói optional `@cloudflare/workerd-windows-64`.
-  - GitHub Actions `windows-latest` có sẵn Microsoft Visual C++ Redistributable nên `workerd.exe` có khả năng chạy được, tuy nhiên cần lưu ý trên Windows sạch bên ngoài CI có thể cần VC++ Redistributable và đường dẫn file lock khác POSIX. Vì vậy workflow giữ `fail-fast: false` cho matrix `[ubuntu-latest, windows-latest]` để kiểm chứng độc lập hai nền tảng mà không che khuất kết quả của nhau.
+- **Phân biệt rõ tiến trình thời gian (Chronological Audit Trail):**
+  1. **Tại thời điểm lập báo cáo IDE ban đầu (trước khi push):** Bộ kiểm thử (`lint`, `test` 37/37, `build`, `smoke:worker`) chỉ mới được thực thi trực tiếp trên môi trường Linux sandbox; tại thời điểm đó Windows native smoke test chưa được chạy trong sandbox.
+  2. **Tại thời điểm push commit:** Người dùng review và push commit `09c8252b10cfd8b83dd70a44b93a5483eff8dba9` lên nhánh `main` của repository `https://github.com/rinaheart/tdyquiz-demo`.
+  3. **Tại thời điểm GitHub Actions Run #8 hoàn tất (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47327799211`):** Cả hai runner trong matrix đều đã thực thi thực tế và đạt **PASS 100%**:
+     - **`ubuntu-latest`:** **PASS** (`TypeScript check`: PASS, `Run unit tests`: **37/37 PASS**, `Production build`: PASS, `Worker local smoke test`: PASS kèm xác minh POSIX process-group cleanup).
+     - **`windows-latest`:** **PASS** (`TypeScript check`: PASS, `Run unit tests`: **37/37 PASS**, `Production build`: PASS, `Worker local smoke test`: PASS kèm xác minh khởi chạy `wrangler.cmd` qua `cmd.exe /d /s /c` và dọn dẹp cây tiến trình Windows bằng `taskkill.exe /PID <pid> /T /F`).
+- **Đánh giá tương thích Wrangler/Miniflare trên Windows (đã được xác nhận thực nghiệm ở Run #8):**
+  - `wrangler@4.171.0` (`miniflare@5.20261201.0-beta` + `workerd@1.20261201.1` / `@cloudflare/workerd-windows-64`) vận hành ổn định trên `windows-latest`, phục vụ đúng cả `/api/health`, `/api/*` 404 JSON ở chế độ `Sec-Fetch-Mode: navigate`, SPA fallback `/login` và tài nguyên tĩnh JS/CSS, đồng thời thu hồi sạch tiến trình sau khi kết thúc smoke test.
 
 ---
 
@@ -139,14 +143,15 @@
   - Cleanup assertion: `{ "stopped": true, "verified": true, "strategy": "posix-process-group", "exitCode": 143, "signalCode": null }`
 - Kiểm tra tiến trình tồn dư sau smoke test bằng `pgrep -af "[w]rangler|[w]orkerd"`: `NO_LEFTOVER_WORKER_PROCESSES`.
 
-### Chưa chạy thực tế (không ghi PASS):
-- **GitHub Actions CI (`ubuntu-latest` & `windows-latest`):** Workflow `.github/workflows/ci.yml` đã cập nhật cục bộ nhưng **chưa push và chưa chạy trên GitHub Actions runner**.
-- **Native Windows smoke test & Windows `taskkill /T /F` trên `workerd.exe` thật:** **CHƯA CHẠY** trong môi trường Linux hiện tại (cần runner `windows-latest` để kiểm chứng thực tế).
+### 9.2. Kết quả trên GitHub Actions sau khi push commit `09c8252b10cfd8b83dd70a44b93a5483eff8dba9` (Run #8):
+- **Tham chiếu:** `https://github.com/rinaheart/tdyquiz-demo/actions/runs/47327799211`
+- **`ubuntu-latest`:** **PASS** (TypeScript check PASS · Unit tests **37/37 PASS** · Production build PASS · Worker local smoke test PASS).
+- **`windows-latest`:** **PASS** (TypeScript check PASS · Unit tests **37/37 PASS** · Production build PASS · Worker local smoke test PASS).
 
 ---
 
-## 10. Remaining PENDING Items
+## 10. Remaining PENDING Items (Tại thời điểm kết thúc Checkpoint Slice 0/1 Hardening trước Slice 1A)
 
-- Chạy thực tế `.github/workflows/ci.yml` sau khi push để nghiệm thu cả hai nhánh matrix **`ubuntu-latest`** và **`windows-latest`** (đặc biệt xác nhận spawn `wrangler.cmd` qua `cmd.exe` và cleanup `taskkill /PID /T /F` trên `windows-latest`).
-- Phê duyệt `ADR-001-PRODUCTION-STACK` (hiện vẫn là `Proposed`) và cấu hình `FIREBASE_PROJECT_ID` / `INITIAL_OWNER_EMAIL` khi sẵn sàng mở Slice 1 integration.
-- Các hạng mục D1 thực tế còn `PENDING` theo `PRODUCTION_ROADMAP.md`: tích hợp JWKS `TokenVerifier` thật, `AccountStateReader` trên D1, race-free One-Time Owner Bootstrap (5 integration tests), append-only `audit_logs` triggers, nối route `/api/auth/session` vào `worker/index.ts`, Load Test (50/100/150 CCU) và Backup/Restore Drill.
+- *(Đã hoàn tất ở Run #8)* Nghiệm thu `.github/workflows/ci.yml` trên cả hai nhánh matrix **`ubuntu-latest`** và **`windows-latest`** tại commit `09c8252b10cfd8b83dd70a44b93a5483eff8dba9`.
+- Phê duyệt `ADR-001-PRODUCTION-STACK` (vẫn giữ trạng thái `Proposed`) và cung cấp cấu hình thực tế `FIREBASE_PROJECT_ID` / `INITIAL_OWNER_EMAIL` khi triển khai môi trường thực.
+- Các hạng mục sẽ được giải quyết tiếp trong **Phase B.1 / Slice 1A** và các slice sau: triển khai `firebaseTokenVerifier` dùng `jose`, migration D1 `0001_auth_core.sql` (4 bảng core + triggers), `d1AccountStateReader`, `ownerBootstrap` kèm kiểm thử tích hợp trên D1 local, và đăng ký route `GET /api/auth/session` vào `worker/index.ts`. Các bài Load Test (50/100/150 CCU) và Backup/Restore Drill tiếp tục ở trạng thái `PENDING`.

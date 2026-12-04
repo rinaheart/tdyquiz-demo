@@ -11,6 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/unit/*.test.ts",
+    "d1:migrate:local": "wrangler d1 migrations apply tdyquiz-local-dev --local",
     "smoke:worker": "tsx tests/smoke/workerSmoke.ts"
   },
   "dependencies": {
@@ -19,6 +20,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "jose": "^6.2.19",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",

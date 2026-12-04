@@ -1,0 +1,6 @@
+# Cloudflare Worker Local Development Variables (Example)
+# Copy this file to `.dev.vars` for local Worker testing.
+# NEVER commit `.dev.vars` or real production credentials to Git.
+
+FIREBASE_PROJECT_ID=your-firebase-project-id
+INITIAL_OWNER_EMAIL=owner@example.test

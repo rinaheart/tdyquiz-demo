@@ -1,9 +1,9 @@
 # Đề xuất Mô hình Dữ liệu Quan hệ & Chiến lược Sao lưu Production (`DATA_MODEL_PROPOSAL`)
 
-**Dự án:** TdyQuiz — Phase B.0.2 Logical Database Schema & Backup Strategy  
+**Dự án:** TdyQuiz — Phase B.0.2 / B.1 Slice 1A Logical Database Schema & Backup Strategy  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Phạm vi:** Thiết kế ở mức **Logical Relational Schema** (tương thích hoàn toàn với cả Cloudflare D1 / SQLite và PostgreSQL; **chưa viết file SQL migration** trong Phase B.0.2).
+**Phạm vi & Tiến độ Migration:** Thiết kế tổng thể **20 bảng** (**19 bảng nghiệp vụ + 1 bảng hệ thống `system_settings`**). Trong **Phase B.1 / Slice 1A**, migration đầu tiên `migrations/0001_auth_core.sql` đã triển khai **4 bảng cốt lõi của Authentication Foundation** (`system_settings`, `app_users`, `user_identities`, `audit_logs`) cùng **5 SQLite triggers** trên D1 local; **16 bảng nghiệp vụ còn lại** sẽ được bổ sung ở các Slice tiếp theo (Slices 2 → 9).
 
 ---
 

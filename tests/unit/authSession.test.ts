@@ -577,3 +577,39 @@ test('Non-GET methods (including HEAD and POST) return 405 JSON with Allow: GET 
     assert.deepEqual(await res.json(), { error: 'Method Not Allowed' });
   }
 });
+
+test('StaleAuthTimeError from AccountStateReader (auth_time < min_valid_auth_time) returns 401 Unauthorized instead of 500', async () => {
+  const { StaleAuthTimeError } = await import('../../worker/authSession');
+  const handler = createAuthSessionHandler({
+    tokenVerifier: {
+      async verifyIdToken() {
+        return {
+          uid: 'uid-sv01',
+          email: 'sv01@example.test',
+          emailVerified: true,
+          authTime: 1_700_000_000,
+        };
+      },
+    },
+    accountStateReader: {
+      async findByIdentity() {
+        throw new StaleAuthTimeError('Token auth_time is older than min_valid_auth_time');
+      },
+    },
+  });
+
+  const res = await handler(
+    new Request('http://localhost:8787/api/auth/session', {
+      method: 'GET',
+      headers: { authorization: 'Bearer stale.firebase.jwt' },
+    }),
+  );
+
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('www-authenticate'), 'Bearer');
+  const text = await res.text();
+  assert.equal(text.includes('min_valid_auth_time'), false);
+  assert.deepEqual(JSON.parse(text), { error: 'Unauthorized' });
+});
+

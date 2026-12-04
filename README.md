@@ -32,8 +32,11 @@ bun run dev
 # Kiểm tra TypeScript (strict)
 bun run lint
 
-# Chạy toàn bộ unit & service tests
+# Chạy toàn bộ unit, service & local D1 integration tests
 bun run test
+
+# Áp dụng migration 0001_auth_core.sql lên Cloudflare D1 local
+bun run d1:migrate:local
 
 # Build bản production
 bun run build
@@ -45,26 +48,30 @@ bun run dev:worker
 bun run smoke:worker
 ```
 
-> **Cảnh báo (Slice 0 — Demo Mode):** Khi chạy Worker local (`http://localhost:8787`), ứng dụng vẫn đang phục vụ **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 0 chưa kết nối Firebase Auth, Cloudflare D1, JWT verification hay Production Mode.
+> **Cảnh báo (Slice 0 & Slice 1A — Frontend vẫn ở Demo Mode):** Khi chạy frontend hoặc Worker local (`http://localhost:8787`), giao diện React SPA vẫn đang chạy **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 1A đã hoàn thiện **Backend Authentication Foundation** (`worker/auth/firebaseTokenVerifier.ts`, `migrations/0001_auth_core.sql`, `worker/auth/d1AccountStateReader.ts`, `worker/auth/ownerBootstrap.ts` và route `GET /api/auth/session`), nhưng chưa chuyển frontend sang Production Mode và chưa kết nối Firebase project hay Cloudflare D1 từ xa.
 
-### Kiểm chứng Worker Local & Static Assets (Slice 0)
+### Kiểm chứng Worker Local, Static Assets & Auth Session Route (Slice 0 + Slice 1A)
 
-Sau khi chạy `bun run build` và mở `bun run dev:worker` ở một terminal (mặc định tại `http://localhost:8787`), bạn có thể kiểm tra trực tiếp 3 hành vi routing hoặc chạy `bun run smoke:worker` (tự khởi tạo và dọn dẹp tiến trình `wrangler dev`):
+Sau khi chạy `bun run build`, `bun run d1:migrate:local` và mở `bun run dev:worker` ở một terminal (mặc định tại `http://localhost:8787`, có thể cấu hình biến môi trường local qua `.dev.vars` sao chép từ `.dev.vars.example`), bạn có thể kiểm tra trực tiếp các hành vi routing hoặc chạy `bun run smoke:worker` (tự khởi tạo và xác minh dọn dẹp tiến trình `wrangler dev`):
 
-1. **`GET /api/health`** → HTTP `200`, `Content-Type: application/json`, body `{"ok":true}`:
+1. **`GET /api/health` & `HEAD /api/health`** → HTTP `200`, `Content-Type: application/json; charset=utf-8`, body `{"ok":true}` (hoặc rỗng với `HEAD`):
    ```bash
    curl -i http://localhost:8787/api/health
    ```
-2. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json` (`{"error":"Not Found"}`), không trả `index.html`:
+2. **`GET /api/auth/session`** → Chỉ chấp nhận HTTP `GET` (`POST`/`HEAD`/`OPTIONS` trả `405` kèm `Allow: GET`); thiếu hoặc sai Bearer token trả `401 Unauthorized` kèm `WWW-Authenticate: Bearer` và `Cache-Control: no-store`:
+   ```bash
+   curl -i http://localhost:8787/api/auth/session
+   ```
+3. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json; charset=utf-8` (`{"error":"Not Found"}`), không bao giờ trả `index.html` kể cả ở chế độ `Sec-Fetch-Mode: navigate`:
    ```bash
    curl -i http://localhost:8787/api/unknown-route
    ```
-3. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
+4. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
    ```bash
    curl -i http://localhost:8787/login
    ```
 
-Workflow CI tối giản tại `.github/workflows/ci.yml` tự động chạy `bun run lint`, `bun run test`, và `bun run build` cho mọi `push` và `pull_request` vào nhánh `main`.
+Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run d1:migrate:local`, `bun run test`, `bun run build`, và `bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 
@@ -121,3 +128,8 @@ Chức năng này khôi phục toàn bộ Accept List, danh sách yêu cầu, c�
 - [`docs/ARCHITECTURE_DECISION_RECORD.md`](docs/ARCHITECTURE_DECISION_RECORD.md) — Hồ sơ quyết định kiến trúc (`ADR-001`) đã chuẩn hóa và trả lời trực tiếp 7 câu hỏi quyết định.
 - [`docs/PRODUCTION_ROADMAP.md`](docs/PRODUCTION_ROADMAP.md) — Chiến lược chuyển đổi bảo toàn Demo Mode, lộ trình 10 Vertical Slices và **Kế hoạch Kiểm thử Hiệu năng (50 / 100 / 150 concurrent users — trạng thái `PENDING`)**.
 - [`docs/FREE_TIER_OPTIONS.md`](docs/FREE_TIER_OPTIONS.md) — Nghiên cứu hạn mức Free-tier từ nguồn chính thức (xác minh ngày `2026-12-04`) và bài toán tải cho quy mô ~300 sinh viên.
+
+### Tài liệu Triển khai & Kiểm thử Backend Foundation (Giai đoạn B.1 — Slice 0 & Slice 1A)
+- [`docs/SLICE_0_1_HARDENING_REPORT.md`](docs/SLICE_0_1_HARDENING_REPORT.md) — Báo cáo Hardening Slice 0 (Windows `cmd.exe` spawn, xác minh dọn dẹp tiến trình `taskkill` / POSIX process group, kết quả GitHub Actions Run #8 PASS trên cả Ubuntu & Windows) và chuẩn hóa contract Auth Session.
+- [`docs/SLICE_1A_AUTH_RUNTIME_REPORT.md`](docs/SLICE_1A_AUTH_RUNTIME_REPORT.md) — **Báo cáo triển khai & nghiệm thu Phase B.1 / Slice 1A** (Firebase ID Token Verifier dùng `jose`, JWKS cache & key rotation, migration D1 `0001_auth_core.sql` cho 4 bảng core + 5 triggers, `D1AccountStateReader`, `OwnerBootstrap` kèm bộ kiểm thử tích hợp trên D1 local).
+
