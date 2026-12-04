@@ -37,7 +37,32 @@ bun run test
 
 # Build bản production
 bun run build
+
+# Chạy Worker local phục vụ Static Assets (dist/) + Worker API (/api/*)
+bun run dev:worker
+
+# Chạy smoke test HTTP tự động trên Worker local (yêu cầu đã chạy bun run build)
+bun run smoke:worker
 ```
+
+> **Cảnh báo (Slice 0 — Demo Mode):** Khi chạy Worker local (`http://localhost:8787`), ứng dụng vẫn đang phục vụ **Demo Mode** (`MockAuthService`, `MockDataService`, `LocalStorage` và đăng nhập mock). Slice 0 chưa kết nối Firebase Auth, Cloudflare D1, JWT verification hay Production Mode.
+
+### Kiểm chứng Worker Local & Static Assets (Slice 0)
+
+Sau khi chạy `bun run build` và mở `bun run dev:worker` ở một terminal (mặc định tại `http://localhost:8787`), bạn có thể kiểm tra trực tiếp 3 hành vi routing hoặc chạy `bun run smoke:worker` (tự khởi tạo và dọn dẹp tiến trình `wrangler dev`):
+
+1. **`GET /api/health`** → HTTP `200`, `Content-Type: application/json`, body `{"ok":true}`:
+   ```bash
+   curl -i http://localhost:8787/api/health
+   ```
+2. **`GET /api/<unknown>`** → HTTP `404`, `Content-Type: application/json` (`{"error":"Not Found"}`), không trả `index.html`:
+   ```bash
+   curl -i http://localhost:8787/api/unknown-route
+   ```
+3. **Static Assets & SPA fallback (`/login` và JS/CSS trong `dist/`)** → `/login` trả HTTP `200` `text/html`, các tệp `/assets/*.js` và `/assets/*.css` trả HTTP `200` với đúng `Content-Type` (`text/javascript` / `text/css`):
+   ```bash
+   curl -i http://localhost:8787/login
+   ```
 
 Workflow CI tối giản tại `.github/workflows/ci.yml` tự động chạy `bun run lint`, `bun run test`, và `bun run build` cho mọi `push` và `pull_request` vào nhánh `main`.
 
