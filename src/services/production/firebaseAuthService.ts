@@ -11,7 +11,7 @@ import type {
   AuthSession,
 } from '../../types/domain';
 import type { IAuthService } from '../interfaces/authService';
-import { ApiClient } from './apiClient';
+import { ApiClient, ApiClientError } from './apiClient';
 import {
   createGoogleAuthProvider,
   getFirebaseAuth,
@@ -337,7 +337,25 @@ export class FirebaseAuthService implements IAuthService {
   }
 
   public async signInWithGoogle(): Promise<AuthSession> {
-    const fbUser = await this.adapter.signInWithGooglePopup();
+    let fbUser: FirebaseAuthUserLike;
+    try {
+      fbUser = await this.adapter.signInWithGooglePopup();
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        throw new Error(
+          'Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng cho phép popup cho trang này rồi thử lại.',
+        );
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.');
+      }
+      throw err;
+    }
+
     this.clearCachedSessionAndBumpGeneration();
     this.latestFbUser = fbUser;
     const session = await this.initializeFromCurrentUser(
@@ -359,13 +377,53 @@ export class FirebaseAuthService implements IAuthService {
       throw new Error('Vui lòng đăng nhập Google trước khi khởi tạo Owner.');
     }
 
-    await this.apiClient.post<{ ok: boolean; status: string }>(
-      '/api/auth/bootstrap-owner',
-      {
-        confirmBootstrap: true,
-        displayName: fbUser.displayName ?? undefined,
-      },
-    );
+    try {
+      await this.apiClient.post<{ ok: boolean; status: string }>(
+        '/api/auth/bootstrap-owner',
+        {
+          confirmBootstrap: true,
+          displayName: fbUser.displayName ?? undefined,
+        },
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        let bootstrapStatus = '';
+        try {
+          const parsed = JSON.parse(err.message) as { status?: string };
+          bootstrapStatus = parsed.status ?? '';
+        } catch {
+          bootstrapStatus = '';
+        }
+
+        switch (bootstrapStatus) {
+          case 'already_bootstrapped':
+            throw new Error(
+              'Hệ thống đã có tài khoản Owner trước đó. Vui lòng tải lại phiên làm việc.',
+            );
+          case 'email_mismatch':
+            throw new Error(
+              'Email tài khoản Google hiện tại không khớp với cấu hình INITIAL_OWNER_EMAIL.',
+            );
+          case 'account_blocked':
+            throw new Error(
+              'Tài khoản này đang ở trạng thái bị khóa nên không thể khởi tạo Owner.',
+            );
+          case 'identity_conflict':
+            throw new Error(
+              'Phát hiện xung đột định danh Firebase UID với hồ sơ Owner hiện có.',
+            );
+          case 'not_eligible':
+            throw new Error(
+              'Hệ thống chưa cấu hình hoặc tài khoản không đủ điều kiện khởi tạo Owner.',
+            );
+          default:
+            throw new Error(
+              'Không thể khởi tạo Owner do xung đột trạng thái hệ thống (409).',
+            );
+        }
+      }
+      throw err;
+    }
 
     this.clearCachedSessionAndBumpGeneration();
     this.latestFbUser = fbUser;

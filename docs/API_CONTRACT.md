@@ -1,8 +1,10 @@
 # HỢP ĐỒNG API HỆ THỐNG TDYQUIZ (CLOUDFLARE WORKER + D1)
 
-- **Phiên bản:** `1.1.2` (Production MVP — Slices 1A, 1B, 2–8 + Phase C.0 / C.0.1 / C.0.2 Hardening & Concurrency Fencing)
-- **Kiến trúc phục vụ:** Same-origin Cloudflare Worker (`/api/*`) kết hợp Static Assets (`ASSETS`).
+- **Phiên bản:** `1.2.0` (Go-Live Readiness Hardened — Phase C.0.2 + Go-Live Hardening)
+- **Kiến trúc phục vụ:** Same-origin Cloudflare Worker (`/api/*`) kết hợp Static Assets (`ASSETS` kèm `public/_headers`).
 - **Xác thực:** `Authorization: Bearer <FIREBASE_ID_TOKEN>` (RS256 JWT xác thực qua Google SecureToken JWKS).
+- **Bảo vệ Kích thước Payload (Streaming `413 PAYLOAD_TOO_LARGE`):** Mọi request ghi JSON chuẩn (bao gồm `POST /api/auth/bootstrap-owner`) bị giới hạn ở `128 KiB` (`131_072` bytes); riêng endpoint nhập câu hỏi (`/api/teacher/questions/import/*`) có giới hạn `512 KiB` (`524_288` bytes). Vượt ngưỡng trả `413` với mã `PAYLOAD_TOO_LARGE`.
+- **Rate Limiting (`[[ratelimits]]` — `429 RATE_LIMITED` + `Retry-After`):** Tích hợp 5 Cloudflare Rate Limiting bindings (`RL_AUTH`, `RL_ACCESS_REQUESTS`, `RL_TEACHER_ADMIN`, `RL_QUESTION_IMPORT`, `RL_ATTEMPTS`, chu kỳ `60s`) với fallback in-memory trên local/test.
 - **Bảo mật HTTP Headers trên mọi phản hồi `/api/*`:**
   - `Content-Type: application/json; charset=utf-8`
   - `Cache-Control: no-store`
@@ -39,7 +41,7 @@
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
 | --- | --- | --- | --- |
 | `GET`, `HEAD` | `/api/health` | Công khai | Kiểm tra tiến trình Worker (`200 OK`, `{"ok":true}`). |
-| `GET` | `/api/ready` | Công khai | Kiểm tra kết nối D1, đủ **22 bảng D1** (`0001` + `0002` + `0003` + `0004_question_import_chunk_idempotency.sql`), **7 triggers**, cột schema `0003`, bảng/cột schema `0004` (`schema0004`), `FIREBASE_PROJECT_ID` và trạng thái `ownerConfigured` (`ownerBootstrapped \|\| initialOwnerEmail`) bằng boolean (không làm lộ secret/email). Trả về `200` khi sẵn sàng, `503` khi thiếu. |
+| `GET` | `/api/ready` | Công khai | Kiểm tra kết nối D1, đủ **22 bảng D1** (`0001` + `0002` + `0003` + `0004`), **7 triggers**, cột schema `0003` & `0004`, `FIREBASE_PROJECT_ID` và `ownerConfigured`. Chỉ trả các trường tổng quan an toàn (`infrastructureReady`, `applicationSetup: { ownerConfigured, ownerBootstrapped }`, `presentTablesCount`, `presentTriggersCount`, `checks`) và **không** xuất `missingTables` / `missingTriggers` ra công khai. Trả về `200` khi sẵn sàng, `503` khi thiếu. |
 
 ### 2.2. Xác thực & Vòng đời Tài khoản (Slice 1A & Slice 1B)
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
@@ -60,8 +62,8 @@
 | `POST` | `/api/owner/teachers` | `owner` | Cấp quyền `teacher` hoặc thu hồi về `student` và gán phụ trách lớp. |
 | `GET` | `/api/allowlist` | `teacher` / `owner` | Danh sách Accept List sinh viên. |
 | `POST` | `/api/allowlist` | `teacher` / `owner` | Thêm một sinh viên vào Accept List (đồng thời đồng bộ `class_memberships` nếu tài khoản đã tồn tại). |
-| `POST` | `/api/allowlist/bulk` | `teacher` / `owner` | Thêm hàng loạt email sinh viên vào lớp học (Bulk Add). |
-| `PATCH` | `/api/allowlist/:id` | `teacher` / `owner` | Cập nhật trạng thái (`active`/`blocked`), lớp hoặc email; tự động đối soát/thu hồi `class_memberships` của email/lớp cũ (`membership_status = 'suspended'`), nâng `min_valid_auth_time` khi khóa và **không bao giờ tự mở khóa tài khoản có `block_scope = 'global'`**; `POST /api/owner/users/:userId/block-scope` quản lý khóa toàn cục bởi `owner`. |
+| `POST` | `/api/allowlist/bulk` | `teacher` / `owner` | Thêm hàng loạt email sinh viên vào lớp học (Bulk Add, tối đa `500` email mỗi request; vượt giới hạn trả `400 VALIDATION_ERROR`). |
+| `PATCH` | `/api/allowlist/:id` | `teacher` / `owner` | Cập nhật trạng thái (`active`/`blocked`), lớp hoặc email; tự động đối soát/thu hồi `class_memberships` của email/lớp cũ (`membership_status = 'suspended'`), nâng `min_valid_auth_time` khi khóa và **không bao giờ tự mở khóa tài khoản có `block_scope = 'global'`**; `POST /api/owner/users/:userId/block-scope` quản lý khóa toàn cục và `POST /api/owner/users/:userId/revoke-sessions` thu hồi phiên tức thời qua `min_valid_auth_time` bởi `owner`. |
 | `DELETE` | `/api/allowlist/:id` | `teacher` / `owner` | Xóa mục khỏi Accept List, chuyển `class_memberships` tương ứng sang `suspended` (bảo toàn lịch sử) và đồng bộ trạng thái tài khoản nếu không còn lớp hoạt động. |
 | `GET` | `/api/access-requests/me` | Đã đăng nhập | Xem yêu cầu truy cập gần nhất của chính người dùng đang đăng nhập. |
 | `POST` | `/api/access-requests` | Đã đăng nhập | Sinh viên gửi hoặc cập nhật yêu cầu xin vào lớp học (`status = 'pending'`). |

@@ -10,7 +10,7 @@ Tài liệu này quy định quy trình vận hành hàng ngày, sao lưu – ph
    - Kiểm tra Worker runtime phản hồi JSON `{"ok":true}` với mã `200`.
 2. **Database Readiness Probe (`GET /api/ready`):**
    - Kiểm tra kết nối tới Cloudflare D1 và xác nhận đủ **22 bảng** (`system_settings`, `app_users`, `user_identities`, `audit_logs`, `classes`, `email_allowlist`, `class_memberships`, `access_requests`, `courses`, `course_classes`, `chapters`, `lessons`, `topics`, `questions`, `question_options`, `exam_sessions`, `attempts`, `attempt_items`, `attempt_responses`, `attempt_results`, `question_import_jobs`, `question_import_job_chunks`), đủ **7 SQLite triggers**, cột schema `0003`, bảng/cột schema `0004` (`schema0004`), `FIREBASE_PROJECT_ID`, và `ownerConfigured`.
-   - Nếu trả về `503`, kiểm tra `missingTables`, `missingTriggers` hoặc các cờ boolean trong `checks`.
+   - Phản hồi `/api/ready` tách rõ `infrastructureReady` và `applicationSetup` (`ownerConfigured`, `ownerBootstrapped`), **không** xuất danh sách `missingTables`/`missingTriggers` ra public; nếu trả về `503`, đối chiếu `presentTablesCount`, `presentTriggersCount` và các cờ boolean trong `checks`.
 
 ---
 

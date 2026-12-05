@@ -271,10 +271,15 @@ async function run(): Promise<void> {
     const readyJson = JSON.parse(await readyRes.text()) as {
       expectedTablesCount?: number;
       presentTablesCount?: number;
-      missingTables?: string[];
+      missingTables?: unknown;
       expectedTriggersCount?: number;
       presentTriggersCount?: number;
-      missingTriggers?: string[];
+      missingTriggers?: unknown;
+      infrastructureReady?: boolean;
+      applicationSetup?: {
+        ownerConfigured?: boolean;
+        ownerBootstrapped?: boolean;
+      };
       checks?: Record<string, boolean>;
       ready?: boolean;
     };
@@ -286,6 +291,11 @@ async function run(): Promise<void> {
     assert.match(readyCt, /^application\/json\b/i);
     assert.equal(readyJson.expectedTablesCount, 22);
     assert.equal(readyJson.expectedTriggersCount, 7);
+    assert.equal(readyJson.missingTables, undefined);
+    assert.equal(readyJson.missingTriggers, undefined);
+    assert.equal(typeof readyJson.infrastructureReady, 'boolean');
+    assert.equal(typeof readyJson.applicationSetup?.ownerConfigured, 'boolean');
+    assert.equal(typeof readyJson.applicationSetup?.ownerBootstrapped, 'boolean');
     assert.equal(typeof readyJson.checks?.schema0003, 'boolean');
     assert.equal(typeof readyJson.checks?.schema0004, 'boolean');
     assert.equal(typeof readyJson.checks?.ownerConfigured, 'boolean');

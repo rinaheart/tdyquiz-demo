@@ -26,7 +26,9 @@ coverage/
 .wrangler/
 .mf/
 wrangler.production.jsonc
+wrangler.staging.jsonc
 backups/
+backups/*.sql
 *.dump.sql
 *.bak.sql
 *.sqlite
@@ -38,8 +40,10 @@ backups/
 .env
 .env.*
 !.env.example
+.env.staging-app.local
 .dev.vars
 .dev.vars.*
+.dev.vars.staging
 !.dev.vars.example
 .firebase/
 *firebase-adminsdk*.json
@@ -50,6 +54,7 @@ serviceAccountKey*.json
 # --- 5. AI Studio, Plans & Tài nguyên nháp cục bộ (không push GitHub) ---
 .aistudio/
 public/assets/aistudio/
+.playwright-cli/
 plans/
 .local/
 tmp/

@@ -33,14 +33,25 @@ jobs:
       - name: TypeScript check
         run: bun run lint
 
-      - name: Validate deployment config templates
-        run: bun run verify:config
+      - name: Validate deployment config templates (Production & Staging)
+        run: |
+          bun run verify:config
+          bun run verify:staging:config
+
+      - name: Dependency vulnerability audit (high+ advisory)
+        continue-on-error: true
+        run: bun audit --audit-level=high
 
       - name: Verify local D1 migrations (0001 + 0002 + 0003 + 0004)
         run: bun run d1:migrate:local
 
       - name: Run unit and local D1 integration tests
         run: bun run test
+
+      - name: Run local Miniflare concurrency smoke check
+        env:
+          LOAD_TEST_STUDENTS: "15"
+        run: bun run load:test:local
 
       - name: Verify local D1 backup and restore drill
         run: bun run restore:drill:local

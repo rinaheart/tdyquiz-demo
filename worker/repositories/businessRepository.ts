@@ -104,6 +104,8 @@ export const EXPECTED_SCHEMA_TRIGGERS: readonly string[] = [
 ];
 
 export const MAX_QUESTIONS_PER_COMMIT_REQUEST = 40;
+export const MAX_BULK_ALLOWLIST_EMAILS = 500;
+const CANONICAL_SBA_OPTION_IDS = new Set(['A', 'B', 'C', 'D']);
 
 export interface FrozenQuestionSnapshot {
   id: string;
@@ -416,11 +418,14 @@ export async function createClassRecord(
   if (!code || code.length < 2 || code.length > 32) {
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Mã lớp (code) phải từ 2 đến 32 ký tự.');
   }
-  if (!name || name.length < 2) {
-    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Tên lớp (name) không được để trống.');
+  if (!name || name.length < 2 || name.length > 120) {
+    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Tên lớp (name) phải từ 2 đến 120 ký tự.');
   }
-  if (!academicYear) {
-    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Năm học (academicYear) không được để trống.');
+  if (!academicYear || academicYear.length > 40) {
+    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Năm học (academicYear) không hợp lệ hoặc vượt quá 40 ký tự.');
+  }
+  if (description.length > 1000) {
+    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Mô tả lớp học vượt quá 1000 ký tự.');
   }
 
   const existingCode = await db
@@ -1110,6 +1115,7 @@ export async function setUserGlobalBlockStatus(
   }
 
   const nowIso = new Date().toISOString();
+  const nowSec = Math.floor(Date.now() / 1000);
   if (blocked) {
     await db.batch([
       db
@@ -1117,17 +1123,18 @@ export async function setUserGlobalBlockStatus(
           `UPDATE app_users
            SET account_status = 'blocked',
                block_scope = 'global',
+               min_valid_auth_time = MAX(COALESCE(min_valid_auth_time, 0), ?3),
                updated_at = ?2
            WHERE id = ?1`,
         )
-        .bind(targetUserId, nowIso),
+        .bind(targetUserId, nowIso, nowSec),
       buildAuditLogStatement(db, {
         actorUserId: principal.userId,
         actorEmail: principal.email,
         action: 'USER_GLOBALLY_BLOCKED',
         targetType: 'user',
         targetId: targetUserId,
-        metadata: { email: target.email, blockScope: 'global' },
+        metadata: { email: target.email, blockScope: 'global', minValidAuthTime: nowSec },
         createdAt: nowIso,
       }),
     ]);
@@ -1138,6 +1145,7 @@ export async function setUserGlobalBlockStatus(
           `UPDATE app_users
            SET account_status = 'active',
                block_scope = NULL,
+               min_valid_auth_time = NULL,
                updated_at = ?2
            WHERE id = ?1`,
         )
@@ -1153,6 +1161,78 @@ export async function setUserGlobalBlockStatus(
       }),
     ]);
   }
+}
+
+export async function revokeUserSessions(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+  targetUserId: string,
+): Promise<{ ok: true; userId: string; minValidAuthTime: number }> {
+  assertOwnerOnly(principal);
+  if (targetUserId === principal.userId) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Owner không thể tự thu hồi phiên làm việc hiện tại của chính mình từ màn hình này.',
+    );
+  }
+
+  const target = await db
+    .prepare(
+      `SELECT id, email, system_role, min_valid_auth_time
+       FROM app_users
+       WHERE id = ?1
+       LIMIT 1`,
+    )
+    .bind(targetUserId)
+    .first<{
+      id: string;
+      email: string;
+      system_role: UserRole;
+      min_valid_auth_time: number | null;
+    }>();
+
+  if (!target) {
+    throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy tài khoản người dùng.');
+  }
+  if (target.system_role === 'owner') {
+    throw new ApiHttpError(403, 'FORBIDDEN', 'Không thể thu hồi phiên của tài khoản Owner.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const minValidAuthTime = Math.max(
+    Math.floor(Date.now() / 1000) + 1,
+    (target.min_valid_auth_time ?? 0) + 1,
+  );
+
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE app_users
+         SET min_valid_auth_time = ?2,
+             updated_at = ?3
+         WHERE id = ?1`,
+      )
+      .bind(targetUserId, minValidAuthTime, nowIso),
+    buildAuditLogStatement(db, {
+      actorUserId: principal.userId,
+      actorEmail: principal.email,
+      action: 'USER_SESSIONS_REVOKED',
+      targetType: 'user',
+      targetId: targetUserId,
+      metadata: {
+        email: target.email,
+        minValidAuthTime,
+      },
+      createdAt: nowIso,
+    }),
+  ]);
+
+  return {
+    ok: true,
+    userId: targetUserId,
+    minValidAuthTime,
+  };
 }
 
 export async function addAllowlistEntryRecord(
@@ -1257,6 +1337,23 @@ export async function bulkAddAllowlistRecords(
   classId: string,
 ): Promise<BulkAddAllowlistResult> {
   await assertClassManagePermission(db, principal, classId);
+
+  if (!Array.isArray(rawEmails)) {
+    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Danh sách email phải là một mảng hợp lệ.');
+  }
+
+  const flattenedTokens = rawEmails
+    .flatMap((item) => String(item ?? '').split(/[\n\r,;]+/))
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (flattenedTokens.length > MAX_BULK_ALLOWLIST_EMAILS) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Mỗi lần thêm hàng loạt chỉ hỗ trợ tối đa ${MAX_BULK_ALLOWLIST_EMAILS} email.`,
+    );
+  }
 
   const existingRes = await db
     .prepare(`SELECT email FROM email_allowlist WHERE class_id = ?1`)
@@ -1599,11 +1696,25 @@ export async function createStudentAccessRequest(
   },
 ): Promise<AccessRequest> {
   const displayName = (input.displayName ?? '').trim();
-  if (displayName.length < 2) {
+  if (displayName.length < 2 || displayName.length > 120) {
     throw new ApiHttpError(
       400,
       'VALIDATION_ERROR',
-      'Vui lòng nhập họ và tên đầy đủ (tối thiểu 2 ký tự).',
+      'Họ và tên phải từ 2 đến 120 ký tự.',
+    );
+  }
+  if (input.studentCode && input.studentCode.trim().length > 32) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Mã sinh viên không được vượt quá 32 ký tự.',
+    );
+  }
+  if (input.note && input.note.trim().length > 1000) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Ghi chú không được vượt quá 1000 ký tự.',
     );
   }
 
@@ -3032,6 +3143,7 @@ function validateQuestionPayloadForPublishOrSave(input: {
   options: QuestionOption[];
   correctOptionId: string;
   explanation: string;
+  externalCode?: string;
 }): void {
   if (!input.topicId || !input.topicId.trim()) {
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Phải chọn chủ đề (topicId) cho câu hỏi.');
@@ -3047,8 +3159,13 @@ function validateQuestionPayloadForPublishOrSave(input: {
       'Độ khó của câu hỏi phải là easy, medium hoặc hard.',
     );
   }
-  if (!input.stem || !input.stem.trim()) {
-    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Nội dung câu hỏi (stem) không được để trống.');
+  const stem = (input.stem ?? '').trim();
+  if (!stem || stem.length > 4000) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Nội dung câu hỏi (stem) không được rỗng và không vượt quá 4000 ký tự.',
+    );
   }
   if (!Array.isArray(input.options) || input.options.length !== 4) {
     throw new ApiHttpError(
@@ -3060,39 +3177,48 @@ function validateQuestionPayloadForPublishOrSave(input: {
 
   const seenIds = new Set<string>();
   for (const opt of input.options) {
-    const oid = (opt.id ?? '').trim().toLowerCase();
+    const oid = (opt.id ?? '').trim().toUpperCase();
     const otext = (opt.text ?? '').trim();
-    if (!oid || seenIds.has(oid)) {
+    if (!oid || !CANONICAL_SBA_OPTION_IDS.has(oid) || seenIds.has(oid)) {
       throw new ApiHttpError(
         400,
         'VALIDATION_ERROR',
-        'Mã phương án trả lời không hợp lệ hoặc bị trùng lặp.',
+        'Mã phương án trả lời phải gồm đủ và không trùng lặp 4 mã A, B, C, D.',
       );
     }
-    if (!otext) {
+    if (!otext || otext.length > 1000) {
       throw new ApiHttpError(
         400,
         'VALIDATION_ERROR',
-        `Nội dung phương án "${oid.toUpperCase()}" không được để trống.`,
+        `Nội dung phương án "${oid}" không được để trống và không vượt quá 1000 ký tự.`,
       );
     }
     seenIds.add(oid);
   }
 
-  const correctId = (input.correctOptionId ?? '').trim().toLowerCase();
+  const correctId = (input.correctOptionId ?? '').trim().toUpperCase();
   if (!seenIds.has(correctId)) {
     throw new ApiHttpError(
       400,
       'VALIDATION_ERROR',
-      'Phương án đúng (correctOptionId) phải trùng với một trong 4 phương án trả lời.',
+      'Phương án đúng (correctOptionId) phải trùng với một trong 4 phương án A, B, C, D.',
     );
   }
 
-  if (!input.explanation || !input.explanation.trim()) {
+  const explanation = (input.explanation ?? '').trim();
+  if (!explanation || explanation.length > 4000) {
     throw new ApiHttpError(
       400,
       'VALIDATION_ERROR',
-      'Giải thích đáp án (explanation) không được để trống.',
+      'Giải thích đáp án (explanation) không được rỗng và không vượt quá 4000 ký tự.',
+    );
+  }
+
+  if (input.externalCode && input.externalCode.trim().length > 80) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Mã câu hỏi (externalCode) không được vượt quá 80 ký tự.',
     );
   }
 }

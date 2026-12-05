@@ -1,0 +1,51 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "tdyquiz-staging",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2025-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/api"]
+  },
+  "vars": {
+    "FIREBASE_PROJECT_ID": "<REPLACE_WITH_STAGING_FIREBASE_PROJECT_ID>"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tdyquiz-staging",
+      "database_id": "<REPLACE_WITH_STAGING_D1_DATABASE_ID>",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "RL_AUTH",
+      "namespace_id": "1001",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      "name": "RL_ACCESS_REQUESTS",
+      "namespace_id": "1002",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "RL_TEACHER_ADMIN",
+      "namespace_id": "1003",
+      "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "RL_QUESTION_IMPORT",
+      "namespace_id": "1004",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      "name": "RL_ATTEMPTS",
+      "namespace_id": "1005",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ]
+}

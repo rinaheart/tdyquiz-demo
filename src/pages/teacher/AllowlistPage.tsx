@@ -27,6 +27,8 @@ import type {
 import { parseBulkEmails } from '../../utils/email';
 import { formatDateTimeVi, getAccessStatusLabel } from '../../utils/format';
 
+const MAX_BULK_ALLOWLIST_EMAILS = 500;
+
 export function AllowlistPage() {
   const { user, dataService } = useAppServices();
   const [entries, setEntries] = useState<AllowlistEntry[]>([]);
@@ -215,8 +217,17 @@ export function AllowlistPage() {
     }
   };
 
+  const bulkExceedsLimit =
+    bulkPreview.validEmails.length > MAX_BULK_ALLOWLIST_EMAILS;
+
   const handleConfirmBulkAdd = async () => {
-    if (bulkPreview.validEmails.length === 0 || !bulkClassId) return;
+    if (
+      bulkPreview.validEmails.length === 0 ||
+      bulkExceedsLimit ||
+      !bulkClassId
+    ) {
+      return;
+    }
     setBulkBusy(true);
     try {
       const result = await dataService.bulkAddAllowlist(
@@ -805,6 +816,13 @@ export function AllowlistPage() {
                     {bulkPreview.duplicateInAllowlist.join(', ')}
                   </p>
                 ) : null}
+                {bulkExceedsLimit ? (
+                  <p className="mt-2 font-medium text-[#B91C1C]" role="alert">
+                    Mỗi lần thêm tối đa {MAX_BULK_ALLOWLIST_EMAILS} email (hiện có{' '}
+                    {bulkPreview.validEmails.length} email hợp lệ). Vui lòng chia nhỏ
+                    danh sách trước khi gửi.
+                  </p>
+                ) : null}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -817,7 +835,11 @@ export function AllowlistPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={bulkPreview.validEmails.length === 0 || bulkBusy}
+                  disabled={
+                    bulkPreview.validEmails.length === 0 ||
+                    bulkExceedsLimit ||
+                    bulkBusy
+                  }
                   onClick={() => void handleConfirmBulkAdd()}
                   className="min-h-[42px] rounded-lg bg-[#0B5D56] px-4 text-sm font-medium text-white hover:bg-[#084741] disabled:opacity-50"
                 >

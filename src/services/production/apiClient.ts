@@ -52,14 +52,29 @@ export class ApiClient {
   }
 
   private async parseError(res: Response): Promise<ApiClientError> {
+    const retryAfterRaw = res.headers.get('retry-after');
+    const retryAfterSeconds = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+    const retryHint =
+      Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? ` Vui lòng thử lại sau khoảng ${Math.ceil(retryAfterSeconds)} giây.`
+        : ' Vui lòng đợi một lát rồi thử lại.';
+
     let rawText = '';
     try {
       rawText = await res.text();
     } catch {
       return new ApiClientError(
         res.status,
-        'HTTP_ERROR',
-        `Yêu cầu thất bại với mã HTTP ${res.status}.`,
+        res.status === 429
+          ? 'RATE_LIMIT_EXCEEDED'
+          : res.status === 413
+            ? 'PAYLOAD_TOO_LARGE'
+            : 'HTTP_ERROR',
+        res.status === 429
+          ? `Bạn thao tác quá nhanh.${retryHint}`
+          : res.status === 413
+            ? 'Dữ liệu gửi lên vượt quá giới hạn dung lượng cho phép.'
+            : `Yêu cầu thất bại với mã HTTP ${res.status}.`,
       );
     }
 
@@ -76,20 +91,72 @@ export class ApiClient {
         };
 
         if (typeof parsed.error === 'string') {
+          if (res.status === 401) {
+            return new ApiClientError(
+              401,
+              'UNAUTHORIZED',
+              'Phiên đăng nhập không hợp lệ hoặc đã bị thu hồi. Vui lòng đăng nhập lại.',
+            );
+          }
+          if (res.status === 429) {
+            return new ApiClientError(
+              429,
+              'RATE_LIMIT_EXCEEDED',
+              `Hệ thống đang giới hạn tần suất yêu cầu.${retryHint}`,
+            );
+          }
           return new ApiClientError(res.status, 'HTTP_ERROR', parsed.error);
         }
 
         if (parsed.error && typeof parsed.error === 'object') {
+          const code = parsed.error.code ?? 'HTTP_ERROR';
+          let message =
+            parsed.error.message ?? `Lỗi API (${res.status}).`;
+          if (res.status === 429 || code === 'RATE_LIMIT_EXCEEDED') {
+            message = parsed.error.message
+              ? `${parsed.error.message}${Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? ` (Thử lại sau ${Math.ceil(retryAfterSeconds)}s)` : ''}`
+              : `Bạn thao tác quá nhanh.${retryHint}`;
+          } else if (res.status === 413 || code === 'PAYLOAD_TOO_LARGE') {
+            message =
+              parsed.error.message ??
+              'Dữ liệu gửi lên vượt quá giới hạn dung lượng cho phép.';
+          } else if (res.status === 401) {
+            message =
+              parsed.error.message ??
+              'Phiên đăng nhập không hợp lệ hoặc đã bị thu hồi. Vui lòng đăng nhập lại.';
+          }
           return new ApiClientError(
             res.status,
-            parsed.error.code ?? 'HTTP_ERROR',
-            parsed.error.message ?? `Lỗi API (${res.status}).`,
+            code,
+            message,
             parsed.error.details,
           );
         }
       } catch {
         // Fallback to raw text
       }
+    }
+
+    if (res.status === 429) {
+      return new ApiClientError(
+        429,
+        'RATE_LIMIT_EXCEEDED',
+        `Bạn thao tác quá nhanh.${retryHint}`,
+      );
+    }
+    if (res.status === 413) {
+      return new ApiClientError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        'Dữ liệu gửi lên vượt quá giới hạn dung lượng cho phép.',
+      );
+    }
+    if (res.status === 401) {
+      return new ApiClientError(
+        401,
+        'UNAUTHORIZED',
+        'Phiên đăng nhập không hợp lệ hoặc đã bị thu hồi. Vui lòng đăng nhập lại.',
+      );
     }
 
     return new ApiClientError(

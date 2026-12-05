@@ -69,11 +69,11 @@ function validateProductionBuildEnv(
 ): void {
   const requestedAppMode = (env.VITE_APP_MODE ?? '').trim().toLowerCase();
   if (
-    (mode === 'production-app' || mode === 'production') &&
+    (mode === 'production-app' || mode === 'staging-app' || mode === 'production') &&
     requestedAppMode === 'demo'
   ) {
     throw new Error(
-      '[TdyQuiz Build Config Error] VITE_APP_MODE=demo không thể dùng cùng build production. Hãy đặt VITE_APP_MODE=production trong .env.production-app.local.',
+      '[TdyQuiz Build Config Error] VITE_APP_MODE=demo không thể dùng cùng build production/staging. Hãy đặt VITE_APP_MODE=production trong .env.production-app.local hoặc .env.staging-app.local.',
     );
   }
 
@@ -123,6 +123,7 @@ export default defineConfig(({command, mode}) => {
   };
   const isProductionMode =
     mode === 'production-app' ||
+    mode === 'staging-app' ||
     (mergedEnv.VITE_APP_MODE ?? '').trim().toLowerCase() === 'production';
   const appMode = isProductionMode ? 'production' : 'demo';
 

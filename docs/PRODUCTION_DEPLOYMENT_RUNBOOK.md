@@ -120,7 +120,8 @@ Trước khi chạy `wrangler deploy`, người vận hành phải kiểm tra đ
    ```bash
    curl -i https://quiz.tdy.io.vn/api/ready
    ```
-   Kỳ vọng: `HTTP/2 200` kèm `"ready":true`, `"presentTablesCount":22`, `"presentTriggersCount":7`, `"checks":{"schema0003":true,"schema0004":true,"firebaseProjectId":true,"ownerConfigured":true,...}`.
+   Kỳ vọng: `HTTP/2 200` kèm `"ready":true`, `"infrastructureReady":true`, `"applicationSetup":{"ownerConfigured":true,"ownerBootstrapped":false}`, `"presentTablesCount":22`, `"presentTriggersCount":7`, `"checks":{"schema0003":true,"schema0004":true,"firebaseProjectId":true,"ownerConfigured":true,...}` (endpoint này chủ động không trả `missingTables`/`missingTriggers`).
+   Đồng thời kiểm tra header bảo mật trên tài nguyên tĩnh từ `public/_headers` (`curl -sI https://quiz.tdy.io.vn/login`) phải có `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Content-Security-Policy` và `Strict-Transport-Security: max-age=31536000`.
 3. Mở trình duyệt truy cập `https://quiz.tdy.io.vn/login`:
    - Đăng nhập bằng tài khoản Google trùng với `INITIAL_OWNER_EMAIL` (Worker Secret).
    - Hệ thống hiển thị màn hình xác nhận **"Khởi tạo tài khoản Owner hệ thống"**.

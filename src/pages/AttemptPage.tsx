@@ -22,13 +22,22 @@ import {
   AutosaveCoordinator,
   type AutosaveSnapshot,
 } from '../utils/autosave';
+import {
+  clearAttemptPendingResponses,
+  dequeuePendingKeys,
+  dequeuePendingResponse,
+  enqueuePendingResponse,
+  listPendingResponsesForAttempt,
+  purgeStalePendingResponses,
+  reconcileAttemptResponsesWithQueue,
+} from '../utils/autosaveQueue';
 import { DIFFICULTY_LABELS } from '../utils/quiz';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 export function AttemptPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
-  const { dataService } = useAppServices();
+  const { user, dataService } = useAppServices();
   const navigate = useNavigate();
 
   const [payload, setPayload] = useState<ActiveAttemptPayload | null>(null);
@@ -65,29 +74,50 @@ export function AttemptPage() {
     setLoading(true);
     setError(null);
 
-    dataService
-      .getAttempt(attemptId)
-      .then((data) => {
+    const currentUserId = user?.id ?? '';
+    void purgeStalePendingResponses();
+
+    Promise.all([
+      dataService.getAttempt(attemptId),
+      currentUserId
+        ? listPendingResponsesForAttempt(currentUserId, attemptId)
+        : Promise.resolve([]),
+    ])
+      .then(([data, queuedItems]) => {
         if (!active) return;
         if (data.attempt.status === 'submitted') {
+          if (currentUserId) {
+            void clearAttemptPendingResponses(currentUserId, data.attempt.id);
+          }
           navigate(`/result/${data.attempt.id}`, { replace: true });
           return;
         }
         setPayload(data);
-        const initialSelections: Record<string, string | null> = {};
-        const initialRevs: Record<string, number> = {};
-        for (const q of data.questions) {
-          const resp = data.responses[q.id];
-          initialSelections[q.id] = resp?.selectedOptionId ?? null;
-          initialRevs[q.id] = resp?.revision ?? 0;
+        const reconciled = reconcileAttemptResponsesWithQueue(
+          data.questions.map((q) => q.id),
+          data.responses,
+          queuedItems,
+        );
+        if (reconciled.staleKeysToRemove.length > 0) {
+          void dequeuePendingKeys(reconciled.staleKeysToRemove);
         }
-        setSelections(initialSelections);
+        setSelections(reconciled.mergedSelections);
         setFlaggedIds(data.attempt.flaggedQuestionIds);
 
         const coordinator = new AutosaveCoordinator({
           attemptId: data.attempt.id,
-          initialRevisions: initialRevs,
-          saveFn: (input) => dataService.saveResponse(input),
+          initialRevisions: reconciled.initialRevisions,
+          saveFn: async (input) => {
+            const res = await dataService.saveResponse(input);
+            if (currentUserId) {
+              void dequeuePendingResponse(
+                currentUserId,
+                input.attemptId,
+                input.questionId,
+              );
+            }
+            return res;
+          },
           debounceMs: 2000,
           onStateChange: (snapshot) => {
             if (active) {
@@ -96,6 +126,21 @@ export function AttemptPage() {
           },
         });
         coordinatorRef.current = coordinator;
+        for (const pendingItem of reconciled.pendingSyncItems) {
+          const nextRev = coordinator.scheduleSave(
+            pendingItem.questionId,
+            pendingItem.selectedOptionId,
+          );
+          if (currentUserId) {
+            void enqueuePendingResponse({
+              userId: currentUserId,
+              attemptId: data.attempt.id,
+              questionId: pendingItem.questionId,
+              selectedOptionId: pendingItem.selectedOptionId,
+              clientRevision: nextRev,
+            });
+          }
+        }
         setAutosave(coordinator.getSnapshot());
       })
       .catch((err) => {
@@ -123,7 +168,7 @@ export function AttemptPage() {
         }
       }
     };
-  }, [attemptId, dataService, navigate]);
+  }, [attemptId, dataService, navigate, user?.id]);
 
   useEffect(() => {
     const flushIfNeeded = () => {
@@ -185,8 +230,17 @@ export function AttemptPage() {
     }));
     setSubmitError(null);
 
-    // Debounced monotonic persistence through coordinator
-    coordinator.scheduleSave(questionId, optionId);
+    // Debounced monotonic persistence through coordinator + user-scoped local queue
+    const nextRevision = coordinator.scheduleSave(questionId, optionId);
+    if (user?.id) {
+      void enqueuePendingResponse({
+        userId: user.id,
+        attemptId: payload.attempt.id,
+        questionId,
+        selectedOptionId: optionId,
+        clientRevision: nextRevision,
+      });
+    }
   };
 
   const handleNavigateToQuestion = useCallback(
@@ -249,6 +303,9 @@ export function AttemptPage() {
       }
 
       await dataService.submitAttempt(payload.attempt.id);
+      if (user?.id) {
+        void clearAttemptPendingResponses(user.id, payload.attempt.id);
+      }
       navigate(`/result/${payload.attempt.id}`, { replace: true });
     } catch (err) {
       setSubmitError(

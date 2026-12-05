@@ -70,9 +70,93 @@ export function stripJsonComments(raw: string): string {
   return out;
 }
 
+const REQUIRED_RATE_LIMIT_NAMES = [
+  'RL_AUTH',
+  'RL_ACCESS_REQUESTS',
+  'RL_TEACHER_ADMIN',
+  'RL_QUESTION_IMPORT',
+  'RL_ATTEMPTS',
+] as const;
+
+export function validateRateLimitsConfig(
+  config: Record<string, unknown>,
+): string[] {
+  const errors: string[] = [];
+  const rateLimits = Array.isArray(config.ratelimits)
+    ? (config.ratelimits as Array<Record<string, unknown>>)
+    : [];
+
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const rl of rateLimits) {
+    if (typeof rl.name === 'string' && rl.name.trim()) {
+      byName.set(rl.name.trim(), rl);
+    }
+  }
+
+  for (const requiredName of REQUIRED_RATE_LIMIT_NAMES) {
+    const entry = byName.get(requiredName);
+    if (!entry) {
+      errors.push(`Missing rate limit binding "${requiredName}" in "ratelimits".`);
+      continue;
+    }
+    if (
+      typeof entry.namespace_id !== 'string' ||
+      entry.namespace_id.trim().length === 0
+    ) {
+      errors.push(`ratelimits[${requiredName}].namespace_id must be a non-empty string.`);
+    }
+    const simple = (entry.simple ?? {}) as Record<string, unknown>;
+    if (
+      typeof simple.limit !== 'number' ||
+      !Number.isInteger(simple.limit) ||
+      simple.limit <= 0
+    ) {
+      errors.push(`ratelimits[${requiredName}].simple.limit must be a positive integer.`);
+    }
+    if (simple.period !== 10 && simple.period !== 60) {
+      errors.push(
+        `ratelimits[${requiredName}].simple.period must be 10 or 60 seconds.`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+export function validatePublicHeadersContent(rawHeaders: string): string[] {
+  const errors: string[] = [];
+  const requiredSubstrings = [
+    'X-Content-Type-Options: nosniff',
+    'X-Frame-Options: DENY',
+    'Referrer-Policy:',
+    'Permissions-Policy:',
+    'Strict-Transport-Security: max-age=31536000',
+    'Cross-Origin-Opener-Policy: same-origin-allow-popups',
+    'Content-Security-Policy:',
+  ];
+
+  for (const token of requiredSubstrings) {
+    if (!rawHeaders.includes(token)) {
+      errors.push(`[public/_headers] Missing required directive "${token}".`);
+    }
+  }
+
+  if (/includeSubDomains|preload/i.test(rawHeaders)) {
+    errors.push(
+      '[public/_headers] Strict-Transport-Security must NOT include includeSubDomains or preload.',
+    );
+  }
+
+  if (/'unsafe-eval'/i.test(rawHeaders)) {
+    errors.push('[public/_headers] Content-Security-Policy must NOT allow unsafe-eval.');
+  }
+
+  return errors;
+}
+
 export function validateWranglerProductionConfig(
   config: Record<string, unknown>,
-  options?: { allowTemplatePlaceholders?: boolean },
+  options?: { allowTemplatePlaceholders?: boolean; requireRateLimits?: boolean },
 ): WranglerConfigValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -173,6 +257,115 @@ export function validateWranglerProductionConfig(
     }
   }
 
+  if (options?.requireRateLimits || 'ratelimits' in config) {
+    errors.push(...validateRateLimitsConfig(config));
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
+
+export function validateWranglerStagingConfig(
+  config: Record<string, unknown>,
+  options?: { allowTemplatePlaceholders?: boolean },
+): WranglerConfigValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const allowPlaceholders = options?.allowTemplatePlaceholders ?? true;
+
+  if (typeof config.name !== 'string' || !config.name.trim()) {
+    errors.push('Missing worker "name" in wrangler staging config.');
+  } else if (config.name.includes('prod')) {
+    errors.push('Staging worker "name" must not use production naming.');
+  }
+  if (typeof config.main !== 'string' || !config.main.trim()) {
+    errors.push('Missing worker "main" entrypoint.');
+  }
+  if (config.workers_dev !== true) {
+    errors.push('Staging config must enable "workers_dev": true.');
+  }
+
+  const routes = Array.isArray(config.routes)
+    ? (config.routes as Array<Record<string, unknown>>)
+    : [];
+  for (const r of routes) {
+    const pattern = typeof r.pattern === 'string' ? r.pattern.toLowerCase() : '';
+    if (pattern.includes('tdy.io.vn')) {
+      errors.push(
+        `Staging config must NOT reference production domain "${r.pattern}".`,
+      );
+    }
+  }
+
+  const assets = (config.assets ?? {}) as Record<string, unknown>;
+  if (assets.not_found_handling !== 'single-page-application') {
+    errors.push('assets.not_found_handling must be "single-page-application".');
+  }
+  const runWorkerFirst = Array.isArray(assets.run_worker_first)
+    ? (assets.run_worker_first as string[])
+    : [];
+  if (!runWorkerFirst.includes('/api/*') || !runWorkerFirst.includes('/api')) {
+    errors.push('assets.run_worker_first must include both "/api/*" and "/api".');
+  }
+
+  const vars = (config.vars ?? {}) as Record<string, unknown>;
+  const firebaseProjectId =
+    typeof vars.FIREBASE_PROJECT_ID === 'string'
+      ? vars.FIREBASE_PROJECT_ID.trim()
+      : '';
+  if (!firebaseProjectId) {
+    errors.push('vars.FIREBASE_PROJECT_ID must be declared in staging config.');
+  } else if (
+    !allowPlaceholders &&
+    /(<REPLACE|your[-_]|placeholder)/i.test(firebaseProjectId)
+  ) {
+    errors.push(
+      `vars.FIREBASE_PROJECT_ID contains unresolved placeholder "${firebaseProjectId}".`,
+    );
+  }
+
+  if ('INITIAL_OWNER_EMAIL' in vars) {
+    errors.push(
+      'INITIAL_OWNER_EMAIL must NOT be set in wrangler "vars"; set via wrangler secret put.',
+    );
+  }
+
+  const d1s = Array.isArray(config.d1_databases)
+    ? (config.d1_databases as Array<Record<string, unknown>>)
+    : [];
+  const primaryDb = d1s.find((d) => d.binding === 'DB');
+  if (!primaryDb) {
+    errors.push('Missing D1 binding "DB" in staging d1_databases.');
+  } else {
+    const dbName =
+      typeof primaryDb.database_name === 'string'
+        ? primaryDb.database_name.trim()
+        : '';
+    if (!dbName || dbName === 'tdyquiz-prod') {
+      errors.push('Staging D1 database_name must not point to tdyquiz-prod.');
+    }
+    const dbId =
+      typeof primaryDb.database_id === 'string'
+        ? primaryDb.database_id.trim()
+        : '';
+    if (!dbId) {
+      errors.push('d1_databases[DB].database_id must not be empty.');
+    } else if (
+      !allowPlaceholders &&
+      (/(<REPLACE|your[-_]|placeholder)/i.test(dbId) ||
+        /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(dbId))
+    ) {
+      errors.push(
+        `d1_databases[DB].database_id ("${dbId}") is still a template/local placeholder.`,
+      );
+    }
+  }
+
+  errors.push(...validateRateLimitsConfig(config));
+
   return {
     valid: errors.length === 0,
     errors,
@@ -182,8 +375,87 @@ export function validateWranglerProductionConfig(
 
 function main(): void {
   const root = process.cwd();
+  const isStagingMode = process.argv.includes('--staging');
   const errors: string[] = [];
   const checks: Record<string, boolean> = {};
+
+  // Validate public/_headers security rules
+  const headersPath = path.join(root, 'public', '_headers');
+  if (!fs.existsSync(headersPath)) {
+    checks.publicHeaders = false;
+    errors.push('[public/_headers] Missing public/_headers file.');
+  } else {
+    const headerErrors = validatePublicHeadersContent(
+      fs.readFileSync(headersPath, 'utf8'),
+    );
+    checks.publicHeaders = headerErrors.length === 0;
+    errors.push(...headerErrors);
+  }
+
+  if (isStagingMode) {
+    const stagingTemplatePath = path.join(root, 'wrangler.staging.jsonc.example');
+    if (!fs.existsSync(stagingTemplatePath)) {
+      checks.wranglerStagingTemplate = false;
+      errors.push('[wrangler.staging.jsonc.example] Missing staging template.');
+    } else {
+      const stagingParsed = JSON.parse(
+        stripJsonComments(fs.readFileSync(stagingTemplatePath, 'utf8')),
+      ) as Record<string, unknown>;
+      const stagingRes = validateWranglerStagingConfig(stagingParsed, {
+        allowTemplatePlaceholders: true,
+      });
+      checks.wranglerStagingTemplate = stagingRes.valid;
+      errors.push(
+        ...stagingRes.errors.map((e) => `[wrangler.staging.jsonc.example] ${e}`),
+      );
+    }
+
+    const localStagingPath = path.join(root, 'wrangler.staging.jsonc');
+    if (fs.existsSync(localStagingPath)) {
+      const localStagingParsed = JSON.parse(
+        stripJsonComments(fs.readFileSync(localStagingPath, 'utf8')),
+      ) as Record<string, unknown>;
+      const localStagingRes = validateWranglerStagingConfig(localStagingParsed, {
+        allowTemplatePlaceholders: false,
+      });
+      checks.wranglerStagingLocal = localStagingRes.valid;
+      errors.push(
+        ...localStagingRes.errors.map((e) => `[wrangler.staging.jsonc] ${e}`),
+      );
+    }
+
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
+    ) as { scripts?: Record<string, string> };
+    const scripts = pkg.scripts ?? {};
+    const hasStagingScripts =
+      scripts['build:staging'] === 'vite build --mode staging-app' &&
+      Boolean(scripts['d1:migrate:staging']) &&
+      Boolean(scripts['deploy:staging']) &&
+      Boolean(scripts['verify:staging:config']);
+    checks.stagingPackageScripts = hasStagingScripts;
+    if (!hasStagingScripts) {
+      errors.push(
+        '[package.json] Missing or misaligned staging scripts (build:staging, d1:migrate:staging, verify:staging:config, deploy:staging).',
+      );
+    }
+
+    const stagingRunbookExists = fs.existsSync(
+      path.join(root, 'docs', 'STAGING_DEPLOYMENT_RUNBOOK.md'),
+    );
+    checks.stagingRunbook = stagingRunbookExists;
+    if (!stagingRunbookExists) {
+      errors.push('[docs] Missing docs/STAGING_DEPLOYMENT_RUNBOOK.md.');
+    }
+
+    if (errors.length > 0) {
+      console.error(JSON.stringify({ status: 'FAIL', mode: 'staging', checks, errors }, null, 2));
+      process.exit(1);
+    }
+
+    console.log(JSON.stringify({ status: 'PASS', mode: 'staging', checks, errors: [] }, null, 2));
+    return;
+  }
 
   // 1. Validate wrangler.production.jsonc.example
   const wranglerTemplatePath = path.join(root, 'wrangler.production.jsonc.example');
@@ -194,6 +466,7 @@ function main(): void {
   >;
   const templateRes = validateWranglerProductionConfig(templateParsed, {
     allowTemplatePlaceholders: true,
+    requireRateLimits: true,
   });
   checks.wranglerProductionTemplate = templateRes.valid;
   errors.push(...templateRes.errors.map((e) => `[wrangler.production.jsonc.example] ${e}`));
@@ -208,6 +481,7 @@ function main(): void {
     >;
     const prodRes = validateWranglerProductionConfig(prodParsed, {
       allowTemplatePlaceholders: false,
+      requireRateLimits: true,
     });
     checks.wranglerProductionLocal = prodRes.valid;
     errors.push(...prodRes.errors.map((e) => `[wrangler.production.jsonc] ${e}`));

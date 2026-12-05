@@ -84,28 +84,38 @@ function validateImportRecord(params: {
     errors.push('Độ khó phải là easy, medium hoặc hard.');
   }
 
-  if (!params.stem || params.stem.length < 3) {
-    errors.push('Nội dung câu hỏi (stem) quá ngắn hoặc bị trống.');
+  if (!params.stem || params.stem.length < 3 || params.stem.length > 4000) {
+    errors.push('Nội dung câu hỏi (stem) phải từ 3 đến 4000 ký tự.');
   }
 
-  if (params.options.length !== 4) {
-    errors.push('Mỗi câu hỏi phải có đúng 4 phương án A, B, C, D.');
-  } else if (params.options.some((opt) => !opt.text)) {
-    errors.push('Tất cả 4 phương án A, B, C, D phải có nội dung.');
+  const allowedSbaIds = new Set(['A', 'B', 'C', 'D']);
+  const seenOptionIds = new Set<string>();
+  for (const opt of params.options) {
+    const oid = opt.id.trim().toUpperCase();
+    if (allowedSbaIds.has(oid) && !seenOptionIds.has(oid)) {
+      seenOptionIds.add(oid);
+    }
+  }
+
+  if (params.options.length !== 4 || seenOptionIds.size !== 4) {
+    errors.push('Mỗi câu hỏi phải có đúng 4 phương án A, B, C, D không trùng lặp.');
+  } else if (params.options.some((opt) => !opt.text || opt.text.length > 1000)) {
+    errors.push('Tất cả 4 phương án A, B, C, D phải có nội dung (tối đa 1000 ký tự).');
   }
 
   const normalizedCorrect = params.correctOptionId.trim().toUpperCase();
-  const validOptionIds = new Set(params.options.map((opt) => opt.id.toUpperCase()));
-  if (!normalizedCorrect || !validOptionIds.has(normalizedCorrect)) {
+  if (!normalizedCorrect || !seenOptionIds.has(normalizedCorrect)) {
     errors.push('correct_option_id phải khớp với một phương án (A, B, C hoặc D).');
   }
 
-  if (!params.explanation) {
-    errors.push('Giải thích đáp án (explanation) không được để trống.');
+  if (!params.explanation || params.explanation.length > 4000) {
+    errors.push('Giải thích đáp án (explanation) không được để trống và tối đa 4000 ký tự.');
   }
 
   if (params.externalCode) {
-    if (params.existingExternalCodes.has(params.externalCode)) {
+    if (params.externalCode.length > 80) {
+      errors.push('Mã external_code không được vượt quá 80 ký tự.');
+    } else if (params.existingExternalCodes.has(params.externalCode)) {
       errors.push(`Mã external_code "${params.externalCode}" đã tồn tại trong ngân hàng câu hỏi.`);
     } else if (params.seenExternalCodesInBatch.has(params.externalCode)) {
       errors.push(`Mã external_code "${params.externalCode}" bị trùng trong tệp nhập.`);

@@ -1,0 +1,95 @@
+# HƯỚNG DẪN TRIỂN KHAI STAGING (STAGING DEPLOYMENT RUNBOOK)
+
+Tài liệu này hướng dẫn người vận hành tự cấp phát và kiểm thử môi trường **Staging** hoàn toàn tách biệt với Production (`quiz.tdy.io.vn`), sử dụng tên miền tạm Cloudflare Workers (`https://<worker>.workers.dev`).
+
+---
+
+## 1. Nguyên tắc cách ly môi trường (Bắt buộc)
+
+1. Staging **bắt buộc** dùng **Firebase Project riêng** và **Cloudflare D1 Database riêng** (`tdyquiz-staging`), tuyệt đối không dùng chung D1 hoặc Firebase với Production.
+2. Cấu hình `wrangler.staging.jsonc` bật `"workers_dev": true` và **không** khai báo bất kỳ `routes` nào trỏ về `quiz.tdy.io.vn` hoặc `*.tdy.io.vn`.
+3. Mọi bí mật (`INITIAL_OWNER_EMAIL`) được lưu qua `wrangler secret put` cho `--config wrangler.staging.jsonc`, không ghi vào `vars`, `.env.example`, hay repository.
+
+---
+
+## 2. Thiết lập Firebase Project cho Staging
+
+1. Tạo một Firebase Project riêng (ví dụ: `tdyquiz-staging`) và bật **Firebase Authentication → Sign-in method → Google**.
+2. Trong **Authentication → Settings → Authorized domains**, thêm hostname `*.workers.dev` cụ thể của Worker Staging (ví dụ `tdyquiz-staging.<subdomain>.workers.dev`) và `localhost`.
+3. Lấy 6 cấu hình Web App công khai của dự án Staging và điền vào tệp cục bộ `.env.staging-app.local` (tệp này đã nằm trong `.gitignore`):
+
+```dotenv
+VITE_APP_MODE=production
+VITE_FIREBASE_API_KEY=<STAGING_FIREBASE_WEB_API_KEY>
+VITE_FIREBASE_AUTH_DOMAIN=<STAGING_PROJECT_ID>.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=<STAGING_PROJECT_ID>
+VITE_FIREBASE_STORAGE_BUCKET=<STAGING_PROJECT_ID>.firebasestorage.app
+VITE_FIREBASE_MESSAGING_SENDER_ID=<STAGING_MESSAGING_SENDER_ID>
+VITE_FIREBASE_APP_ID=<STAGING_APP_ID>
+```
+
+---
+
+## 3. Tạo D1 Database Staging & Cấu hình Wrangler
+
+1. Tạo D1 database riêng cho Staging:
+   ```bash
+   bunx wrangler d1 create tdyquiz-staging
+   ```
+2. Tạo file cấu hình cục bộ từ mẫu:
+   ```bash
+   cp wrangler.staging.jsonc.example wrangler.staging.jsonc
+   ```
+3. Điền 2 giá trị thật vào `wrangler.staging.jsonc`:
+   - `vars.FIREBASE_PROJECT_ID`: mã Firebase Project Staging.
+   - `d1_databases[0].database_id`: UUID của D1 database `tdyquiz-staging` vừa tạo.
+4. Nạp Worker secret cho tài khoản Owner thử nghiệm trên Staging:
+   ```bash
+   bunx wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.staging.jsonc
+   ```
+5. Kiểm tra hợp lệ toàn bộ cấu hình Staging & security headers trước khi migration/deploy:
+   ```bash
+   bun run verify:staging:config
+   ```
+
+---
+
+## 4. Áp dụng Migration D1 (`0001`–`0004`), Build & Deploy Staging
+
+1. Áp dụng 4 file migration (`22 bảng + 7 triggers`) lên D1 Staging từ xa:
+   ```bash
+   bun run d1:migrate:staging
+   ```
+2. Build gói giao diện Staging ở chế độ Production isolation và quét kiểm tra:
+   ```bash
+   bun run build:staging
+   bun run verify:bundle:production
+   ```
+   Xác nhận `dist/_headers` tồn tại và `verify:bundle:production` trả về `"status": "PASS"`.
+3. Triển khai Worker Staging lên `workers.dev`:
+   ```bash
+   bun run deploy:staging
+   ```
+
+---
+
+## 5. Smoke Test & Load Test trên Staging
+
+1. Kiểm tra health & readiness trên URL Staging (`https://tdyquiz-staging.<subdomain>.workers.dev`):
+   ```bash
+   curl -i https://tdyquiz-staging.<subdomain>.workers.dev/api/health
+   curl -i https://tdyquiz-staging.<subdomain>.workers.dev/api/ready
+   ```
+   Kỳ vọng `/api/ready` trả `HTTP/2 200` với `"infrastructureReady": true`, `"presentTablesCount": 22`, `"presentTriggersCount": 7`.
+2. Truy cập `/login` trên Staging, đăng nhập Google bằng `INITIAL_OWNER_EMAIL` để xác nhận **Owner Bootstrap**, tạo khóa học/lớp học mẫu và nhập câu hỏi từ `/teacher/questions`.
+3. Chuẩn bị file danh sách sinh viên test Staging (`LOAD_TEST_STAGING_TOKENS_FILE` với tối thiểu `50` / `100` / `150` tài khoản độc lập về `user.id`, trạng thái `active`, đã có quyền vào chủ đề mục tiêu), khai báo `LOAD_TEST_STAGING_ALLOWLIST` chỉ chứa hostname Staging, rồi chạy:
+   ```bash
+   LOAD_TEST_STAGING_URL=https://tdyquiz-staging.<subdomain>.workers.dev \
+   LOAD_TEST_STAGING_ALLOWLIST=tdyquiz-staging.<subdomain>.workers.dev \
+   LOAD_TEST_STAGING_TOPIC_ID=<TOPIC_ID> \
+   LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging \
+   LOAD_TEST_STAGING_CONFIRM=STAGING_ONLY \
+   LOAD_TEST_STAGING_CCU=50 \
+   bun run load:test:staging
+   ```
+   Sau khi mức `50` đạt ngưỡng, lặp lại với `100` và `150` CCU, kiểm tra không có `5xx`, không trùng kết quả bài làm và độ trễ `p95` ổn định trước khi chuyển sang Go-Live Production.

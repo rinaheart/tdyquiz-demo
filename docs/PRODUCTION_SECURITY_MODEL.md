@@ -28,7 +28,7 @@
         v
 ==================== RANH GIỚI TIN CẬY SỐ 1 (API TRUST BOUNDARY) ================
   [Backend API / Authorization Layer (Cloudflare Worker API)]
-   1. CORS & Origin Guard: Chỉ chấp nhận origin https://quiz.tdy.io.vn (và localhost khi dev)
+   1. Same-Origin Architecture & Streaming Body Guard: Phục vụ cùng origin trên `https://quiz.tdy.io.vn` (không cấp `Access-Control-Allow-Origin` cross-origin); mọi body JSON > `128 KiB` (hoặc `512 KiB` cho import) bị ngắt ngay với `413 PAYLOAD_TOO_LARGE` và điều tiết tần suất qua `[[ratelimits]]`.
    2. JWT Verification (11 fields/parameters = 2 JOSE header params + 8 top-level JWT payload claims
       + 1 nested field firebase.sign_in_provider, thực thi qua 10 validation checks):
       - JOSE Header Parameters (2): alg ('RS256'), kid (khớp Google JWKS)
@@ -384,19 +384,21 @@ RETURNING id, action, created_at;
   - Frontend Vite (`VITE_*`) chỉ chứa các thông số định danh công khai của Firebase Web App (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`).
   - Vì Phương án A xác minh Firebase JWT qua Google Public JWKS và truy cập D1 qua Cloudflare Worker Binding (`env.DB`), hệ thống **không cần tạo hay lưu trữ Firebase Service Account Private Key**.
 
-### 2.12. Rà soát HSTS, Content-Security-Policy (CSP), CORS & Các HTTP Security Headers
-- **Chính sách CORS:**
-  - Trong Production, cả SPA và Worker API `/api/*` đều chạy cùng origin `https://quiz.tdy.io.vn` (Same-Origin).
-  - Với request có header `Origin`, Worker chỉ phản hồi `Access-Control-Allow-Origin` theo danh sách trắng chính xác (`https://quiz.tdy.io.vn`, và `http://localhost:3000` khi chạy local dev), kèm `Vary: Origin`. Tuyệt đối không dùng `*` cho các route `/api/*`.
-- **Rà soát HSTS (`Strict-Transport-Security`) và Security Headers:**
-  - **Lưu ý quan trọng về HSTS trên subdomain `quiz.tdy.io.vn`:** Không mặc định gắn cờ `includeSubDomains; preload` từ phản hồi của `quiz.tdy.io.vn` nếu chưa xác nhận toàn bộ domain gốc `tdy.io.vn` và mọi subdomain khác cũng sẵn sàng bắt buộc HTTPS vĩnh viễn. Cấu hình chuẩn, an toàn cho `quiz.tdy.io.vn` là:
-    - `Strict-Transport-Security: max-age=31536000` *(chỉ thêm `; includeSubDomains` khi chủ sở hữu domain `tdy.io.vn` xác nhận không có dịch vụ HTTP nội bộ nào dưới các subdomain con)*.
-  - **Các HTTP Security Headers bắt buộc khác:**
+### 2.12. Rà soát HSTS, Content-Security-Policy (CSP), COOP, Same-Origin & HTTP Security Headers (`public/_headers`)
+- **Chính sách Same-Origin (Không mở CORS cross-origin):**
+  - Trong Production, cả SPA và Worker API `/api/*` đều chạy cùng origin `https://quiz.tdy.io.vn` (Same-Origin thông qua `assets.run_worker_first: ["/api/*", "/api"]`).
+  - Worker API không trả header `Access-Control-Allow-Origin` (không cấp phép cross-origin cho trang web bên ngoài), kết hợp cùng cơ chế Bearer Token (`Authorization: Bearer <FIREBASE_ID_TOKEN>`) để loại bỏ bề mặt CSRF.
+- **Rà soát HSTS (`Strict-Transport-Security`), COOP và Security Headers (được cấu hình thực tế tại `public/_headers` → `dist/_headers`):**
+  - **Lưu ý quan trọng về HSTS trên subdomain `quiz.tdy.io.vn`:** Không gắn cờ `includeSubDomains; preload` từ phản hồi của `quiz.tdy.io.vn` để tránh khóa HTTP trên các subdomain khác của `tdy.io.vn` nếu có. Cấu hình thực thi là:
+    - `Strict-Transport-Security: max-age=31536000`
+  - **Hỗ trợ Firebase Popup (`signInWithPopup`):**
+    - `Cross-Origin-Opener-Policy: same-origin-allow-popups` *(cho phép cửa sổ bật lên Google Sign-In giao tiếp đóng cửa sổ an toàn mà không chặn `window.closed`)*.
+  - **Các HTTP Security Headers bắt buộc khác (trên cả `public/_headers` cho Static Assets và phản hồi JSON của `/api/*`):**
     - `X-Content-Type-Options: nosniff`
     - `X-Frame-Options: DENY`
     - `Referrer-Policy: strict-origin-when-cross-origin`
     - `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`
-    - `Content-Security-Policy`: Giới hạn `default-src 'self'`; cho phép `script-src 'self' https://apis.google.com https://www.gstatic.com`; `connect-src 'self' https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://www.googleapis.com`; `frame-src 'self' https://*.firebaseapp.com https://accounts.google.com`; `frame-ancestors 'none'`; `object-src 'none'`; `base-uri 'self'`.
+    - `Content-Security-Policy`: Giới hạn `default-src 'self'`; `script-src 'self' https://apis.google.com https://www.gstatic.com`; `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`; `font-src 'self' https://fonts.gstatic.com data:`; `img-src 'self' data: https://*.googleusercontent.com https://www.gstatic.com`; `connect-src 'self' https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://accounts.google.com`; `frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://apis.google.com`; `frame-ancestors 'none'`; `object-src 'none'`; `base-uri 'self'`; `form-action 'self'`.
 
 ---
 
@@ -410,4 +412,4 @@ RETURNING id, action, created_at;
 | **T-04** | Trích xuất đáp án đúng từ bundle JS hoặc từ API khi đang làm bài | **Information Disclosure** | Xóa ngân hàng ~500 câu hỏi Production khỏi frontend bundle; API `startAttempt`/`getAttempt` chỉ chiếu các cột của `StudentQuestionPayload`. |
 | **T-05** | Xem kết quả hoặc sửa bài làm của sinh viên khác qua `attemptId` (IDOR) | **Information Disclosure / Tampering** | Dùng UUID v4 kết hợp kiểm tra `attempt.user_id === verifiedUser.id` trên mọi endpoint. |
 | **T-06** | Tài khoản đã bị khóa (`blocked`) tiếp tục dùng JWT còn hạn 1 giờ hoặc email `INITIAL_OWNER_EMAIL` đã bị thu hồi quyền tự kích hoạt lại Owner | **Elevation of Privilege / Broken Access Control** | Tra cứu trực tiếp `app_users.account_status` trong D1 trên mỗi request (chặn tức thì 0 giây); khóa bootstrap vĩnh viễn bằng one-time marker `'owner_bootstrapped'` trong bảng `system_settings` (chỉ được chèn sau khi `UPDATE app_users` thực sự thành công với `changes() = 1` và được bảo vệ bởi SQLite trigger). |
-| **T-07** | Làm cạn kiệt hạn mức Free-tier (100k Worker req/ngày hoặc 100k D1 writes/ngày) | **Denial of Service** | Static Assets miễn phí không giới hạn gánh toàn bộ tải giao diện; debounce autosave 350ms ở client; cấu hình Cloudflare WAF Rate Limiting rule cho `/api/*`; đánh Index đầy đủ để mỗi query D1 chỉ quét số dòng tối thiểu. |
+| **T-07** | Làm cạn kiệt hạn mức Free-tier (100k Worker req/ngày hoặc 100k D1 writes/ngày) | **Denial of Service** | Static Assets miễn phí không giới hạn gánh toàn bộ tải giao diện; debounce autosave **2000ms** kết hợp hàng đợi IndexedDB theo `userId`; kích hoạt 5 Cloudflare Rate Limiting bindings (`[[ratelimits]]`: `RL_AUTH`, `RL_ACCESS_REQUESTS`, `RL_TEACHER_ADMIN`, `RL_QUESTION_IMPORT`, `RL_ATTEMPTS`) kèm giới hạn body streaming `413`; đánh Index đầy đủ để mỗi query D1 chỉ quét số dòng tối thiểu. |

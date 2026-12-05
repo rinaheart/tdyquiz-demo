@@ -25,8 +25,8 @@
    - Phát hiện thiếu câu hỏi theo từng bậc độ khó (`detectQuestionShortages`) mà không tự ý thay đổi tỷ lệ.
    - Sinh danh sách câu hỏi không trùng và cố định thứ tự đáp án `optionOrders[questionId]`.
    - Tách `StudentQuestionPayload` (loại bỏ `correctOptionId` và `explanation`).
-3. **Điều phối Autosave & Chấm điểm Chính xác (`src/utils/autosave.ts`, `src/utils/scoring.ts`):**
-   - `AutosaveCoordinator`: debounce 350ms, tăng `clientRevision` nguyên dương đơn điệu, chống race condition khi request cũ về trễ, giữ `failedWrites` để thử lưu lại và chặn nộp bài nếu `flushAll()` thất bại.
+3. **Điều phối Autosave & Chấm điểm Chính xác (`src/utils/autosave.ts`, `src/utils/autosaveQueue.ts`, `src/utils/scoring.ts`):**
+   - `AutosaveCoordinator`: debounce `2000ms` (nâng từ `350ms` để bảo vệ hạn mức D1 Free), tăng `clientRevision` nguyên dương đơn điệu, chống race condition khi request cũ về trễ, kết hợp hàng đợi IndexedDB phân tách theo `userId`, giữ `failedWrites` để thử lưu lại và chặn nộp bài nếu `flushAll()` thất bại.
    - `gradeAttempt` & `isPassingScore`: bảo đảm bất biến `correctCount + incorrectCount + unansweredCount === totalQuestions`; xét Đạt/Chưa đạt bằng phép nhân số nguyên `100 * correctCount >= passThresholdPercent * totalQuestions` (không bị sai số làm tròn).
 4. **Giao diện Người dùng & Hợp đồng Dịch vụ (`src/pages/*`, `src/services/interfaces/*`):**
    - Kiến trúc UI tách biệt hoàn toàn khỏi nguồn dữ liệu thông qua `IAuthService` và `IDataService` được cấp phát tại `src/services/serviceFactory.ts`.

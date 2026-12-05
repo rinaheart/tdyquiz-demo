@@ -151,10 +151,11 @@ test('GET /api/ready verifies all 22 D1 tables, 7 triggers, 0003/0004 schemas, a
     assert.equal(partialRes.status, 503);
     const partialJson = (await partialRes.json()) as Record<string, unknown>;
     assert.equal(partialJson.ready, false);
+    assert.equal(partialJson.infrastructureReady, false);
     assert.equal(partialJson.presentTablesCount, 4);
     assert.equal(partialJson.expectedTablesCount, 22);
-    assert.equal(Array.isArray(partialJson.missingTables), true);
-    assert.equal((partialJson.missingTables as string[]).length, 18);
+    assert.equal(partialJson.missingTables, undefined);
+    assert.equal(partialJson.missingTriggers, undefined);
 
     // 2. Apply 0002 without 0003/0004 -> 503 not_ready (20 of 22 tables, schema0003: false, schema0004: false)
     await applySqlFile(db, MIGRATION_0002_PATH);
@@ -230,22 +231,29 @@ test('GET /api/ready verifies all 22 D1 tables, 7 triggers, 0003/0004 schemas, a
     const readyJson = JSON.parse(readyText) as {
       ok: boolean;
       ready: boolean;
+      infrastructureReady: boolean;
+      applicationSetup: { ownerConfigured: boolean; ownerBootstrapped: boolean };
       presentTablesCount: number;
       expectedTablesCount: number;
-      missingTables: string[];
+      missingTables?: unknown;
       presentTriggersCount: number;
       expectedTriggersCount: number;
-      missingTriggers: string[];
+      missingTriggers?: unknown;
       checks: Record<string, boolean>;
     };
     assert.equal(readyJson.ok, true);
     assert.equal(readyJson.ready, true);
+    assert.equal(readyJson.infrastructureReady, true);
+    assert.deepEqual(readyJson.applicationSetup, {
+      ownerConfigured: true,
+      ownerBootstrapped: false,
+    });
     assert.equal(readyJson.presentTablesCount, 22);
     assert.equal(readyJson.expectedTablesCount, 22);
-    assert.deepEqual(readyJson.missingTables, []);
+    assert.equal(readyJson.missingTables, undefined);
     assert.equal(readyJson.presentTriggersCount, 7);
     assert.equal(readyJson.expectedTriggersCount, 7);
-    assert.deepEqual(readyJson.missingTriggers, []);
+    assert.equal(readyJson.missingTriggers, undefined);
     assert.equal(readyJson.checks.schema0003, true);
     assert.equal(readyJson.checks.schema0004, true);
     assert.equal(readyJson.checks.ownerConfigured, true);

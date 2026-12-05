@@ -7,12 +7,22 @@ import {
 } from './auth/ownerBootstrap';
 import { createAuthSessionHandler, TokenVerifierInfrastructureError, type AuthSessionDependencies, type TokenVerifier } from './authSession';
 import { dispatchBusinessApiRoute } from './api/businessRoutes';
+import { apiErrorResponse } from './api/httpError';
+import {
+  enforceRateLimit,
+  resolveClientIpKey,
+  type RateLimitBinding,
+  type RateLimitBindings,
+} from './api/rateLimit';
+import { enforceRequestBodyByteLimit } from './api/requestBody';
+
+export type { RateLimitBinding, RateLimitBindings };
 
 export interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
-export interface WorkerEnv {
+export interface WorkerEnv extends RateLimitBindings {
   ASSETS?: AssetsBinding;
   DB?: D1DatabaseLike;
   FIREBASE_PROJECT_ID?: string;
@@ -22,6 +32,9 @@ export interface WorkerEnv {
 const JSON_HEADERS: Record<string, string> = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
 };
 
 // Isolate-scoped verifier cache keyed by trimmed FIREBASE_PROJECT_ID so JWKS
@@ -135,9 +148,21 @@ export async function handleApiRequest(
   request: Request,
   env?: WorkerEnv,
   authDepsOverride?: Partial<AuthSessionDependencies> &
-    Partial<OwnerBootstrapHandlerDependencies>,
+    Partial<OwnerBootstrapHandlerDependencies> & {
+      rateLimits?: RateLimitBindings;
+    },
 ): Promise<Response> {
   const { pathname, searchParams } = new URL(request.url);
+  const rateLimits: RateLimitBindings = {
+    RL_AUTH: authDepsOverride?.rateLimits?.RL_AUTH ?? env?.RL_AUTH,
+    RL_ACCESS_REQUESTS:
+      authDepsOverride?.rateLimits?.RL_ACCESS_REQUESTS ?? env?.RL_ACCESS_REQUESTS,
+    RL_TEACHER_ADMIN:
+      authDepsOverride?.rateLimits?.RL_TEACHER_ADMIN ?? env?.RL_TEACHER_ADMIN,
+    RL_QUESTION_IMPORT:
+      authDepsOverride?.rateLimits?.RL_QUESTION_IMPORT ?? env?.RL_QUESTION_IMPORT,
+    RL_ATTEMPTS: authDepsOverride?.rateLimits?.RL_ATTEMPTS ?? env?.RL_ATTEMPTS,
+  };
 
   if (pathname === '/api/health') {
     if (request.method === 'GET' || request.method === 'HEAD') {
@@ -156,11 +181,32 @@ export async function handleApiRequest(
   }
 
   if (pathname === '/api/auth/session') {
+    try {
+      await enforceRateLimit(
+        rateLimits.RL_AUTH,
+        `auth-session:${resolveClientIpKey(request)}`,
+      );
+    } catch (err) {
+      return apiErrorResponse(err);
+    }
     const handleAuthSession = buildRuntimeAuthSessionHandler(env, authDepsOverride);
     return handleAuthSession(request);
   }
 
   if (pathname === '/api/auth/bootstrap-owner') {
+    if (request.method === 'POST') {
+      try {
+        await enforceRateLimit(
+          rateLimits.RL_AUTH,
+          `auth-bootstrap:${resolveClientIpKey(request)}`,
+        );
+        if (request.body) {
+          await enforceRequestBodyByteLimit(request);
+        }
+      } catch (err) {
+        return apiErrorResponse(err);
+      }
+    }
     const handleOwnerBootstrap = buildRuntimeOwnerBootstrapHandler(env, authDepsOverride);
     return handleOwnerBootstrap(request);
   }
@@ -178,6 +224,7 @@ export async function handleApiRequest(
       authDepsOverride && 'initialOwnerEmail' in authDepsOverride
         ? (authDepsOverride.initialOwnerEmail ?? undefined)
         : env?.INITIAL_OWNER_EMAIL,
+    rateLimits,
   });
 
   if (businessResponse) {

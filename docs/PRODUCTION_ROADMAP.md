@@ -116,7 +116,7 @@
 1. **Kịch bản P1 — Khởi tạo Đề Đồng thời (`Concurrent Start Attempt Burst`):**
    - `N` sinh viên (`N ∈ {50, 100, 150}`) cùng gửi `POST /api/attempts/start` cho 1 bài học (rút ngẫu nhiên 10 câu từ 50 câu theo tỷ lệ 3/5/2 và ghi `attempts` + `attempt_items` qua `db.batch`) trong cửa sổ thời gian **5–10 giây**.
 2. **Kịch bản P2 — Autosave Đồng thời Liên tục (`Sustained Concurrent Autosave`):**
-   - `N` sinh viên đang làm bài cùng chọn đáp án với tần suất thực tế (mỗi sinh viên chọn 1 câu sau mỗi **8–15 giây**, có debounce 350ms ở client), tạo luồng `PUT /api/attempts/:id/responses` liên tục trong **5 phút** kèm các đợt burst khi nhiều sinh viên chuyển câu cùng lúc.
+   - `N` sinh viên đang làm bài cùng chọn đáp án với tần suất thực tế (mỗi sinh viên chọn 1 câu sau mỗi **8–15 giây**, có debounce `2000ms` ở client), tạo luồng `PUT /api/attempts/:id/responses` liên tục trong **5 phút** kèm các đợt burst khi nhiều sinh viên chuyển câu cùng lúc.
 3. **Kịch bản P3 — Nộp bài & Chấm điểm Đồng thời (`Concurrent Submit Burst`):**
    - `N` sinh viên cùng bấm `POST /api/attempts/:id/submit` trong cửa sổ thời gian **5–10 giây** (kịch bản khắc nghiệt nhất thường gặp khi hết giờ làm bài trên lớp).
 
@@ -144,7 +144,7 @@ Bảng dưới đây là mẫu thu thập số liệu bắt buộc khi chạy c�
   - Độ trễ `p95` cho `saveResponse` <= **400 ms**; độ trễ `p95` cho `startAttempt` và `submitAttempt` <= **1.200 ms**.
 - **Biện pháp tối ưu nếu phát hiện nghẽn hàng đợi D1 ở mốc 150 CCU:**
   1. Gộp danh sách `question_ids_json` và `option_orders_json` ngay trên dòng `attempts` để `startAttempt` chỉ cần **1 câu lệnh `INSERT` duy nhất** thay vì chèn 10 dòng `attempt_items`.
-  2. Tăng nhẹ thời gian debounce autosave ở client từ `350ms` lên `600–800ms` kèm exponential backoff jitter khi nhận HTTP `429 / 503`.
+  2. Điều chỉnh thời gian debounce autosave (hiện đã đặt mặc định `2000ms`) kèm exponential backoff jitter khi nhận HTTP `429 / 503`.
   3. Cache danh mục môn học/bài học và bộ 50 câu hỏi nội bộ của từng bài trong bộ nhớ Worker / Cloudflare Cache API (TTL 60–300 giây) để thao tác `startAttempt` và `submitAttempt` **không phải đọc bảng `questions` từ D1**, giảm >80% tải đọc trên D1 trong giờ cao điểm.
 
 ---
@@ -153,7 +153,7 @@ Bảng dưới đây là mẫu thu thập số liệu bắt buộc khi chạy c�
 
 ### 4.1. Ba Tầng Kiểm thử Bắt buộc
 1. **Unit Tests (`tests/unit/*.test.ts`):** Kiểm thử toàn bộ pure functions (`email`, `quiz`, `scoring`, `autosave`, 11-field / 10-check JWT validator) không phụ thuộc mạng.
-2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ 20 bảng (19 bảng nghiệp vụ + 1 bảng `system_settings`), ràng buộc khóa ngoại, partial unique index, 5 kịch bản tích hợp của race-free one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit và chống IDOR.
+2. **Worker API & D1 Integration Tests:** Chạy kiểm thử tích hợp trên SQLite/D1 local cho toàn bộ **22 bảng + 7 triggers** (`0001`–`0004`), ràng buộc khóa ngoại, partial unique index, 5 kịch bản tích hợp của race-free one-time owner bootstrap (`system_settings`), append-only `audit_logs` triggers, monotonic revision upsert, idempotent submit, SQL import lease fencing và chống IDOR.
 3. **End-to-End Browser Verification (Playwright) & Load Test (50/100/150 CCU):** Kiểm thử toàn bộ kịch bản **Test A → Test G** trên giao diện thật, kiểm tra Restore Drill từ file backup `.sql`, và ghi nhận số liệu thực tế vào bảng Mục 3.3.
 
 ### 4.2. Checklist Nghiệm thu Trước khi Mở Domain `https://quiz.tdy.io.vn` (Release Gate)

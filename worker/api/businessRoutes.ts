@@ -59,6 +59,7 @@ import {
   publishQuestionRecord,
   rejectAccessRequestRecord,
   removeAllowlistEntryRecord,
+  revokeUserSessions,
   saveAttemptResponseMonotonic,
   setCourseClassMappings,
   setUserGlobalBlockStatus,
@@ -74,6 +75,12 @@ import {
   apiErrorResponse,
   jsonApiResponse,
 } from './httpError';
+import { enforceRateLimit, type RateLimitBindings } from './rateLimit';
+import {
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  IMPORT_MAX_JSON_BODY_BYTES,
+  readJsonBodyWithLimit,
+} from './requestBody';
 
 export interface BusinessRouteContext {
   request: Request;
@@ -83,28 +90,14 @@ export interface BusinessRouteContext {
   tokenVerifier: TokenVerifier;
   firebaseProjectId?: string;
   initialOwnerEmail?: string;
+  rateLimits?: RateLimitBindings;
 }
 
 async function readJsonBody<T = Record<string, unknown>>(
   request: Request,
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES,
 ): Promise<T> {
-  const raw = await request.text();
-  if (!raw || raw.trim().length === 0) {
-    return {} as T;
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Body must be a JSON object');
-    }
-    return parsed as T;
-  } catch {
-    throw new ApiHttpError(
-      400,
-      'VALIDATION_ERROR',
-      'Nội dung JSON gửi lên không hợp lệ.',
-    );
-  }
+  return readJsonBodyWithLimit<T>(request, { maxBytes });
 }
 
 function requireConfiguredDb(db?: D1DatabaseLike): D1DatabaseLike {
@@ -148,12 +141,15 @@ export async function dispatchBusinessApiRoute(
             ok: false,
             ready: false,
             status: 'not_ready',
+            infrastructureReady: false,
+            applicationSetup: {
+              ownerConfigured: hasOwnerEmail,
+              ownerBootstrapped: false,
+            },
             presentTablesCount: 0,
             expectedTablesCount: EXPECTED_SCHEMA_TABLES.length,
-            missingTables: [...EXPECTED_SCHEMA_TABLES],
             presentTriggersCount: 0,
             expectedTriggersCount: EXPECTED_SCHEMA_TRIGGERS.length,
-            missingTriggers: [...EXPECTED_SCHEMA_TRIGGERS],
             checks: {
               db: false,
               schemaTables: false,
@@ -171,19 +167,23 @@ export async function dispatchBusinessApiRoute(
       }
 
       const readiness = await checkDatabaseReadiness(ctx.db);
+      const infrastructureReady = readiness.ready && hasProjectId;
       const ownerConfigured = readiness.ownerBootstrapped || hasOwnerEmail;
-      const ready = readiness.ready && hasProjectId && ownerConfigured;
+      const ready = infrastructureReady && ownerConfigured;
       return jsonApiResponse(
         {
           ok: ready,
           ready,
           status: ready ? 'ready' : 'not_ready',
+          infrastructureReady,
+          applicationSetup: {
+            ownerConfigured,
+            ownerBootstrapped: readiness.ownerBootstrapped,
+          },
           presentTablesCount: readiness.tableCount,
           expectedTablesCount: readiness.expectedTableCount,
-          missingTables: readiness.missingTables,
           presentTriggersCount: readiness.triggerCount,
           expectedTriggersCount: readiness.expectedTriggerCount,
-          missingTriggers: readiness.missingTriggers,
           checks: {
             db: readiness.ready,
             schemaTables: readiness.missingTables.length === 0,
@@ -211,6 +211,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_AUTH,
+        `auth-init:user:${identity.firebaseUid}`,
+      );
       const body = await readJsonBody<{ displayName?: string }>(request);
       const result = await initializeAccountSession(db, {
         identity,
@@ -232,6 +236,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_AUTH,
+        `auth-sync:user:${identity.firebaseUid}`,
+      );
       const result = await synchronizeAccountEmail(db, identity);
       return jsonApiResponse(result, 200);
     }
@@ -250,6 +258,10 @@ export async function dispatchBusinessApiRoute(
       }
       if (method === 'POST') {
         const principal = await authenticatePrincipal(request, db, tokenVerifier);
+        await enforceRateLimit(
+          ctx.rateLimits?.RL_TEACHER_ADMIN,
+          `teacher-admin:user:${principal.userId}`,
+        );
         const body = await readJsonBody<ClassInput>(request);
         const created = await createClassRecord(db, principal, body);
         return jsonApiResponse({ class: created }, 201);
@@ -265,6 +277,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const updated = await archiveClassRecord(
         db,
         principal,
@@ -282,6 +298,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<Partial<ClassInput>>(request);
       const updated = await updateClassRecord(
         db,
@@ -295,6 +315,10 @@ export async function dispatchBusinessApiRoute(
     if (pathname === '/api/owner/teachers') {
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       if (method === 'GET') {
         const teachers = await listTeacherAccounts(db, principal);
         return jsonApiResponse({ teachers }, 200);
@@ -316,6 +340,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{ blocked?: boolean }>(request);
       const user = await setUserGlobalBlockStatus(
         db,
@@ -326,12 +354,40 @@ export async function dispatchBusinessApiRoute(
       return jsonApiResponse({ user }, 200);
     }
 
+    const ownerUserRevokeMatch = /^\/api\/owner\/users\/([^/]+)\/revoke-sessions$/.exec(
+      pathname,
+    );
+    if (ownerUserRevokeMatch) {
+      if (method !== 'POST') {
+        throw new ApiHttpError(405, 'METHOD_NOT_ALLOWED', 'Method Not Allowed', {
+          headers: { allow: 'POST' },
+        });
+      }
+      const db = requireConfiguredDb(ctx.db);
+      const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
+      await readJsonBody(request);
+      const result = await revokeUserSessions(
+        db,
+        principal,
+        decodeURIComponent(ownerUserRevokeMatch[1]),
+      );
+      return jsonApiResponse(result, 200);
+    }
+
     if (pathname === '/api/owner/courses') {
       if (method !== 'POST') {
         throw new ApiHttpError(405, 'METHOD_NOT_ALLOWED', 'Method Not Allowed');
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<CourseSetupInput>(request);
       const course = await createCourseRecord(db, principal, body);
       return jsonApiResponse({ course }, 201);
@@ -346,6 +402,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{ classIds?: string[] }>(request);
       const courseId = decodeURIComponent(courseClassesMatch[1]);
       const classIds = await setCourseClassMappings(
@@ -363,6 +423,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<
         ChapterSetupInput & { sortOrder?: number }
       >(request);
@@ -380,6 +444,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<
         LessonSetupInput & { sortOrder?: number }
       >(request);
@@ -398,6 +466,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<TopicSetupInput & { sortOrder?: number }>(
         request,
       );
@@ -430,6 +502,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{
         rawEmails?: string[];
         emails?: string[];
@@ -452,6 +528,10 @@ export async function dispatchBusinessApiRoute(
     if (pathname === '/api/allowlist' || pathname === '/api/teacher/allowlist') {
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       if (method === 'GET') {
         const classId = searchParams.get('classId') ?? undefined;
         const status = (searchParams.get('status') as AccessStatus | null) ?? undefined;
@@ -484,6 +564,10 @@ export async function dispatchBusinessApiRoute(
     if (allowlistItemMatch) {
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const id = decodeURIComponent(allowlistItemMatch[1]);
       if (method === 'PATCH') {
         const body = await readJsonBody<Record<string, unknown>>(request);
@@ -529,6 +613,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{ classId?: string; reviewNote?: string }>(
         request,
       );
@@ -550,6 +638,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{ reviewNote?: string }>(request);
       const rejected = await rejectAccessRequestRecord(
         db,
@@ -566,6 +658,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const status =
         (searchParams.get('status') as 'pending' | 'approved' | 'rejected' | null) ??
         undefined;
@@ -583,6 +679,10 @@ export async function dispatchBusinessApiRoute(
         const principal = await authenticatePrincipal(request, db, tokenVerifier, {
           allowPending: true,
         });
+        await enforceRateLimit(
+          ctx.rateLimits?.RL_ACCESS_REQUESTS,
+          `access-req:user:${principal.userId}`,
+        );
         const body = await readJsonBody<{
           displayName?: string;
           studentCode?: string;
@@ -599,6 +699,10 @@ export async function dispatchBusinessApiRoute(
       }
       if (method === 'GET') {
         const principal = await authenticatePrincipal(request, db, tokenVerifier);
+        await enforceRateLimit(
+          ctx.rateLimits?.RL_TEACHER_ADMIN,
+          `teacher-admin:user:${principal.userId}`,
+        );
         const status =
           (searchParams.get('status') as 'pending' | 'approved' | 'rejected' | null) ??
           undefined;
@@ -690,11 +794,15 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_QUESTION_IMPORT,
+        `q-import:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{
         format?: 'csv' | 'json';
         content?: string;
         defaultTopicId?: string;
-      }>(request);
+      }>(request, IMPORT_MAX_JSON_BODY_BYTES);
       const preview = await previewQuestionsImport(db, principal, {
         format: body.format === 'json' ? 'json' : 'csv',
         content: String(body.content ?? ''),
@@ -709,6 +817,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_QUESTION_IMPORT,
+        `q-import:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{
         format?: 'csv' | 'json';
         content?: string;
@@ -717,7 +829,7 @@ export async function dispatchBusinessApiRoute(
         chunkIndex?: number;
         totalChunks?: number;
         totalRows?: number;
-      }>(request);
+      }>(request, IMPORT_MAX_JSON_BODY_BYTES);
       const result = await commitQuestionsImport(db, principal, {
         format: body.format === 'json' ? 'json' : 'csv',
         content: String(body.content ?? ''),
@@ -744,6 +856,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const question = await publishQuestionRecord(
         db,
         principal,
@@ -760,6 +876,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const question = await archiveQuestionRecord(
         db,
         principal,
@@ -774,6 +894,10 @@ export async function dispatchBusinessApiRoute(
     if (questionItemMatch) {
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       const questionId = decodeURIComponent(questionItemMatch[1]);
       if (method === 'GET') {
         const question = await getQuestionForTeacher(db, principal, questionId);
@@ -795,6 +919,10 @@ export async function dispatchBusinessApiRoute(
     if (pathname === '/api/teacher/questions') {
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_TEACHER_ADMIN,
+        `teacher-admin:user:${principal.userId}`,
+      );
       if (method === 'GET') {
         const questions = await listQuestionsForTeacher(db, principal, {
           topicId: searchParams.get('topicId') ?? undefined,
@@ -839,6 +967,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const body = await readJsonBody<StartAttemptInput>(request);
       const payload = await startPracticeAttempt(db, principal, body);
       return jsonApiResponse(payload, 201);
@@ -852,6 +984,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{
         selectedOptionId?: string | null;
         clientRevision?: number;
@@ -874,6 +1010,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{
         questionId?: string;
         selectedOptionId?: string | null;
@@ -897,6 +1037,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const flaggedQuestionIds = await toggleAttemptQuestionFlag(
         db,
         principal,
@@ -913,6 +1057,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const body = await readJsonBody<{ questionId?: string }>(request);
       const flaggedQuestionIds = await toggleAttemptQuestionFlag(
         db,
@@ -932,6 +1080,10 @@ export async function dispatchBusinessApiRoute(
       }
       const db = requireConfiguredDb(ctx.db);
       const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      await enforceRateLimit(
+        ctx.rateLimits?.RL_ATTEMPTS,
+        `attempt:user:${principal.userId}`,
+      );
       const result = await submitPracticeAttempt(
         db,
         principal,

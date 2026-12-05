@@ -130,19 +130,6 @@ export async function authenticatePrincipal(
     );
   }
 
-  if (
-    row.min_valid_auth_time !== null &&
-    row.min_valid_auth_time !== undefined &&
-    identity.authTime < row.min_valid_auth_time
-  ) {
-    throw new ApiHttpError(
-      401,
-      'UNAUTHORIZED',
-      'Phiên đăng nhập đã bị thu hồi, vui lòng đăng nhập lại.',
-      { headers: { 'www-authenticate': 'Bearer' } },
-    );
-  }
-
   const storedEmail = normalizeEmail(row.user_email);
   if (!isValidEmail(storedEmail)) {
     throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Dữ liệu email tài khoản không hợp lệ.');
@@ -186,6 +173,19 @@ export async function authenticatePrincipal(
       403,
       'ACCOUNT_BLOCKED',
       'Tài khoản của bạn đang bị khóa quyền truy cập.',
+    );
+  }
+
+  if (
+    row.min_valid_auth_time !== null &&
+    row.min_valid_auth_time !== undefined &&
+    identity.authTime < row.min_valid_auth_time
+  ) {
+    throw new ApiHttpError(
+      401,
+      'UNAUTHORIZED',
+      'Phiên đăng nhập đã bị thu hồi, vui lòng đăng nhập lại.',
+      { headers: { 'www-authenticate': 'Bearer' } },
     );
   }
 

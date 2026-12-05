@@ -14,6 +14,7 @@ import {
   type AppRuntimeMode,
 } from '../services/serviceFactory';
 import type { AppUser, AuthSession } from '../types/domain';
+import { clearUserPendingResponses } from '../utils/autosaveQueue';
 
 interface AppContextValue {
   mode: AppRuntimeMode;
@@ -42,6 +43,16 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [isLoadingAuth, setIsLoadingAuth] = useState<boolean>(true);
   const authEpochRef = useRef<number>(0);
+  const prevUserIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const nextUserId = session?.user?.id ?? null;
+    const prevUserId = prevUserIdRef.current;
+    if (prevUserId && prevUserId !== nextUserId) {
+      void clearUserPendingResponses(prevUserId);
+    }
+    prevUserIdRef.current = nextUserId;
+  }, [session?.user?.id]);
 
   const refreshSession = useCallback(async () => {
     const epoch = ++authEpochRef.current;
@@ -138,10 +149,14 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   }, [authService, refreshSession]);
 
   const signOut = useCallback(async () => {
+    const currentUserId = session?.user?.id ?? prevUserIdRef.current;
     authEpochRef.current += 1;
     setSession(null);
+    if (currentUserId) {
+      void clearUserPendingResponses(currentUserId);
+    }
     await authService.signOut();
-  }, [authService]);
+  }, [authService, session?.user?.id]);
 
   const resetDemoData = useCallback(async () => {
     const epoch = ++authEpochRef.current;
