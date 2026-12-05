@@ -2,9 +2,9 @@
 
 **Dự án:** TdyQuiz — Phase B.0.2 Migration Strategy, Vertical Slices & Performance Validation Plan  
 **Ngày cập nhật:** `2026-12-04`  
-**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 (21 bảng tổng cộng theo `0001` + `0002` + `0003_phase_c0_hardening.sql` trên `https://quiz.tdy.io.vn`).  
+**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 (22 bảng tổng cộng theo `0001` + `0002` + `0003` + `0004_question_import_chunk_idempotency.sql` trên `https://quiz.tdy.io.vn`).  
 **Quy mô MVP thực tế:** 1 môn học (~10 bài × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Trạng thái:** Phase C.0 Hardening hoàn thiện & xác minh D1 local; kiểm thử tải thực tế 50/100/150 CCU trên Staging/Remote giữ nguyên trạng thái **`PENDING`**.
+**Trạng thái:** Phase C.0 đã vượt qua CI Run #15 (`3b8de060`); Phase C.0.1 hoàn thiện runner kiểm thử tải staging an toàn (`scripts/loadTestStaging.ts`, hỗ trợ 50/100/150 CCU, đã unit-test bằng mock fetch) và kiểm chứng D1 local; việc thực thi tải thực tế trên Staging/Remote giữ nguyên trạng thái **`PENDING`**.
 
 ---
 

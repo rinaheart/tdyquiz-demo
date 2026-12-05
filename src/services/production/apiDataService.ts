@@ -428,10 +428,20 @@ export class ApiDataService implements IDataService {
           break;
         } catch (err) {
           lastError = err;
+          const details =
+            err instanceof ApiClientError &&
+            err.details &&
+            typeof err.details === 'object'
+              ? (err.details as Record<string, unknown>)
+              : null;
+          const isRecoverableConflict =
+            err instanceof ApiClientError &&
+            err.status === 409 &&
+            (details?.recoverable === true || details?.reason === 'CHUNK_IN_PROGRESS');
           const retryable =
             !(err instanceof ApiClientError) ||
             err.status >= 500 ||
-            err.status === 409;
+            isRecoverableConflict;
           if (!retryable || attempt === 2) {
             break;
           }
@@ -439,6 +449,9 @@ export class ApiDataService implements IDataService {
       }
 
       if (!chunkResult) {
+        if (totalImported === 0 && lastError instanceof ApiClientError) {
+          throw lastError;
+        }
         const message =
           lastError instanceof Error
             ? lastError.message
@@ -451,9 +464,15 @@ export class ApiDataService implements IDataService {
       }
 
       importJobId = chunkResult.importJobId ?? importJobId;
-      totalImported += chunkResult.chunkImportedCount ?? chunkResult.importedCount;
-      totalSkipped += chunkResult.skippedInvalidCount;
-      totalBatches += chunkResult.chunksCommitted;
+      totalImported = chunkResult.importJobId
+        ? chunkResult.importedCount
+        : totalImported + (chunkResult.chunkImportedCount ?? chunkResult.importedCount);
+      totalSkipped = chunkResult.importJobId
+        ? chunkResult.skippedInvalidCount
+        : totalSkipped + chunkResult.skippedInvalidCount;
+      totalBatches = chunkResult.importJobId
+        ? chunkResult.chunksCommitted
+        : totalBatches + chunkResult.chunksCommitted;
       if (!chunkResult.deduplicated) {
         allDeduplicated = false;
       }
@@ -477,6 +496,7 @@ export class ApiDataService implements IDataService {
       chunkIndex: chunks.length > 1 ? chunks.length - 1 : (input.chunkIndex ?? 0),
       totalChunks,
       chunkImportedCount: totalImported,
+      status: 'completed',
       deduplicated: allDeduplicated,
       partial: false,
     };

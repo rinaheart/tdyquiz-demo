@@ -11,6 +11,7 @@ import { handleApiRequest, type WorkerEnv } from '../../worker/index';
 const MIGRATION_0001_PATH = path.resolve(process.cwd(), 'migrations', '0001_auth_core.sql');
 const MIGRATION_0002_PATH = path.resolve(process.cwd(), 'migrations', '0002_business_schema.sql');
 const MIGRATION_0003_PATH = path.resolve(process.cwd(), 'migrations', '0003_phase_c0_hardening.sql');
+const MIGRATION_0004_PATH = path.resolve(process.cwd(), 'migrations', '0004_question_import_chunk_idempotency.sql');
 
 async function applySqlFile(db: D1DatabaseLike, filePath: string): Promise<void> {
   const raw = fs.readFileSync(filePath, 'utf8');
@@ -47,6 +48,7 @@ async function createBusinessD1Harness(): Promise<{
     await applySqlFile(db, MIGRATION_0001_PATH);
     await applySqlFile(db, MIGRATION_0002_PATH);
     await applySqlFile(db, MIGRATION_0003_PATH);
+    await applySqlFile(db, MIGRATION_0004_PATH);
 
     const tokens = new Map<string, VerifiedTokenIdentity>();
     const verifier: TokenVerifier = {
@@ -124,7 +126,7 @@ function makeIdentity(
   };
 }
 
-test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and owner config without leaking secrets', async () => {
+test('GET /api/ready verifies all 22 D1 tables, 7 triggers, 0003/0004 schemas, and owner config without leaking secrets', async () => {
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       modules: true,
@@ -137,7 +139,7 @@ test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and ow
     const db = (await mf.getD1Database('DB')) as unknown as D1DatabaseLike;
     await applySqlFile(db, MIGRATION_0001_PATH);
 
-    // 1. Only 0001 applied -> 503 not_ready (4 of 21 tables)
+    // 1. Only 0001 applied -> 503 not_ready (4 of 22 tables)
     const partialRes = await handleApiRequest(
       new Request('https://quiz.tdy.io.vn/api/ready', { method: 'GET' }),
       {
@@ -150,11 +152,11 @@ test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and ow
     const partialJson = (await partialRes.json()) as Record<string, unknown>;
     assert.equal(partialJson.ready, false);
     assert.equal(partialJson.presentTablesCount, 4);
-    assert.equal(partialJson.expectedTablesCount, 21);
+    assert.equal(partialJson.expectedTablesCount, 22);
     assert.equal(Array.isArray(partialJson.missingTables), true);
-    assert.equal((partialJson.missingTables as string[]).length, 17);
+    assert.equal((partialJson.missingTables as string[]).length, 18);
 
-    // 2. Apply 0002 without 0003 -> 503 not_ready (20 of 21 tables, schema0003: false)
+    // 2. Apply 0002 without 0003/0004 -> 503 not_ready (20 of 22 tables, schema0003: false, schema0004: false)
     await applySqlFile(db, MIGRATION_0002_PATH);
     const pre0003Res = await handleApiRequest(
       new Request('https://quiz.tdy.io.vn/api/ready', { method: 'GET' }),
@@ -173,9 +175,31 @@ test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and ow
     assert.equal(pre0003Json.ready, false);
     assert.equal(pre0003Json.presentTablesCount, 20);
     assert.equal(pre0003Json.checks.schema0003, false);
+    assert.equal(pre0003Json.checks.schema0004, false);
 
-    // 3. Apply 0003, missing INITIAL_OWNER_EMAIL before bootstrap -> 503 not_ready
+    // 3. Apply 0003 without 0004 -> 503 not_ready (21 of 22 tables, schema0003: true, schema0004: false)
     await applySqlFile(db, MIGRATION_0003_PATH);
+    const pre0004Res = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/ready', { method: 'GET' }),
+      {
+        DB: db,
+        FIREBASE_PROJECT_ID: 'tdyquiz-test-project',
+        INITIAL_OWNER_EMAIL: 'owner@tdy.local',
+      }
+    );
+    assert.equal(pre0004Res.status, 503);
+    const pre0004Json = (await pre0004Res.json()) as {
+      ready: boolean;
+      presentTablesCount: number;
+      checks: Record<string, boolean>;
+    };
+    assert.equal(pre0004Json.ready, false);
+    assert.equal(pre0004Json.presentTablesCount, 21);
+    assert.equal(pre0004Json.checks.schema0003, true);
+    assert.equal(pre0004Json.checks.schema0004, false);
+
+    // 4. Apply 0004, missing INITIAL_OWNER_EMAIL before bootstrap -> 503 not_ready
+    await applySqlFile(db, MIGRATION_0004_PATH);
     const missingOwnerCfgRes = await handleApiRequest(
       new Request('https://quiz.tdy.io.vn/api/ready', { method: 'GET' }),
       {
@@ -191,7 +215,7 @@ test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and ow
     assert.equal(missingOwnerCfgJson.ready, false);
     assert.equal(missingOwnerCfgJson.checks.ownerConfigured, false);
 
-    // 4. All migrations + FIREBASE_PROJECT_ID + INITIAL_OWNER_EMAIL -> 200 ready (21 tables, 7 triggers)
+    // 5. All migrations + FIREBASE_PROJECT_ID + INITIAL_OWNER_EMAIL -> 200 ready (22 tables, 7 triggers)
     const readyRes = await handleApiRequest(
       new Request('https://quiz.tdy.io.vn/api/ready', { method: 'GET' }),
       {
@@ -216,13 +240,14 @@ test('GET /api/ready verifies all 21 D1 tables, 7 triggers, 0003 columns, and ow
     };
     assert.equal(readyJson.ok, true);
     assert.equal(readyJson.ready, true);
-    assert.equal(readyJson.presentTablesCount, 21);
-    assert.equal(readyJson.expectedTablesCount, 21);
+    assert.equal(readyJson.presentTablesCount, 22);
+    assert.equal(readyJson.expectedTablesCount, 22);
     assert.deepEqual(readyJson.missingTables, []);
     assert.equal(readyJson.presentTriggersCount, 7);
     assert.equal(readyJson.expectedTriggersCount, 7);
     assert.deepEqual(readyJson.missingTriggers, []);
     assert.equal(readyJson.checks.schema0003, true);
+    assert.equal(readyJson.checks.schema0004, true);
     assert.equal(readyJson.checks.ownerConfigured, true);
 
     // 5. After owner bootstrap in DB, /api/ready stays 200 even if INITIAL_OWNER_EMAIL is omitted

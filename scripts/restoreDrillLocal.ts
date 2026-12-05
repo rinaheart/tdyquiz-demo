@@ -21,6 +21,11 @@ const MIGRATION_0003_PATH = path.resolve(
   'migrations',
   '0003_phase_c0_hardening.sql',
 );
+const MIGRATION_0004_PATH = path.resolve(
+  process.cwd(),
+  'migrations',
+  '0004_question_import_chunk_idempotency.sql',
+);
 
 const EXPECTED_TABLES: readonly string[] = [
   'system_settings',
@@ -44,6 +49,7 @@ const EXPECTED_TABLES: readonly string[] = [
   'attempt_responses',
   'attempt_results',
   'question_import_jobs',
+  'question_import_job_chunks',
 ];
 
 const EXPECTED_TRIGGERS: readonly string[] = [
@@ -80,6 +86,7 @@ const TABLE_RESTORE_ORDER: readonly string[] = [
   'attempt_responses',
   'attempt_results',
   'question_import_jobs',
+  'question_import_job_chunks',
 ];
 
 async function applyMigrationFile(
@@ -114,8 +121,13 @@ function toSqlLiteral(value: unknown): string {
 
 async function seedSourceDatabase(
   db: D1DatabaseLike,
-  include0003Data = true,
+  options: { include0003Data?: boolean; include0004Data?: boolean } = {
+    include0003Data: true,
+    include0004Data: true,
+  },
 ): Promise<void> {
+  const include0003Data = options.include0003Data ?? true;
+  const include0004Data = options.include0004Data ?? true;
   const now = '2026-12-04T12:00:00.000Z';
   const ownerId = 'usr-owner-drill';
   const teacherId = 'usr-teacher-drill';
@@ -344,6 +356,23 @@ async function seedSourceDatabase(
     );
   }
 
+  if (include0003Data && include0004Data) {
+    baseStatements.push(
+      db
+        .prepare(
+          `INSERT INTO question_import_job_chunks (
+             id, job_id, chunk_index, payload_sha256, status, claim_token, claim_expires_at, total_rows, valid_rows_count, imported_count, skipped_invalid_count, committed_row_indices_json, error_message, created_at, updated_at
+           )
+           VALUES (
+             'jchk-drill-1', 'job-drill-1', 0,
+             '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+             'committed', NULL, NULL, 1, 1, 1, 0, '[0]', NULL, ?1, ?1
+           )`,
+        )
+        .bind(now),
+    );
+  }
+
   await db.batch(baseStatements);
 }
 
@@ -378,7 +407,7 @@ async function collectRowCounts(db: D1DatabaseLike): Promise<Record<string, numb
 }
 
 async function verifySchemaCompleteness(db: D1DatabaseLike): Promise<void> {
-  const [tablesRes, triggersRes, attemptsCols, reqCols, userCols] =
+  const [tablesRes, triggersRes, attemptsCols, reqCols, userCols, chunkCols] =
     await Promise.all([
       db
         .prepare(
@@ -395,6 +424,7 @@ async function verifySchemaCompleteness(db: D1DatabaseLike): Promise<void> {
       db.prepare(`PRAGMA table_info(attempts)`).all<{ name: string }>(),
       db.prepare(`PRAGMA table_info(access_requests)`).all<{ name: string }>(),
       db.prepare(`PRAGMA table_info(app_users)`).all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(question_import_job_chunks)`).all<{ name: string }>(),
     ]);
 
   const tableSet = new Set((tablesRes.results ?? []).map((r) => r.name));
@@ -418,11 +448,15 @@ async function verifySchemaCompleteness(db: D1DatabaseLike): Promise<void> {
   const aCols = new Set((attemptsCols.results ?? []).map((r) => r.name));
   const rCols = new Set((reqCols.results ?? []).map((r) => r.name));
   const uCols = new Set((userCols.results ?? []).map((r) => r.name));
+  const cCols = new Set((chunkCols.results ?? []).map((r) => r.name));
   assert.equal(aCols.has('submission_started_at'), true);
   assert.equal(aCols.has('submission_lease_token'), true);
   assert.equal(aCols.has('submission_lease_expires_at'), true);
   assert.equal(rCols.has('decision_nonce'), true);
   assert.equal(uCols.has('block_scope'), true);
+  assert.equal(cCols.has('payload_sha256'), true);
+  assert.equal(cCols.has('claim_token'), true);
+  assert.equal(cCols.has('committed_row_indices_json'), true);
 }
 
 async function runRestoreDrill(): Promise<void> {
@@ -453,18 +487,28 @@ async function runRestoreDrill(): Promise<void> {
     }),
   );
 
+  const upgrade0003Mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: 'export default { fetch() { return new Response("upgrade0003"); } }',
+      d1Databases: { DB: `drill-upg0003-${crypto.randomUUID()}` },
+    }),
+  );
+
   try {
     const sourceDb = (await sourceMf.getD1Database('DB')) as unknown as D1DatabaseLike;
     const targetDb = (await targetMf.getD1Database('DB')) as unknown as D1DatabaseLike;
     const upgradeDb = (await upgradeMf.getD1Database('DB')) as unknown as D1DatabaseLike;
+    const upgrade0003Db = (await upgrade0003Mf.getD1Database('DB')) as unknown as D1DatabaseLike;
 
     // ------------------------------------------------------------------
-    // Path A: Clean DB 0001 + 0002 + 0003 -> Seed -> Backup -> Restore
+    // Path A: Clean DB 0001 + 0002 + 0003 + 0004 -> Seed -> Backup -> Restore
     // ------------------------------------------------------------------
     await applyMigrationFile(sourceDb, MIGRATION_0001_PATH);
     await applyMigrationFile(sourceDb, MIGRATION_0002_PATH);
     await applyMigrationFile(sourceDb, MIGRATION_0003_PATH);
-    await seedSourceDatabase(sourceDb, true);
+    await applyMigrationFile(sourceDb, MIGRATION_0004_PATH);
+    await seedSourceDatabase(sourceDb, { include0003Data: true, include0004Data: true });
 
     const exportedSql = await exportDataSqlFromDatabase(sourceDb);
     fs.writeFileSync(backupFilePath, exportedSql, 'utf8');
@@ -473,6 +517,7 @@ async function runRestoreDrill(): Promise<void> {
     await applyMigrationFile(targetDb, MIGRATION_0001_PATH);
     await applyMigrationFile(targetDb, MIGRATION_0002_PATH);
     await applyMigrationFile(targetDb, MIGRATION_0003_PATH);
+    await applyMigrationFile(targetDb, MIGRATION_0004_PATH);
 
     const backupContent = fs.readFileSync(backupFilePath, 'utf8');
     const restoreStatements = unstable_splitSqlQuery(backupContent)
@@ -532,12 +577,13 @@ async function runRestoreDrill(): Promise<void> {
     );
 
     // ------------------------------------------------------------------
-    // Path B: Existing DB (0001 + 0002 with live rows) -> Upgrade to 0003
+    // Path B: Existing DB (0001 + 0002 with live rows) -> Upgrade 0003 -> 0004
     // ------------------------------------------------------------------
     await applyMigrationFile(upgradeDb, MIGRATION_0001_PATH);
     await applyMigrationFile(upgradeDb, MIGRATION_0002_PATH);
-    await seedSourceDatabase(upgradeDb, false);
+    await seedSourceDatabase(upgradeDb, { include0003Data: false, include0004Data: false });
     await applyMigrationFile(upgradeDb, MIGRATION_0003_PATH);
+    await applyMigrationFile(upgradeDb, MIGRATION_0004_PATH);
 
     await verifySchemaCompleteness(upgradeDb);
     const upgradeFkRes = await upgradeDb
@@ -553,6 +599,27 @@ async function runRestoreDrill(): Promise<void> {
     assert.equal(preservedAttempt?.status, 'submitted');
     assert.equal(preservedAttempt?.submission_started_at, null);
 
+    // ------------------------------------------------------------------
+    // Path C: Existing DB (0001 + 0002 + 0003 with live rows) -> Upgrade to 0004
+    // ------------------------------------------------------------------
+    await applyMigrationFile(upgrade0003Db, MIGRATION_0001_PATH);
+    await applyMigrationFile(upgrade0003Db, MIGRATION_0002_PATH);
+    await applyMigrationFile(upgrade0003Db, MIGRATION_0003_PATH);
+    await seedSourceDatabase(upgrade0003Db, { include0003Data: true, include0004Data: false });
+    await applyMigrationFile(upgrade0003Db, MIGRATION_0004_PATH);
+
+    await verifySchemaCompleteness(upgrade0003Db);
+    const upgrade0003FkRes = await upgrade0003Db
+      .prepare(`PRAGMA foreign_key_check`)
+      .all<Record<string, unknown>>();
+    assert.equal((upgrade0003FkRes.results ?? []).length, 0);
+
+    const preservedJob = await upgrade0003Db
+      .prepare(`SELECT id, status, imported_count FROM question_import_jobs WHERE id = 'job-drill-1'`)
+      .first<{ id: string; status: string; imported_count: number }>();
+    assert.equal(preservedJob?.status, 'completed');
+    assert.equal(Number(preservedJob?.imported_count), 1);
+
     console.log(
       JSON.stringify(
         {
@@ -562,6 +629,7 @@ async function runRestoreDrill(): Promise<void> {
           foreignKeyViolations: fkViolations.length,
           restoredStatements: restoreStatements.length,
           upgradePathVerified: true,
+          upgradeFrom0003To0004Verified: true,
           snapshotVerified: true,
           immutabilityTriggersVerified: true,
           rowCounts: targetCounts,
@@ -575,6 +643,7 @@ async function runRestoreDrill(): Promise<void> {
       sourceMf.dispose(),
       targetMf.dispose(),
       upgradeMf.dispose(),
+      upgrade0003Mf.dispose(),
     ]);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -10,6 +10,7 @@ import { handleApiRequest, type WorkerEnv } from '../worker/index';
 const MIGRATION_0001_PATH = path.resolve(process.cwd(), 'migrations', '0001_auth_core.sql');
 const MIGRATION_0002_PATH = path.resolve(process.cwd(), 'migrations', '0002_business_schema.sql');
 const MIGRATION_0003_PATH = path.resolve(process.cwd(), 'migrations', '0003_phase_c0_hardening.sql');
+const MIGRATION_0004_PATH = path.resolve(process.cwd(), 'migrations', '0004_question_import_chunk_idempotency.sql');
 
 async function applySqlFile(db: D1DatabaseLike, filePath: string): Promise<void> {
   const raw = fs.readFileSync(filePath, 'utf8');
@@ -67,6 +68,7 @@ async function runLoadHarness(): Promise<void> {
     await applySqlFile(db, MIGRATION_0001_PATH);
     await applySqlFile(db, MIGRATION_0002_PATH);
     await applySqlFile(db, MIGRATION_0003_PATH);
+    await applySqlFile(db, MIGRATION_0004_PATH);
 
     const tokens = new Map<string, VerifiedTokenIdentity>();
     tokens.set('tok-owner', {

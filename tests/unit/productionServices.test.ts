@@ -388,6 +388,43 @@ test('splitImportContentIntoChunks & ApiDataService.commitQuestionImport chunk 5
   assert.equal(progressEvents[progressEvents.length - 1], 500);
 });
 
+test('ApiDataService.commitQuestionImport fails immediately on non-recoverable 409 CHUNK_PAYLOAD_MISMATCH without retrying', async () => {
+  const header =
+    'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status';
+  const csv = `${header}\nQ-1,top-1,easy,"Câu hỏi 1?",A1,B1,C1,D1,A,Giải thích,published`;
+  let calls = 0;
+
+  const client = new ApiClient({
+    getToken: async () => 'tok-teacher',
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'CONFLICT',
+            message: 'Chunk payload hash mismatch',
+            details: { reason: 'CHUNK_PAYLOAD_MISMATCH', recoverable: false },
+          },
+        }),
+        { status: 409 },
+      );
+    },
+  });
+
+  const apiData = new ApiDataService(client);
+  await assert.rejects(
+    () =>
+      apiData.commitQuestionImport({
+        format: 'csv',
+        content: csv,
+        defaultTopicId: 'top-1',
+        idempotencyKey: 'fixed-idem-key',
+      }),
+    (err: unknown) => err instanceof ApiClientError && err.status === 409 && err.code === 'CONFLICT',
+  );
+  assert.equal(calls, 1, 'Non-recoverable 409 CHUNK_PAYLOAD_MISMATCH must never be retried');
+});
+
 test('MockDataService.startAttempt rejects client passThresholdPercent override in Demo Mode too', async () => {
   const store = new MockDemoStore(createMemoryStorage());
   const auth = new MockAuthService(store);

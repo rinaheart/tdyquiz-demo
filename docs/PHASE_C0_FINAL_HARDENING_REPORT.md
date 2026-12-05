@@ -10,9 +10,10 @@
 ## 1. Baseline Reference
 
 - **GitHub Repository:** `https://github.com/rinaheart/tdyquiz-demo` (branch `main`)
-- **Baseline Commit:** `c552c1a54135437c4b74d8bea1f6b146d428a3b5`
-- **Prior CI Run:** GitHub Actions Run #14 (`47465286126`)
-- **Workspace Condition:** Local workspace does not contain `.git`; therefore no commit SHA or post-push CI run number is fabricated for the Phase C.0 hardening diff until the user commits and pushes.
+- **Pre-C.0 Baseline Commit:** `c552c1a54135437c4b74d8bea1f6b146d428a3b5` (GitHub Actions Run #14: `47465286126`)
+- **Pushed Phase C.0 Commit:** `3b8de06028c99d73363b5a81c1d5e556514c3b9c`
+- **Post-Push Phase C.0 CI Verification:** GitHub Actions Run #15 (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47488947146`) — **`ubuntu-latest` PASS** & **`windows-latest` PASS**.
+- **Phase C.0.1 Follow-Up Closure:** Remaining verification and consistency gaps identified after Run #15 (full guarded staging load runner, 30s lease TTL code/doc unification, migration `0004` chunk SHA-256 idempotency, Custom Domain operational checks, and documentation reconciliation) are documented in [`docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md`](PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md).
 
 ---
 
@@ -90,7 +91,7 @@
 - **`POST /api/access-requests/:id/approve` & `reject`:** Atomic `decision_nonce` lease-and-claim (`409 REQUEST_ALREADY_REVIEWED`), enforces teacher class scope including `overrideClassId` (`403 FORBIDDEN`).
 - **`PATCH / DELETE /api/allowlist/:id` & `POST /api/owner/users/:userId/block-scope`:** Reconciles `class_memberships` (`suspended`) and enforces `block_scope = 'global'` non-bypass.
 - **`/api/teacher/questions/**`:** Enforces Option B Scoped Teacher Question Bank (`403 FORBIDDEN` outside teacher's assigned classes' courses).
-- **`POST /api/teacher/questions/import/commit`:** Max **40 questions/request** (`400 VALIDATION_ERROR` above cap); supports `jobId`, `idempotencyKey`, `chunkIndex`, `totalChunks`, `totalRows`, `chunkKey`, durable partial receipts, and truthful audit counts.
+- **`POST /api/teacher/questions/import/commit`:** Max **40 questions/request** (`400 VALIDATION_ERROR` above cap); supports `idempotencyKey`, `chunkIndex`, `totalChunks`, `totalRows`, durable partial receipts, and truthful audit counts *(reconciled in Phase C.0.1: server computes canonical SHA-256 `payload_sha256` per `(idempotencyKey, chunkIndex)` in migration `0004` `question_import_job_chunks` — no separate `jobId`/`chunkKey` request fields are used)*.
 - **`POST /api/attempts` & `PUT /responses` & `POST /flags` & `POST /submit`:** Rejects client `passThresholdPercent` (`400 VALIDATION_ERROR`); late response/flag writes return `409 ATTEMPT_NOT_IN_PROGRESS`; concurrent active finalization returns `409 ATTEMPT_FINALIZING`.
 
 ---
@@ -139,8 +140,8 @@
 
 | Command | Environment | Classification | Target | Status |
 |---|---|---|---|---|
-| `bun run load:test:local` | Local Miniflare + D1 (`scripts/loadTestHarness.ts`) | **Local Concurrency Smoke Test** (in-process, default 15 concurrent users) | `https://quiz.tdy.io.vn` in-memory harness | **PASS (Verified locally)** |
-| `bun run load:test:staging` | Remote Staging (`scripts/loadTestStaging.ts`) | **Real 50/100/150 CCU Load Harness** (guarded: requires `LOAD_TEST_TARGET=staging` & explicit staging hostname allowlist) | Staging URL only (refuses production) | **`PENDING` (Not executed)** |
+| `bun run load:test:local` | Local Miniflare + D1 (`scripts/loadTestHarness.ts`) | **Local Concurrency Smoke Test** (in-process, default 15 concurrent users) | In-memory Miniflare harness | **PASS (Verified locally)** |
+| `bun run load:test:staging` | Remote Staging (`scripts/loadTestStaging.ts`) | **Guarded Staging Load Test Runner** (in Phase C.0 was config-guard stub; upgraded in Phase C.0.1 to real HTTPS 50/100/150 CCU runner with strict allowlist & `tdy.io.vn` production refusal) | Staging URL only (refuses production) | **`PENDING` (Not executed)** |
 
 ---
 
@@ -172,11 +173,11 @@
 
 ## 15. Remaining External Dependencies (User Actions Required)
 
-1. **Git Commit, Push & GitHub Actions CI:** Commit and push local changes to `main` so GitHub Actions executes `.github/workflows/ci.yml` on both `ubuntu-latest` and `windows-latest`. *(Current remote Ubuntu/Windows CI verification for Phase C.0 is `PENDING`).*
+1. **GitHub Actions CI Status:** Phase C.0 commit `3b8de06028c99d73363b5a81c1d5e556514c3b9c` **PASSED** GitHub Actions Run #15 (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47488947146`) on both `ubuntu-latest` and `windows-latest`. *(Subsequent Phase C.0.1 local changes remain unpushed until the user commits and pushes; see `docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md`.)*
 2. **Firebase Console Provisioning:** Configure Google Sign-In, Authorized Domain (`quiz.tdy.io.vn`), and obtain Web App `VITE_FIREBASE_*` config. *(Remote Firebase not tested).*
-3. **Cloudflare D1 & Secrets Provisioning:** Run `bunx wrangler d1 create tdyquiz-prod`, populate `wrangler.production.jsonc` (`database_id`, `FIREBASE_PROJECT_ID` in `vars`), set secret via `bunx wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.production.jsonc`, and run `bun run d1:migrate:remote`. *(Remote D1 not tested).*
-4. **Production Frontend Env & Worker Deploy:** Populate `.env.production-app.local`, run `bun run build:production && bun run verify:bundle:production`, then run `bunx wrangler deploy --config wrangler.production.jsonc` under Cloudflare DNS control for `tdy.io.vn`. *(Cloudflare Custom Domain & Production not deployed).*
-5. **Post-Deploy & Staging Benchmarks:** Verify live `GET /api/health`, `GET /api/ready`, perform One-Time Owner Bootstrap at `https://quiz.tdy.io.vn/login`, and execute `bun run load:test:staging` for real 50/100/150 CCU numbers. *(Staging load test not executed).*
+3. **Cloudflare D1 & Secrets Provisioning:** Run `bunx wrangler d1 create tdyquiz-prod`, populate `wrangler.production.jsonc` (`database_id`, `FIREBASE_PROJECT_ID` in `vars`), set secret via `bunx wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.production.jsonc`, and run `bun run d1:migrate:remote` (migrations `0001`–`0004`). *(Remote D1 not tested).*
+4. **Production Frontend Env & Worker Deploy:** Populate `.env.production-app.local`, run `bun run build:production && bun run verify:bundle:production`, verify Cloudflare DNS zone ownership for `tdy.io.vn` with no conflicting `CNAME` on `quiz.tdy.io.vn`, then run `bunx wrangler deploy --config wrangler.production.jsonc`. *(Cloudflare Custom Domain & Production not deployed).*
+5. **Post-Deploy & Staging Benchmarks:** Verify live `GET /api/health`, `GET /api/ready`, perform One-Time Owner Bootstrap at `https://quiz.tdy.io.vn/login`, and execute `bun run load:test:staging` against a dedicated staging environment for real 50/100/150 CCU numbers. *(Staging load test not executed).*
 
 ---
 
@@ -185,20 +186,20 @@
 | Category | Status | Evidence |
 |---|---|---|
 | Access Request concurrency & class auth | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L1) |
-| Attempt finalization lease & recovery | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L2) |
+| Attempt finalization lease & recovery | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L2 — 30s TTL unified in Phase C.0.1) |
 | Allowlist reconciliation & global block | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L3) |
 | Identity integrity & session sync | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L4), `d1AuthIntegration.test.ts` |
 | Server-controlled grading policy | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L5), `productionServices.test.ts` |
 | Scoped Teacher Question Bank (Option B) | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L6) |
-| Chunked import budget (`<=40`) & idempotency | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L7), `productionServices.test.ts` |
+| Chunked import budget (`<=40`) & idempotency | **PASS** | `tests/unit/phaseC0Hardening.test.ts` (L7 + L8 SHA-256 chunk verification in Phase C.0.1) |
 | Firebase frontend auth & bundle isolation | **PASS** | `productionServices.test.ts`, `verify:bundle:production` (`0` violations) |
 | Wrangler & Vite deployment config | **PASS** | `bun run verify:config`, negative/positive `build:production` checks |
-| Local D1 migration & restore drill | **PASS** | `bun run d1:migrate:local`, `bun run restore:drill:local` (21 tables, 7 triggers) |
+| Local D1 migration & restore drill | **PASS** | `bun run d1:migrate:local`, `bun run restore:drill:local` (21 tables in C.0; 22 tables in C.0.1) |
 | Worker smoke & local concurrency smoke | **PASS** | `bun run smoke:worker`, `bun run load:test:local` |
-| Ubuntu & Windows GitHub CI (post-Phase C.0 push) | **PENDING** | Awaiting user `git push` |
+| Ubuntu & Windows GitHub CI (Phase C.0 commit `3b8de060`) | **PASS** | GitHub Actions Run #15 (`47488947146`) — Ubuntu + Windows PASS |
 | Remote Firebase / Remote D1 / Custom Domain | **PENDING** | Not run (external credentials & Cloudflare provisioning required) |
-| Staging Load Test (50/100/150 CCU) | **PENDING** | Not run (`scripts/loadTestStaging.ts` ready for user staging) |
+| Staging Load Test (50/100/150 CCU) | **PENDING** | Not executed (`scripts/loadTestStaging.ts` implemented & unit-tested in Phase C.0.1) |
 | Production Deployment (`quiz.tdy.io.vn`) | **PENDING** | Not deployed |
 
-### Final Readiness Decision: **`IMPLEMENTATION_COMPLETE_LOCAL_VERIFIED`**
-All P1 security, concurrency, data-consistency, authorization, import-budget, and deployment-config findings are implemented and verified across local Miniflare D1 (`83/83` tests passing, `0` skipped), local restore drill, production bundle isolation (`0` violations), and Worker smoke tests. External remote provisioning, GitHub CI execution after push, and remote staging verification remain for the user to perform.
+### Final Readiness Decision (Phase C.0 Baseline): **`PHASE_C0_CI_VERIFIED_PENDING_REMOTE_DEPLOY`**
+Phase C.0 commit `3b8de06028c99d73363b5a81c1d5e556514c3b9c` passed GitHub Actions Run #15 across Ubuntu and Windows. Subsequent verification closure refinements (Phase C.0.1) are tracked in `docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md`. External remote provisioning, staging execution, and production cutover remain for the user to perform.

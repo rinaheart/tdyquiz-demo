@@ -56,13 +56,13 @@ Tài liệu này hướng dẫn từng bước triển khai **TdyQuiz Production
 
 ---
 
-## 4. Áp dụng Migration D1 (`0001` + `0002` + `0003`)
+## 4. Áp dụng Migration D1 (`0001` + `0002` + `0003` + `0004`)
 
 1. Kiểm tra danh sách migration chờ áp dụng trên D1 Production:
    ```bash
    bunx wrangler d1 migrations list tdyquiz-prod --remote --config wrangler.production.jsonc
    ```
-2. Áp dụng đầy đủ cả ba migration (`0001_auth_core.sql`, `0002_business_schema.sql`, và `0003_phase_c0_hardening.sql` — tổng cộng **21 bảng + 7 triggers**):
+2. Áp dụng đầy đủ cả bốn migration (`0001_auth_core.sql`, `0002_business_schema.sql`, `0003_phase_c0_hardening.sql`, và `0004_question_import_chunk_idempotency.sql` — tổng cộng **22 bảng + 7 triggers**):
    ```bash
    bun run d1:migrate:remote
    ```
@@ -93,12 +93,19 @@ Tài liệu này hướng dẫn từng bước triển khai **TdyQuiz Production
 
 ## 6. Deploy lên Cloudflare Workers Custom Domain (`quiz.tdy.io.vn`)
 
-1. Đảm bảo zone DNS `tdy.io.vn` đang nằm dưới quyền quản lý DNS của cùng tài khoản Cloudflare này.
-2. Triển khai Worker cùng gói tài nguyên tĩnh `dist/`:
+### 6.1. Điều kiện tiên quyết bắt buộc cho Custom Domain (`custom_domain: true`)
+Trước khi chạy `wrangler deploy`, người vận hành phải kiểm tra đủ 4 điều kiện sau trên Cloudflare Dashboard:
+1. **Quyền sở hữu zone DNS:** Zone DNS `tdy.io.vn` phải ở trạng thái **Active** và thuộc chính tài khoản Cloudflare đang chạy `bunx wrangler deploy`.
+2. **Không tồn tại bản ghi `CNAME` xung đột trên `quiz.tdy.io.vn`:** Mở **DNS → Records** của zone `tdy.io.vn` và đảm bảo **không** có bản ghi `CNAME` (hoặc `A`/`AAAA` thủ công xung đột) đang gắn cho hostname `quiz.tdy.io.vn`. Nếu có bản ghi cũ, xóa trước khi deploy để Cloudflare cấp phát bản ghi Custom Domain sạch.
+3. **Cấp phát DNS & TLS tự động:** Cấu hình trong `wrangler.production.jsonc` (`"routes": [{ "pattern": "quiz.tdy.io.vn", "custom_domain": true }]`) hướng dẫn Cloudflare **tự động tạo bản ghi DNS quản trị nội bộ và tự động cấp phát chứng chỉ TLS** cho Worker.
+4. **Phân biệt với Worker Route thông thường:** Khác với Worker Route kiểu cũ (`{ "pattern": "quiz.tdy.io.vn/*", "zone_name": "tdy.io.vn" }` vốn yêu cầu người dùng tự tạo sẵn bản ghi DNS proxied và không tự tạo Custom Domain origin), **tuyệt đối không** thêm wildcard `/*` hay trường `zone_name` vào mục `custom_domain: true`.
+
+### 6.2. Triển khai Worker & Static Assets
+1. Triển khai Worker cùng gói tài nguyên tĩnh `dist/`:
    ```bash
    bunx wrangler deploy --config wrangler.production.jsonc
    ```
-3. Với `"custom_domain": true` trên pattern `"quiz.tdy.io.vn"`, Cloudflare tự động cấp phát bản ghi DNS và chứng chỉ TLS cho Custom Domain, đồng thời định tuyến Worker-first cho `/api/*`, `/api` và SPA fallback cho mọi tuyến còn lại (`not_found_handling: "single-page-application"`).
+2. Xác nhận trong **Workers & Pages → `tdyquiz` → Settings → Domains & Routes** rằng `quiz.tdy.io.vn` hiển thị trạng thái **Active** với loại **Custom Domain**, đồng thời `/api/*`, `/api` chạy Worker-first và mọi đường dẫn SPA còn lại fallback về `index.html` (`not_found_handling: "single-page-application"`).
 
 ---
 
@@ -109,11 +116,11 @@ Tài liệu này hướng dẫn từng bước triển khai **TdyQuiz Production
    curl -i https://quiz.tdy.io.vn/api/health
    ```
    Kỳ vọng: `HTTP/2 200`, `{"ok":true}`.
-2. Kiểm tra trạng thái sẵn sàng của 21 bảng D1, 7 triggers, schema `0003`, `FIREBASE_PROJECT_ID` và `ownerConfigured`:
+2. Kiểm tra trạng thái sẵn sàng của 22 bảng D1, 7 triggers, schema `0003`, schema `0004`, `FIREBASE_PROJECT_ID` và `ownerConfigured`:
    ```bash
    curl -i https://quiz.tdy.io.vn/api/ready
    ```
-   Kỳ vọng: `HTTP/2 200` kèm `"ready":true`, `"presentTablesCount":21`, `"presentTriggersCount":7`, `"checks":{"schema0003":true,"firebaseProjectId":true,"ownerConfigured":true,...}`.
+   Kỳ vọng: `HTTP/2 200` kèm `"ready":true`, `"presentTablesCount":22`, `"presentTriggersCount":7`, `"checks":{"schema0003":true,"schema0004":true,"firebaseProjectId":true,"ownerConfigured":true,...}`.
 3. Mở trình duyệt truy cập `https://quiz.tdy.io.vn/login`:
    - Đăng nhập bằng tài khoản Google trùng với `INITIAL_OWNER_EMAIL` (Worker Secret).
    - Hệ thống hiển thị màn hình xác nhận **"Khởi tạo tài khoản Owner hệ thống"**.

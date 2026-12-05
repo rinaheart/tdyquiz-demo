@@ -126,7 +126,7 @@ export async function dispatchBusinessApiRoute(
 
   try {
     // ------------------------------------------------------------------
-    // 1. GET /api/ready (Readiness probe checking all 21 D1 tables & 7 triggers)
+    // 1. GET /api/ready (Readiness probe checking all 22 D1 tables & 7 triggers)
     // ------------------------------------------------------------------
     if (pathname === '/api/ready') {
       if (method !== 'GET') {
@@ -159,6 +159,7 @@ export async function dispatchBusinessApiRoute(
               schemaTables: false,
               schemaTriggers: false,
               schema0003: false,
+              schema0004: false,
               firebaseProjectId: hasProjectId,
               initialOwnerEmail: hasOwnerEmail,
               ownerBootstrapped: false,
@@ -188,6 +189,7 @@ export async function dispatchBusinessApiRoute(
             schemaTables: readiness.missingTables.length === 0,
             schemaTriggers: readiness.missingTriggers.length === 0,
             schema0003: readiness.schema0003Ready,
+            schema0004: readiness.schema0004Ready,
             firebaseProjectId: hasProjectId,
             initialOwnerEmail: hasOwnerEmail,
             ownerBootstrapped: readiness.ownerBootstrapped,

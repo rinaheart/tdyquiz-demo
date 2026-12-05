@@ -36,7 +36,7 @@ jobs:
       - name: Validate deployment config templates
         run: bun run verify:config
 
-      - name: Verify local D1 migrations (0001 + 0002 + 0003)
+      - name: Verify local D1 migrations (0001 + 0002 + 0003 + 0004)
         run: bun run d1:migrate:local
 
       - name: Run unit and local D1 integration tests

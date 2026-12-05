@@ -51,18 +51,18 @@
         | Parameterized Prepared Statements + Strict Identifier Whitelisting
         v
 =================== RANH GIỚI TIN CẬY SỐ 2 (DATA TRUST BOUNDARY) ================
-  [Database Layer (Cloudflare D1 — 21 bảng tổng cộng = 20 bảng trong 0001+0002 + bảng question_import_jobs & các cột hardening trong 0003)]
+  [Database Layer (Cloudflare D1 — 22 bảng tổng cộng = 20 bảng trong 0001+0002 + bảng question_import_jobs & cột hardening trong 0003 + bảng question_import_job_chunks trong 0004)]
         |
         +-- Bảng 0 (1 bảng quản lý trạng thái hệ thống):
         |     system_settings (Lưu one-time marker 'owner_bootstrapped' + Trigger Guard)
-        +-- Bảng 1–20 (20 bảng nghiệp vụ & vận hành):
+        +-- Bảng 1–21 (21 bảng nghiệp vụ & vận hành):
               1-2.   app_users (kèm block_scope) & user_identities (UUID nội bộ <-> Firebase UID)
               3-6.   classes, email_allowlist, class_memberships, access_requests (kèm decision_nonce)
               7-11.  courses, course_classes, chapters, lessons, topics (passThresholdPercent server-only)
               12-13. questions & question_options (~500 câu + correct_option_id bí mật; Option B Scoped cho Teacher)
-              14-18. exam_sessions, attempts (kèm finalization lease), attempt_items, attempt_responses, attempt_results
+              14-18. exam_sessions, attempts (kèm finalization lease 30s), attempt_items, attempt_responses, attempt_results
               19.    audit_logs (Nhật ký append-only có trigger bảo vệ chống UPDATE/DELETE)
-              20.    question_import_jobs (Theo dõi import đa chunk bền vững & idempotency)
+              20-21. question_import_jobs & question_import_job_chunks (Import đa chunk bền vững + kiểm chứng SHA-256 chống sai lệch payload khi retry)
 ================================================================================
 ```
 

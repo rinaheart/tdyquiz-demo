@@ -14,6 +14,7 @@ import {
   type VerifiedPrincipal,
 } from '../../worker/middleware/authMiddleware';
 import {
+  DEFAULT_SUBMISSION_LEASE_TTL_MS,
   saveAttemptResponseMonotonic,
   submitPracticeAttemptWithOptions,
   toggleAttemptQuestionFlag,
@@ -22,6 +23,7 @@ import {
 const MIGRATION_0001_PATH = path.resolve(process.cwd(), 'migrations', '0001_auth_core.sql');
 const MIGRATION_0002_PATH = path.resolve(process.cwd(), 'migrations', '0002_business_schema.sql');
 const MIGRATION_0003_PATH = path.resolve(process.cwd(), 'migrations', '0003_phase_c0_hardening.sql');
+const MIGRATION_0004_PATH = path.resolve(process.cwd(), 'migrations', '0004_question_import_chunk_idempotency.sql');
 
 async function applySqlFile(db: D1DatabaseLike, filePath: string): Promise<void> {
   const raw = fs.readFileSync(filePath, 'utf8');
@@ -59,6 +61,7 @@ async function createHardeningHarness(): Promise<TestHarness> {
     await applySqlFile(db, MIGRATION_0001_PATH);
     await applySqlFile(db, MIGRATION_0002_PATH);
     await applySqlFile(db, MIGRATION_0003_PATH);
+    await applySqlFile(db, MIGRATION_0004_PATH);
 
     const tokens = new Map<string, VerifiedTokenIdentity>();
     const verifier: TokenVerifier = {
@@ -620,7 +623,9 @@ test('L2: Attempt finalization lease lock, preflight/submit interleaving for sav
     assert.equal(resAfterSubmit.status, 200);
     assert.equal(resAfterSubmit.json.correctCount, 1);
 
-    // Attempt #2: Crash after lease acquisition + expired-lease recovery + simultaneous dual submit
+    // Attempt #2: 30s Lease TTL verification (unexpired block, exact 30s expiry reclaim, stale worker rejection, crash recovery & concurrent submit convergence)
+    assert.equal(DEFAULT_SUBMISSION_LEASE_TTL_MS, 30_000);
+
     const start2 = await harness.callApi('/api/attempts/start', {
       method: 'POST',
       token: 'tok-sv1',
@@ -641,16 +646,34 @@ test('L2: Attempt finalization lease lock, preflight/submit interleaving for sav
       body: { questionId: qs2[1].id, selectedOptionId: 'A', clientRevision: 1 },
     });
 
-    // Simulate Worker crash right after acquiring lease
+    const t0 = Date.parse('2026-12-05T10:00:00.000Z');
+
+    // Simulate Worker crash right after acquiring lease at t0 (expires at t0 + 30_000ms)
     await assert.rejects(
       () =>
         submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt2Id, {
           failAfterLeaseAcquire: true,
+          nowMs: () => t0,
         }),
       /SIMULATED_FINALIZATION_CRASH_AFTER_LEASE/,
     );
 
-    // While lease is active, autosaves & flags remain blocked (409)
+    // 1. While lease is unexpired (t0 + 29_999ms): second submit MUST NOT claim lease (409 ATTEMPT_FINALIZING + Retry-After)
+    await assert.rejects(
+      () =>
+        submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt2Id, {
+          maxWaitPolls: 0,
+          nowMs: () => t0 + DEFAULT_SUBMISSION_LEASE_TTL_MS - 1,
+        }),
+      (err: unknown) =>
+        err instanceof ApiHttpError &&
+        err.status === 409 &&
+        err.code === 'ATTEMPT_FINALIZING' &&
+        err.headers?.['retry-after'] === '3' &&
+        (err.details as Record<string, unknown> | undefined)?.leaseTtlSeconds === 30,
+    );
+
+    // 2. While lease is active (and after crash before reclaim), both autosave and flag remain blocked (409)
     const blockedSaveDuringLease = await harness.callApi(`/api/attempts/${attempt2Id}/responses`, {
       method: 'PUT',
       token: 'tok-sv1',
@@ -658,27 +681,112 @@ test('L2: Attempt finalization lease lock, preflight/submit interleaving for sav
     });
     assert.equal(blockedSaveDuringLease.status, 409);
 
-    // Simulate lease TTL expiry -> two simultaneous retry submits converge to 1 identical result
-    await harness.db
-      .prepare(`UPDATE attempts SET submission_lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1`)
-      .bind(attempt2Id)
-      .run();
+    const blockedFlagDuringLease = await harness.callApi(
+      `/api/attempts/${attempt2Id}/flags/${qs2[2].id}`,
+      {
+        method: 'POST',
+        token: 'tok-sv1',
+      },
+    );
+    assert.equal(blockedFlagDuringLease.status, 409);
 
+    // 3. After exact 30_000ms expiry: two simultaneous retry submits reclaim and converge to 1 identical result
+    const tExpired = t0 + DEFAULT_SUBMISSION_LEASE_TTL_MS;
     const [subA, subB] = await Promise.all([
-      harness.callApi(`/api/attempts/${attempt2Id}/submit`, { method: 'POST', token: 'tok-sv1' }),
-      harness.callApi(`/api/attempts/${attempt2Id}/submit`, { method: 'POST', token: 'tok-sv1' }),
+      submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt2Id, {
+        nowMs: () => tExpired,
+      }),
+      submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt2Id, {
+        nowMs: () => tExpired,
+      }),
     ]);
-    assert.equal(subA.status, 200);
-    assert.equal(subB.status, 200);
-    assert.equal(subA.json.correctCount, 2);
-    assert.equal(subB.json.correctCount, 2);
-    assert.equal(subA.json.submittedAt, subB.json.submittedAt);
+    assert.equal(subA.correctCount, 2);
+    assert.equal(subB.correctCount, 2);
+    assert.equal(subA.scorePercent, subB.scorePercent);
+    assert.equal(subA.submittedAt, subB.submittedAt);
+
+    // 4. Repeated idempotent submit returns exact same result and only 1 attempt_results row exists
+    const repeatSubmit = await harness.callApi(`/api/attempts/${attempt2Id}/submit`, {
+      method: 'POST',
+      token: 'tok-sv1',
+    });
+    assert.equal(repeatSubmit.status, 200);
+    assert.equal(repeatSubmit.json.submittedAt, subA.submittedAt);
+    assert.equal(repeatSubmit.json.scorePercent, subA.scorePercent);
 
     const resultsCount = await harness.db
       .prepare(`SELECT COUNT(*) AS cnt FROM attempt_results WHERE attempt_id = ?1`)
       .bind(attempt2Id)
       .first<{ cnt: number }>();
     assert.equal(Number(resultsCount?.cnt), 1);
+
+    // Attempt #3: Stale worker MUST NOT finalize after its lease token is superseded by a newer reclaim
+    const start3 = await harness.callApi('/api/attempts/start', {
+      method: 'POST',
+      token: 'tok-sv1',
+      body: { topicId: topicAId, forceNew: true },
+    });
+    assert.equal(start3.status, 201);
+    const attempt3Id = (start3.json.attempt as { id: string }).id;
+    const qs3 = start3.json.questions as Array<{ id: string }>;
+
+    await harness.callApi(`/api/attempts/${attempt3Id}/responses`, {
+      method: 'PUT',
+      token: 'tok-sv1',
+      body: { questionId: qs3[0].id, selectedOptionId: 'A', clientRevision: 1 },
+    });
+
+    let staleWorkerToken = '';
+    await assert.rejects(
+      () =>
+        submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt3Id, {
+          nowMs: () => t0,
+          beforeFinalizeHook: async (leaseToken) => {
+            staleWorkerToken = leaseToken;
+            // Worker B reclaims the expired lease at t0 + 30_000ms (holding active lease tokenB)
+            await assert.rejects(
+              () =>
+                submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt3Id, {
+                  nowMs: () => t0 + DEFAULT_SUBMISSION_LEASE_TTL_MS,
+                  failAfterLeaseAcquire: true,
+                }),
+              /SIMULATED_FINALIZATION_CRASH_AFTER_LEASE/,
+            );
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ApiHttpError &&
+        err.status === 409 &&
+        err.code === 'ATTEMPT_FINALIZING' &&
+        (err.details as Record<string, unknown> | undefined)?.reason === 'LEASE_TOKEN_SUPERSEDED',
+    );
+    assert.ok(staleWorkerToken.length > 0);
+
+    // Verify stale worker wrote ZERO attempt_results and attempt3 is still in_progress under Worker B's token
+    const attempt3StateAfterStale = await harness.db
+      .prepare(`SELECT status, submission_lease_token FROM attempts WHERE id = ?1`)
+      .bind(attempt3Id)
+      .first<{ status: string; submission_lease_token: string | null }>();
+    assert.equal(attempt3StateAfterStale?.status, 'in_progress');
+    assert.notEqual(attempt3StateAfterStale?.submission_lease_token, staleWorkerToken);
+
+    const attempt3ResultsBeforeRecovery = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM attempt_results WHERE attempt_id = ?1`)
+      .bind(attempt3Id)
+      .first<{ cnt: number }>();
+    assert.equal(Number(attempt3ResultsBeforeRecovery?.cnt), 0);
+
+    // Recovery worker after Worker B's lease expires finalizes cleanly and produces exactly 1 result
+    const recovered3 = await submitPracticeAttemptWithOptions(harness.db, sv1Principal, attempt3Id, {
+      nowMs: () => t0 + DEFAULT_SUBMISSION_LEASE_TTL_MS * 2,
+    });
+    assert.equal(recovered3.correctCount, 1);
+
+    const attempt3ResultsAfterRecovery = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM attempt_results WHERE attempt_id = ?1`)
+      .bind(attempt3Id)
+      .first<{ cnt: number }>();
+    assert.equal(Number(attempt3ResultsAfterRecovery?.cnt), 1);
   } finally {
     await harness.dispose();
   }
@@ -1285,6 +1393,589 @@ test('L7: Import max 40/request enforcement, 500-row chunked flow, retry idempot
       .first<{ status: string; imported_count: number }>();
     assert.equal(partialJob?.status, 'partial');
     assert.equal(partialJob?.imported_count, 8);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// ============================================================================
+// L8. WORKSTREAM C — CHUNK CONTENT HASH IDEMPOTENCY, CONCURRENCY & PARTIAL RECOVERY
+// ============================================================================
+test('L8: Question Import chunk SHA-256 verification, payload mismatch 409, concurrency races, partial recovery (with/without external_code) & multi-chunk status', async () => {
+  const harness = await createHardeningHarness();
+  try {
+    const { topicAId, topicBId } = await seedOwnerAndClasses(harness);
+
+    const header =
+      'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status';
+    const makeRow = (prefix: string, n: number, withExternalCode = true) =>
+      `${withExternalCode ? `${prefix}-${n}` : ''},${topicAId},easy,"Stem ${prefix} #${n}?",A,B,C,D,A,"Exp ${prefix} ${n}",published`;
+
+    // ------------------------------------------------------------------------
+    // 1 & 2 & 3. Same (idempotencyKey, chunkIndex):
+    //   - identical payload -> deduplicated: true, 0 duplicates, 0 extra audit
+    //   - different payload -> 409 CONFLICT (CHUNK_PAYLOAD_MISMATCH), 0 writes
+    //   - different chunkIndex -> commits cleanly with accurate totals
+    // ------------------------------------------------------------------------
+    const key1 = `idem-hash-${crypto.randomUUID()}`;
+    const chunk0A = [header, makeRow('H1', 1), makeRow('H1', 2)].join('\n');
+    const chunk0Different = [header, makeRow('H1-DIFF', 1), makeRow('H1-DIFF', 2)].join('\n');
+    const chunk1A = [header, makeRow('H1', 3), makeRow('H1', 4)].join('\n');
+
+    const c0First = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: chunk0A,
+        defaultTopicId: topicAId,
+        idempotencyKey: key1,
+        chunkIndex: 0,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+    });
+    assert.equal(c0First.status, 201);
+    assert.equal(c0First.json.deduplicated, false);
+    assert.equal(c0First.json.chunkImportedCount, 2);
+    assert.equal(c0First.json.importedCount, 2);
+    assert.equal(c0First.json.status, 'in_progress');
+    const job1Id = String(c0First.json.importJobId);
+
+    const auditsAfterFirst = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1 AND action = 'QUESTION_IMPORTED_CSV_JSON'`,
+      )
+      .bind(job1Id)
+      .first<{ cnt: number }>();
+    assert.equal(Number(auditsAfterFirst?.cnt), 1);
+
+    // Identical retry => deduplicated
+    const c0RetrySame = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: chunk0A,
+        defaultTopicId: topicAId,
+        idempotencyKey: key1,
+        chunkIndex: 0,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+    });
+    assert.equal(c0RetrySame.status, 201);
+    assert.equal(c0RetrySame.json.deduplicated, true);
+    assert.equal(c0RetrySame.json.chunkImportedCount, 0);
+    assert.equal(c0RetrySame.json.importedCount, 2);
+
+    // Different payload on same (idempotencyKey, chunkIndex=0) => 409 CHUNK_PAYLOAD_MISMATCH!
+    const c0RetryDiff = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: chunk0Different,
+        defaultTopicId: topicAId,
+        idempotencyKey: key1,
+        chunkIndex: 0,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+    });
+    assert.equal(c0RetryDiff.status, 409);
+    const diffErr = c0RetryDiff.json.error as { code: string; details?: Record<string, unknown> };
+    assert.equal(diffErr.code, 'CONFLICT');
+    assert.equal(diffErr.details?.reason, 'CHUNK_PAYLOAD_MISMATCH');
+
+    // Verify 0 extra questions, 0 job drift, 0 extra audit logs
+    const qAfterMismatch = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE topic_id = ?1`)
+      .bind(topicAId)
+      .first<{ cnt: number }>();
+    const auditsAfterMismatch = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1 AND action = 'QUESTION_IMPORTED_CSV_JSON'`,
+      )
+      .bind(job1Id)
+      .first<{ cnt: number }>();
+    assert.equal(Number(qAfterMismatch?.cnt), 2);
+    assert.equal(Number(auditsAfterMismatch?.cnt), 1);
+
+    // Different chunkIndex (chunk 1) commits cleanly & completes job
+    const c1Commit = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: chunk1A,
+        defaultTopicId: topicAId,
+        idempotencyKey: key1,
+        chunkIndex: 1,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+    });
+    assert.equal(c1Commit.status, 201);
+    assert.equal(c1Commit.json.deduplicated, false);
+    assert.equal(c1Commit.json.importedCount, 4);
+    assert.equal(c1Commit.json.chunksCommitted, 2);
+    assert.equal(c1Commit.json.status, 'completed');
+
+    // Job-level parameter mismatch (format or totalChunks changed) => 409 JOB_PARAMS_MISMATCH
+    const badTotalChunks = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: chunk1A,
+        defaultTopicId: topicAId,
+        idempotencyKey: key1,
+        chunkIndex: 1,
+        totalChunks: 3,
+        totalRows: 4,
+      },
+    });
+    assert.equal(badTotalChunks.status, 409);
+    assert.equal(
+      ((badTotalChunks.json.error as { details?: Record<string, unknown> }).details ?? {}).reason,
+      'JOB_PARAMS_MISMATCH',
+    );
+
+    // Unauthorized cross-teacher topic still returns 403 FORBIDDEN
+    const crossTeacherCommit = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: `${header}\nXB-1,${topicBId},easy,"Cross topic?",A,B,C,D,A,"Exp",published`,
+        defaultTopicId: topicBId,
+        idempotencyKey: `idem-forbid-${crypto.randomUUID()}`,
+        chunkIndex: 0,
+        totalChunks: 1,
+      },
+    });
+    assert.equal(crossTeacherCommit.status, 403);
+
+    // ------------------------------------------------------------------------
+    // 4. Concurrent retries of SAME (idempotencyKey, chunkIndex) + SAME payload
+    // ------------------------------------------------------------------------
+    const keyRaceSame = `idem-race-same-${crypto.randomUUID()}`;
+    const raceSameContent = [header, makeRow('RS', 1), makeRow('RS', 2), makeRow('RS', 3)].join('\n');
+    const [raceSame1, raceSame2] = await Promise.all([
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: raceSameContent,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceSame,
+          chunkIndex: 0,
+          totalChunks: 1,
+          totalRows: 3,
+        },
+      }),
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: raceSameContent,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceSame,
+          chunkIndex: 0,
+          totalChunks: 1,
+          totalRows: 3,
+        },
+      }),
+    ]);
+    // Both may succeed (one committed, one deduplicated) OR loser may get recoverable 409 CHUNK_IN_PROGRESS
+    assert.equal([201, 409].includes(raceSame1.status), true);
+    assert.equal([201, 409].includes(raceSame2.status), true);
+    assert.equal(raceSame1.status === 201 || raceSame2.status === 201, true);
+
+    const raceSameJob = await harness.db
+      .prepare(`SELECT id, status, imported_count FROM question_import_jobs WHERE idempotency_key = ?1`)
+      .bind(keyRaceSame)
+      .first<{ id: string; status: string; imported_count: number }>();
+    assert.equal(raceSameJob?.status, 'completed');
+    assert.equal(Number(raceSameJob?.imported_count), 3);
+
+    const raceSameQs = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE external_code LIKE 'RS-%'`)
+      .first<{ cnt: number }>();
+    assert.equal(Number(raceSameQs?.cnt), 3);
+
+    const raceSameAudits = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1 AND action = 'QUESTION_IMPORTED_CSV_JSON'`,
+      )
+      .bind(raceSameJob!.id)
+      .first<{ cnt: number }>();
+    assert.equal(Number(raceSameAudits?.cnt), 1);
+
+    // ------------------------------------------------------------------------
+    // 5. Concurrent requests on SAME idempotencyKey for DIFFERENT chunks (0 & 1)
+    // ------------------------------------------------------------------------
+    const keyRaceDiffChunks = `idem-race-chunks-${crypto.randomUUID()}`;
+    const dc0 = [header, makeRow('DC0', 1), makeRow('DC0', 2)].join('\n');
+    const dc1 = [header, makeRow('DC1', 1), makeRow('DC1', 2)].join('\n');
+    const [dcRes0, dcRes1] = await Promise.all([
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: dc0,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceDiffChunks,
+          chunkIndex: 0,
+          totalChunks: 2,
+          totalRows: 4,
+        },
+      }),
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: dc1,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceDiffChunks,
+          chunkIndex: 1,
+          totalChunks: 2,
+          totalRows: 4,
+        },
+      }),
+    ]);
+    assert.equal(dcRes0.status, 201);
+    assert.equal(dcRes1.status, 201);
+
+    const dcJobs = await harness.db
+      .prepare(`SELECT status, imported_count, chunks_committed FROM question_import_jobs WHERE idempotency_key = ?1`)
+      .bind(keyRaceDiffChunks)
+      .all<{ status: string; imported_count: number; chunks_committed: number }>();
+    assert.equal(dcJobs.results?.length, 1);
+    assert.equal(dcJobs.results?.[0].status, 'completed');
+    assert.equal(Number(dcJobs.results?.[0].imported_count), 4);
+    assert.equal(Number(dcJobs.results?.[0].chunks_committed), 2);
+
+    // ------------------------------------------------------------------------
+    // 6. Concurrent requests on SAME (idempotencyKey, chunkIndex) with DIFFERENT payloads
+    // ------------------------------------------------------------------------
+    const keyRaceMismatch = `idem-race-mismatch-${crypto.randomUUID()}`;
+    const mmPayloadA = [header, makeRow('MMA', 1), makeRow('MMA', 2)].join('\n');
+    const mmPayloadB = [header, makeRow('MMB', 1), makeRow('MMB', 2)].join('\n');
+    const [mmResA, mmResB] = await Promise.all([
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: mmPayloadA,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceMismatch,
+          chunkIndex: 0,
+          totalChunks: 1,
+          totalRows: 2,
+        },
+      }),
+      harness.callApi('/api/teacher/questions/import/commit', {
+        method: 'POST',
+        token: 'tok-teacher-a',
+        body: {
+          format: 'csv',
+          content: mmPayloadB,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRaceMismatch,
+          chunkIndex: 0,
+          totalChunks: 1,
+          totalRows: 2,
+        },
+      }),
+    ]);
+    assert.deepEqual([mmResA.status, mmResB.status].sort((a, b) => a - b), [201, 409]);
+
+    const mmCountA = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE external_code LIKE 'MMA-%'`)
+      .first<{ cnt: number }>();
+    const mmCountB = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE external_code LIKE 'MMB-%'`)
+      .first<{ cnt: number }>();
+    // Strictly one payload won, zero mixed rows
+    assert.equal(Number(mmCountA?.cnt) + Number(mmCountB?.cnt), 2);
+    assert.equal(Number(mmCountA?.cnt) === 2 || Number(mmCountB?.cnt) === 2, true);
+
+    // ------------------------------------------------------------------------
+    // 7a & 8. Mid-chunk partial failure (WITH external_code) ->
+    //   - retry with DIFFERENT payload => 409 CHUNK_PAYLOAD_MISMATCH
+    //   - drop trigger -> retry with SAME payload => recovers rows 9..12, 0 duplicates,
+    //     skippedInvalidCount = 0, job completed, accurate audit logs
+    //   - retry again => deduplicated: true
+    // ------------------------------------------------------------------------
+    const keyPartWithCode = `idem-part-code-${crypto.randomUUID()}`;
+    const partCodeContent = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('PCODE', idx + 1, true)),
+    ].join('\n');
+    const partCodeDiffContent = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('PCODE-ALT', idx + 1, true)),
+    ].join('\n');
+
+    await harness.db
+      .prepare(
+        `CREATE TRIGGER trg_abort_pcode9
+         BEFORE INSERT ON questions
+         WHEN NEW.external_code = 'PCODE-9'
+         BEGIN
+           SELECT RAISE(ABORT, 'SIMULATED_MID_CHUNK_FAIL_PCODE9');
+         END;`,
+      )
+      .run();
+
+    const partCodeFail = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partCodeContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partCodeFail.status, 409);
+    const pcodeDetails = (partCodeFail.json.error as { details?: Record<string, unknown> }).details ?? {};
+    assert.equal(pcodeDetails.recoverable, true);
+    assert.equal(pcodeDetails.committedInRequest, 8);
+
+    // Retry partial chunk with DIFFERENT payload -> 409 CHUNK_PAYLOAD_MISMATCH
+    const partCodeMismatch = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partCodeDiffContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partCodeMismatch.status, 409);
+    assert.equal(
+      ((partCodeMismatch.json.error as { details?: Record<string, unknown> }).details ?? {}).reason,
+      'CHUNK_PAYLOAD_MISMATCH',
+    );
+
+    // Drop trigger and retry with SAME payload -> recovers cleanly (4 remaining rows)
+    await harness.db.prepare(`DROP TRIGGER trg_abort_pcode9`).run();
+
+    const partCodeRecover = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partCodeContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partCodeRecover.status, 201);
+    assert.equal(partCodeRecover.json.deduplicated, false);
+    assert.equal(partCodeRecover.json.chunkImportedCount, 4);
+    assert.equal(partCodeRecover.json.importedCount, 12);
+    assert.equal(partCodeRecover.json.skippedInvalidCount, 0);
+    assert.equal(partCodeRecover.json.status, 'completed');
+
+    const pcodeQs = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE external_code LIKE 'PCODE-%'`)
+      .first<{ cnt: number }>();
+    assert.equal(Number(pcodeQs?.cnt), 12);
+
+    // Subsequent retry after recovery => deduplicated: true
+    const partCodeDedup = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partCodeContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partCodeDedup.status, 201);
+    assert.equal(partCodeDedup.json.deduplicated, true);
+    assert.equal(partCodeDedup.json.chunkImportedCount, 0);
+
+    // ------------------------------------------------------------------------
+    // 7b. Mid-chunk partial failure WITHOUT external_code ->
+    //     committed_row_indices_json prevents duplicating rows 1..8 on retry!
+    // ------------------------------------------------------------------------
+    const keyPartNoCode = `idem-part-nocode-${crypto.randomUUID()}`;
+    const partNoCodeContent = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('PNOCODE', idx + 1, false)),
+    ].join('\n');
+
+    await harness.db
+      .prepare(
+        `CREATE TRIGGER trg_abort_pnocode9
+         BEFORE INSERT ON questions
+         WHEN NEW.stem = 'Stem PNOCODE #9?'
+         BEGIN
+           SELECT RAISE(ABORT, 'SIMULATED_MID_CHUNK_FAIL_PNOCODE9');
+         END;`,
+      )
+      .run();
+
+    const partNoCodeFail = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partNoCodeContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartNoCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partNoCodeFail.status, 409);
+    assert.equal(
+      ((partNoCodeFail.json.error as { details?: Record<string, unknown> }).details ?? {})
+        .committedInRequest,
+      8,
+    );
+
+    await harness.db.prepare(`DROP TRIGGER trg_abort_pnocode9`).run();
+
+    const partNoCodeRecover = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: partNoCodeContent,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyPartNoCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+    });
+    assert.equal(partNoCodeRecover.status, 201);
+    assert.equal(partNoCodeRecover.json.chunkImportedCount, 4);
+    assert.equal(partNoCodeRecover.json.importedCount, 12);
+    assert.equal(partNoCodeRecover.json.status, 'completed');
+
+    const pnocodeQs = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE stem LIKE 'Stem PNOCODE #%'`)
+      .first<{ cnt: number }>();
+    assert.equal(Number(pnocodeQs?.cnt), 12);
+
+    // ------------------------------------------------------------------------
+    // 9. Multi-chunk job (totalChunks = 3): chunk 0 ok, chunk 1 partial, chunk 2 ok
+    //    -> Job MUST stay 'partial' (NEVER 'completed') until chunk 1 recovers!
+    // ------------------------------------------------------------------------
+    const keyMulti = `idem-multi-partial-${crypto.randomUUID()}`;
+    const mChunk0 = [header, makeRow('MC0', 1), makeRow('MC0', 2)].join('\n');
+    const mChunk1 = [
+      header,
+      ...Array.from({ length: 10 }, (_, idx) => makeRow('MC1', idx + 1, true)),
+    ].join('\n');
+    const mChunk2 = [header, makeRow('MC2', 1), makeRow('MC2', 2)].join('\n');
+
+    await harness.db
+      .prepare(
+        `CREATE TRIGGER trg_abort_mc1_9
+         BEFORE INSERT ON questions
+         WHEN NEW.external_code = 'MC1-9'
+         BEGIN
+           SELECT RAISE(ABORT, 'SIMULATED_MULTI_CHUNK1_FAIL');
+         END;`,
+      )
+      .run();
+
+    const mc0Res = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: mChunk0,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyMulti,
+        chunkIndex: 0,
+        totalChunks: 3,
+        totalRows: 14,
+      },
+    });
+    assert.equal(mc0Res.status, 201);
+
+    const mc1FailRes = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: mChunk1,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyMulti,
+        chunkIndex: 1,
+        totalChunks: 3,
+        totalRows: 14,
+      },
+    });
+    assert.equal(mc1FailRes.status, 409);
+
+    // Now commit final chunk index (2 of 3) while chunk 1 is still 'partial'!
+    const mc2Res = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: mChunk2,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyMulti,
+        chunkIndex: 2,
+        totalChunks: 3,
+        totalRows: 14,
+      },
+    });
+    assert.equal(mc2Res.status, 201);
+    assert.equal(mc2Res.json.status, 'partial');
+    assert.equal(mc2Res.json.chunksCommitted, 2);
+    assert.equal(mc2Res.json.importedCount, 12); // 2 + 8 + 2
+
+    // Drop trigger & recover chunk 1 -> job now transitions to 'completed' with 3/3 chunks and 14 questions
+    await harness.db.prepare(`DROP TRIGGER trg_abort_mc1_9`).run();
+    const mc1RecoverRes = await harness.callApi('/api/teacher/questions/import/commit', {
+      method: 'POST',
+      token: 'tok-teacher-a',
+      body: {
+        format: 'csv',
+        content: mChunk1,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyMulti,
+        chunkIndex: 1,
+        totalChunks: 3,
+        totalRows: 14,
+      },
+    });
+    assert.equal(mc1RecoverRes.status, 201);
+    assert.equal(mc1RecoverRes.json.status, 'completed');
+    assert.equal(mc1RecoverRes.json.chunksCommitted, 3);
+    assert.equal(mc1RecoverRes.json.importedCount, 14);
   } finally {
     await harness.dispose();
   }

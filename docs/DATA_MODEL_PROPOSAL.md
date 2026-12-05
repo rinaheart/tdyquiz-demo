@@ -3,7 +3,7 @@
 **Dự án:** TdyQuiz — Phase B.0.2 / B.1 Slice 1A Logical Database Schema & Backup Strategy  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Phạm vi & Tiến độ Migration:** Thiết kế ban đầu **20 bảng** (`0001_auth_core.sql` + `0002_business_schema.sql`), sau đó được mở rộng theo hướng forward-only trong **Phase C.0** (`migrations/0003_phase_c0_hardening.sql` — tuyệt đối giữ nguyên `0001` và `0002` không chỉnh sửa) lên **21 bảng + 7 SQLite triggers** trên Cloudflare D1 (`question_import_jobs` là bảng thứ 21 cùng các cột `submission_started_at`, `submission_lease_token`, `submission_lease_expires_at`, `decision_nonce`, `block_scope`).
+**Phạm vi & Tiến độ Migration:** Thiết kế ban đầu **20 bảng** (`0001_auth_core.sql` + `0002_business_schema.sql`), sau đó mở rộng theo hướng forward-only trong **Phase C.0** (`migrations/0003_phase_c0_hardening.sql`) lên 21 bảng, và tiếp tục bổ sung bảng theo dõi hash nội dung từng chunk trong **Phase C.0.1** (`migrations/0004_question_import_chunk_idempotency.sql` — tuyệt đối giữ nguyên `0001`, `0002`, `0003` không chỉnh sửa) lên **22 bảng + 7 SQLite triggers** trên Cloudflare D1 (`question_import_jobs` là bảng thứ 21; `question_import_job_chunks` là bảng thứ 22).
 
 ---
 
@@ -419,12 +419,19 @@ Kết quả chấm điểm đã chốt bất biến (1-1 với `attempts` đã n
 
 ---
 
-### 3.6. Nhóm Theo dõi Nhập Câu hỏi Đa Chunk (`Phase C.0 — Migration 0003`)
+### 3.6. Nhóm Theo dõi Nhập Câu hỏi Đa Chunk (`Phase C.0 — Migration 0003` & `Phase C.0.1 — Migration 0004`)
 
-#### Bảng 20: `question_import_jobs` *(Bảng thứ 21 trong tổng 21 bảng D1)*
+#### Bảng 20: `question_import_jobs` *(Bảng thứ 21 trong tổng 22 bảng D1 — Migration `0003`)*
 Lưu trạng thái bền vững và nhật ký chống trùng (`UNIQUE (created_by_user_id, idempotency_key)`) cho các phiên nhập câu hỏi chia nhiều chunk (`<= 40` câu/request, tổng tới ~500 câu).
 - **Columns:** `id`, `created_by_user_id`, `format` (`'csv' | 'json'`), `status` (`'in_progress' | 'completed' | 'partial' | 'failed'`), `total_rows`, `imported_count`, `skipped_invalid_count`, `chunks_committed`, `total_chunks`, `last_chunk_index`, `idempotency_key`, `committed_chunk_keys_json`, `errors_json`, `created_at`, `updated_at`.
 - **Index:** `IDX_question_import_jobs_user_updated (created_by_user_id, updated_at DESC)`.
+
+#### Bảng 21: `question_import_job_chunks` *(Bảng thứ 22 trong tổng 22 bảng D1 — Migration `0004`)*
+Lưu hash SHA-256 chuẩn hóa (`payload_sha256`), lease claim và danh sách chỉ số dòng đã commit (`committed_row_indices_json`) theo từng `(job_id, chunk_index)` (`UNIQUE (job_id, chunk_index)`):
+- **Foreign Keys:** `job_id` → `question_import_jobs(id)` (`ON DELETE CASCADE`).
+- **Columns:** `id`, `job_id`, `chunk_index`, `payload_sha256`, `status` (`'in_progress' | 'committed' | 'partial' | 'failed'`), `claim_token`, `claim_expires_at`, `total_rows`, `valid_rows_count`, `imported_count`, `skipped_invalid_count`, `committed_row_indices_json`, `error_message`, `created_at`, `updated_at`.
+- **Index:** `IDX_question_import_job_chunks_job_status (job_id, status, chunk_index)`.
+- **Bảo đảm kỹ thuật:** Retry cùng `(idempotencyKey, chunkIndex)` + cùng `payload_sha256` sẽ deduplicate hoặc phục hồi sạch các dòng còn thiếu mà không tạo trùng (kể cả khi câu hỏi không có `external_code`); gửi payload khác trên cùng `(idempotencyKey, chunkIndex)` bị chặn bằng `409 CONFLICT` (`CHUNK_PAYLOAD_MISMATCH`).
 
 ---
 

@@ -238,7 +238,7 @@ function main(): void {
     errors.push('[.env.example] Must instruct .env.production-app.local for --mode production-app.');
   }
 
-  // 4. Validate migration 0003 exists and 0001/0002 remain untouched
+  // 4. Validate migrations 0003 & 0004 exist while 0001/0002 remain untouched
   const mig0003Exists = fs.existsSync(
     path.join(root, 'migrations', '0003_phase_c0_hardening.sql'),
   );
@@ -247,15 +247,26 @@ function main(): void {
     errors.push('[migrations] Missing migrations/0003_phase_c0_hardening.sql.');
   }
 
-  // 5. Ensure Bun-only command consistency in CI
+  const mig0004Exists = fs.existsSync(
+    path.join(root, 'migrations', '0004_question_import_chunk_idempotency.sql'),
+  );
+  checks.migration0004 = mig0004Exists;
+  if (!mig0004Exists) {
+    errors.push('[migrations] Missing migrations/0004_question_import_chunk_idempotency.sql.');
+  }
+
+  // 5. Ensure Bun-only command consistency and staging load test isolation in CI
   const ciYml = fs.readFileSync(path.join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
   const ciAligned =
     ciYml.includes('VITE_ALLOW_CI_DUMMY_FIREBASE') &&
     ciYml.includes('bun run verify:config') &&
-    !ciYml.includes('npx ');
+    !ciYml.includes('npx ') &&
+    !ciYml.includes('load:test:staging');
   checks.ciWorkflow = ciAligned;
   if (!ciAligned) {
-    errors.push('[.github/workflows/ci.yml] CI workflow missing config check, dummy Firebase flag, or contains npx.');
+    errors.push(
+      '[.github/workflows/ci.yml] CI workflow missing config check, dummy Firebase flag, contains npx, or invokes load:test:staging.',
+    );
   }
 
   if (errors.length > 0) {

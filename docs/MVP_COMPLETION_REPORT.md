@@ -5,7 +5,7 @@ This report documents the completion of the **TDYQuiz Production MVP** across **
 
 The application supports two strict runtime modes:
 - **Demo Mode (`VITE_APP_MODE=demo` / `demo-app`)**: Preserves 100% of the zero-cloud classroom demo using `MockAuthService`, `MockDataService`, `MockDemoStore`, and `src/data/seed/**`, including `DemoModeBanner` and `Reset Demo Data`.
-- **Production Mode (`VITE_APP_MODE=production`, built via `--mode production-app` using `.env.production-app.local` or explicit CI dummy config)**: Full-stack cloud architecture using **Firebase Authentication** (Google Sign-In with verified email enforcement), same-origin **Cloudflare Workers** (`/api/*`), and **Cloudflare D1** (**21 tables total + 7 triggers**: 4 core tables in `0001_auth_core.sql` + 16 business tables in `0002_business_schema.sql` + 1 import tracking table & hardening columns in `0003_phase_c0_hardening.sql`), with build-time bundle sentinel scanning verified at **0 violations**.
+- **Production Mode (`VITE_APP_MODE=production`, built via `--mode production-app` using `.env.production-app.local` or explicit CI dummy config)**: Full-stack cloud architecture using **Firebase Authentication** (Google Sign-In with verified email enforcement), same-origin **Cloudflare Workers** (`/api/*`), and **Cloudflare D1** (**22 tables total + 7 triggers**: 4 core tables in `0001_auth_core.sql` + 16 business tables in `0002_business_schema.sql` + 1 import tracking table & hardening columns in `0003_phase_c0_hardening.sql` + 1 chunk hash idempotency table in `0004_question_import_chunk_idempotency.sql`), with build-time bundle sentinel scanning verified at **0 violations**.
 
 ---
 
@@ -19,11 +19,12 @@ The application supports two strict runtime modes:
 | **Slice 3** | Catalog, Chapters, Lessons, Topics & Class-isolated visibility (`class_memberships` ⋈ `course_classes`), plus Vite production bundle isolation plugin & `FirebaseAuthService`/`ApiDataService` | `src/services/production/**`, `src/services/serviceFactory.ts`, `vite.config.ts` | PASS (`bun run verify:bundle:production`) |
 | **Slice 4** | Teacher Question Bank CRUD (`/api/teacher/questions`), Option B Scoped Question Bank, publish/archive lifecycle, CSV/JSON parser & chunked import (`<= 40`/request) | `worker/utils/csvParser.ts`, `worker/services/questionImportService.ts`, `src/pages/teacher/QuestionBankPage.tsx`, `src/pages/teacher/OwnerSetupPage.tsx` | PASS (`questionImport.test.ts`, `phaseC0Hardening.test.ts`) |
 | **Slices 5–8** | Practice Attempt creation with frozen `attempt_items.question_snapshot_json`, server-controlled `passThresholdPercent`, monotonic autosave + finalization lease guard, flagging, idempotent grading (`POST /api/attempts/:attemptId/submit`), isolated history, restore drill & local/staging load harnesses | `worker/repositories/businessRepository.ts`, `scripts/restoreDrillLocal.ts`, `scripts/loadTestHarness.ts`, `scripts/loadTestStaging.ts` | PASS (Local Miniflare verified; Remote Staging `PENDING`) |
-| **Phase C.0 Hardening** | Migration `0003_phase_c0_hardening.sql` (21 tables + 7 triggers), single-winner Access Request `decision_nonce`, Attempt finalization lease + crash recovery, Allowlist/Membership reconciliation + `block_scope`, Identity verification hardening, `--mode production-app` + Custom Domain (`custom_domain: true`), `/api/ready` checks | `migrations/0003_phase_c0_hardening.sql`, `scripts/verifyDeploymentConfig.ts`, `tests/unit/phaseC0Hardening.test.ts`, `docs/PHASE_C0_FINAL_HARDENING_REPORT.md` | PASS (Local D1 verified; Remote deploy `PENDING`) |
+| **Phase C.0 Hardening** | Migration `0003_phase_c0_hardening.sql` (21 tables + 7 triggers), single-winner Access Request `decision_nonce`, Attempt finalization lease + crash recovery, Allowlist/Membership reconciliation + `block_scope`, Identity verification hardening, `--mode production-app` + Custom Domain (`custom_domain: true`), `/api/ready` checks | `migrations/0003_phase_c0_hardening.sql`, `scripts/verifyDeploymentConfig.ts`, `tests/unit/phaseC0Hardening.test.ts`, `docs/PHASE_C0_FINAL_HARDENING_REPORT.md` | PASS (Commit `3b8de060`, CI Run #15 Ubuntu+Windows PASS) |
+| **Phase C.0.1 Verification Closure** | Guarded real HTTPS staging load test runner (50/100/150 CCU) + unit tests, unified 30s Attempt Finalization Lease TTL + stale-worker test proof, Migration `0004_question_import_chunk_idempotency.sql` (22 tables + 7 triggers) with chunk SHA-256 verification & duplicate-free partial recovery, Custom Domain operational checks, doc reconciliation | `migrations/0004_question_import_chunk_idempotency.sql`, `scripts/loadTestStaging.ts`, `tests/unit/loadTestStaging.test.ts`, `docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md` | PASS (Local D1 verified; awaiting push/CI & remote deploy) |
 
 ---
 
-## 3. Database Schema Inventory (21 D1 Tables + 7 Triggers)
+## 3. Database Schema Inventory (22 D1 Tables + 7 Triggers)
 
 ### 3.1 Migration `0001_auth_core.sql` (4 Core Tables + 5 Triggers — Immutable)
 1. `system_settings`
@@ -49,8 +50,11 @@ The application supports two strict runtime modes:
 19. `attempt_responses`
 20. `attempt_results`
 
-### 3.3 Migration `0003_phase_c0_hardening.sql` (Forward-Only Hardening Extension)
+### 3.3 Migration `0003_phase_c0_hardening.sql` (Forward-Only Hardening Extension — Immutable)
 21. `question_import_jobs` *(durable multi-chunk progress & idempotency ledger)*
+
+### 3.4 Migration `0004_question_import_chunk_idempotency.sql` (Forward-Only Phase C.0.1 Extension)
+22. `question_import_job_chunks` *(per-chunk SHA-256 content-hash verification, claim lease, and `committed_row_indices_json` for duplicate-free partial retry recovery)*
 
 ---
 
@@ -72,4 +76,4 @@ The application supports two strict runtime modes:
 ---
 
 ## 5. Production Cutover Readiness (`https://quiz.tdy.io.vn`)
-All code, migrations (`0001`–`0003`), deployment config validation, bundle sentinel verification, local D1 restore drill, local Miniflare concurrency smoke, unit/integration suites, templates, and runbooks are complete and verified locally (`IMPLEMENTATION_COMPLETE_LOCAL_VERIFIED`). Remote Firebase verification, remote Cloudflare D1 provisioning/migration, Custom Domain cutover, and staging load tests (`50/100/150 CCU`) remain **`PENDING`** user execution as documented in `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`.
+All code, migrations (`0001`–`0004`), deployment config validation, bundle sentinel verification, local D1 restore drill, local Miniflare concurrency smoke, staging load runner unit tests, unit/integration suites, templates, and runbooks are complete and verified locally (`VERIFIED_LOCAL_ONLY` for unpushed Phase C.0.1 diff on top of CI-verified Phase C.0 baseline `3b8de06028c99d73363b5a81c1d5e556514c3b9c`). Remote Firebase verification, remote Cloudflare D1 provisioning/migration, Custom Domain cutover, and staging load test execution (`50/100/150 CCU`) remain **`PENDING`** user execution as documented in `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`.

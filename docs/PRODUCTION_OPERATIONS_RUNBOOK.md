@@ -9,7 +9,7 @@ Tài liệu này quy định quy trình vận hành hàng ngày, sao lưu – ph
 1. **Liveness Probe (`GET /api/health`):**
    - Kiểm tra Worker runtime phản hồi JSON `{"ok":true}` với mã `200`.
 2. **Database Readiness Probe (`GET /api/ready`):**
-   - Kiểm tra kết nối tới Cloudflare D1 và xác nhận đủ **21 bảng** (`system_settings`, `app_users`, `user_identities`, `audit_logs`, `classes`, `email_allowlist`, `class_memberships`, `access_requests`, `courses`, `course_classes`, `chapters`, `lessons`, `topics`, `questions`, `question_options`, `exam_sessions`, `attempts`, `attempt_items`, `attempt_responses`, `attempt_results`, `question_import_jobs`), đủ **7 SQLite triggers**, cột schema `0003`, `FIREBASE_PROJECT_ID`, và `ownerConfigured`.
+   - Kiểm tra kết nối tới Cloudflare D1 và xác nhận đủ **22 bảng** (`system_settings`, `app_users`, `user_identities`, `audit_logs`, `classes`, `email_allowlist`, `class_memberships`, `access_requests`, `courses`, `course_classes`, `chapters`, `lessons`, `topics`, `questions`, `question_options`, `exam_sessions`, `attempts`, `attempt_items`, `attempt_responses`, `attempt_results`, `question_import_jobs`, `question_import_job_chunks`), đủ **7 SQLite triggers**, cột schema `0003`, bảng/cột schema `0004` (`schema0004`), `FIREBASE_PROJECT_ID`, và `ownerConfigured`.
    - Nếu trả về `503`, kiểm tra `missingTables`, `missingTriggers` hoặc các cờ boolean trong `checks`.
 
 ---
@@ -33,15 +33,30 @@ Cloudflare D1 tự động lưu lịch sử điểm khôi phục (Point-in-Time 
    bunx wrangler d1 time-travel restore tdyquiz-prod --bookmark="<BOOKMARK_ID>" --config wrangler.production.jsonc
    ```
 
-### 2.3. Diễn tập sao lưu & phục hồi cục bộ và kiểm thử tải (`Restore Drill` & `Load Smoke`)
-Chạy lệnh diễn tập tự động để xác minh toàn bộ 21 bảng, 7 triggers, cột migration `0003` và ràng buộc khóa ngoại (`PRAGMA foreign_key_check`) sau khi sao lưu & khôi phục:
-```bash
-bun run restore:drill:local
-```
-Để kiểm thử đồng thời cục bộ trên Miniflare (`load:test:local`) hoặc kiểm thử trên môi trường staging có kiểm soát (`load:test:staging`, mặc định `PENDING` cho đến khi người dùng cung cấp staging URL & test tokens):
-```bash
-bun run load:test:local
-```
+### 2.3. Diễn tập sao lưu & phục hồi cục bộ và kiểm thử tải (`Restore Drill`, `Local Smoke` & `Staging Load Test`)
+1. **Diễn tập sao lưu & phục hồi cục bộ (`bun run restore:drill:local`):**
+   Xác minh toàn bộ **22 bảng**, **7 triggers**, cả hai lộ trình nâng cấp (`0001+0002 → 0003 → 0004` và `0001+0002+0003 → 0004`) và ràng buộc khóa ngoại (`PRAGMA foreign_key_check = 0`):
+   ```bash
+   bun run restore:drill:local
+   ```
+2. **Kiểm thử khói đồng thời cục bộ (`bun run load:test:local`):**
+   Chạy trên Miniflare + D1 cục bộ trong-process (mặc định 15 SV) để kiểm tra tính toàn vẹn dữ liệu; **không thay thế** kiểm thử tải Staging:
+   ```bash
+   bun run load:test:local
+   ```
+3. **Kiểm thử tải trên môi trường Staging thực tế (`bun run load:test:staging` — KHÔNG chạy trong CI, KHÔNG bao giờ chạy lên Production):**
+   - Hỗ trợ các mức tải: `LOAD_TEST_CCU=50`, `100`, hoặc `150`.
+   - Điều kiện bắt buộc: `LOAD_TEST_TARGET=staging`, `LOAD_TEST_BASE_URL` phải là HTTPS thuộc danh sách `LOAD_TEST_STAGING_ALLOWLIST` (từ chối tuyệt đối `quiz.tdy.io.vn`, `tdy.io.vn` và mọi subdomain `*.tdy.io.vn`), không cho phép redirect sang hostname khác, không tự bootstrap Owner hay tạo dữ liệu quản trị, và `LOAD_TEST_TOKENS_JSON` phải chứa đủ ít nhất `CCU` token tài khoản test riêng biệt đã được cấp quyền vào lớp & chủ đề test trên staging (không bao giờ in token ra log).
+   - Trước khi phát tải, runner tự kiểm tra preflight: `GET /api/health` (`200`), `GET /api/ready` (`200`, `ready=true`), xác thực tài khoản test (`POST /api/auth/initialize`), và xác nhận chủ đề test có đủ câu hỏi đã xuất bản (`GET /api/topics`).
+   ```bash
+   LOAD_TEST_TARGET=staging \
+   LOAD_TEST_CCU=50 \
+   LOAD_TEST_BASE_URL="https://staging-tdyquiz.example.workers.dev" \
+   LOAD_TEST_STAGING_ALLOWLIST="staging-tdyquiz.example.workers.dev" \
+   LOAD_TEST_TOPIC_ID="<STAGING_TEST_TOPIC_ID>" \
+   LOAD_TEST_TOKENS_JSON='["<TEST_TOKEN_1>", "...50 distinct staging student tokens..."]' \
+   bun run load:test:staging
+   ```
 
 ---
 
@@ -58,6 +73,10 @@ bun run load:test:local
    bunx wrangler d1 execute tdyquiz-prod --remote --config wrangler.production.jsonc \
      --command "SELECT action, actor_user_id, target_type, target_id, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 50;"
    ```
+4. **Cơ chế khôi phục khóa nộp bài (`Attempt Finalization Lease — TTL 30 giây`):**
+   - Khi sinh viên nhấn nộp bài (`POST /api/attempts/:attemptId/submit`), Worker giữ khóa lease trong **`DEFAULT_SUBMISSION_LEASE_TTL_MS = 30_000` ms (30 giây)** và chặn mọi autosave/flag mới (`409 ATTEMPT_NOT_IN_PROGRESS`).
+   - Nếu request submit thứ hai đến trong khi lease đang hoạt động, API trả về `409 ATTEMPT_FINALIZING` kèm header `Retry-After: 3` và hướng dẫn thử lại sau vài giây.
+   - Nếu Worker invocation giữ lease bị gián đoạn giữa chừng (crash/timeout), sau tối đa **30 giây** khi `submission_lease_expires_at` hết hạn, lượt bấm nộp bài tiếp theo của sinh viên sẽ tự động thu hồi lease (`reclaim`) và hoàn tất chấm điểm an toàn (worker cũ bị vô hiệu hóa token sẽ không thể ghi đè `attempt_results`).
 
 ---
 
@@ -66,5 +85,15 @@ bun run load:test:local
 1. Sử dụng tệp mẫu tại `docs/templates/questions-template.csv` hoặc `docs/templates/questions-template.json`.
 2. Giảng viên chỉ được phép xem/thêm/sửa/nhập câu hỏi cho các chủ đề nằm trong khóa học gắn với lớp do chính mình quản lý (Option B Scoped Question Bank; Owner có toàn quyền).
 3. Tại trang `/teacher/questions`, nhấn **"Nhập từ CSV / JSON"** → chọn **"1. Xem trước & Kiểm tra hợp lệ"**.
-4. Khi nhấn **"2. Nhập câu hỏi hợp lệ"**, client tự động chia nhỏ dữ liệu (tối đa tới ~500 câu) thành các chunk `<= 40` câu/request gắn `idempotencyKey` và ghi nhận tiến độ vào `question_import_jobs` (hỗ trợ retry an toàn không tạo câu hỏi trùng và xuất biên nhận partial minh bạch nếu có chunk lỗi).
+4. Khi nhấn **"2. Nhập câu hỏi hợp lệ"**, client tự động chia nhỏ dữ liệu (tối đa tới ~500 câu) thành các chunk `<= 40` câu/request gắn `idempotencyKey` và ghi nhận tiến độ vào `question_import_jobs` + `question_import_job_chunks` (migration `0004`, kiểm chứng SHA-256 `payload_sha256` trên từng `(idempotencyKey, chunkIndex)`):
+   - Retry cùng nội dung sẽ deduplicate an toàn không tạo câu hỏi trùng và phục hồi sạch các dòng còn thiếu nếu chunk bị lỗi giữa chừng (`partial`).
+   - Gửi lại cùng `(idempotencyKey, chunkIndex)` nhưng với **nội dung khác** bị từ chối bằng `409 CONFLICT` (`CHUNK_PAYLOAD_MISMATCH`) và client dừng ngay (không retry tự động).
 5. Nhờ cơ chế đóng băng `question_snapshot_json` trên bảng `attempt_items`, việc giảng viên chỉnh sửa câu hỏi hoặc đáp án đúng trong ngân hàng câu hỏi **không bao giờ làm sai lệch** các bài làm đang diễn ra (`in_progress`) hoặc kết quả đã nộp (`attempt_results`).
+
+---
+
+## 5. Kiểm tra vận hành Custom Domain (`quiz.tdy.io.vn`)
+
+1. Xác nhận zone `tdy.io.vn` đang hoạt động trong cùng tài khoản Cloudflare và **không** có bản ghi `CNAME` thủ công nào gây xung đột trên `quiz.tdy.io.vn`.
+2. Đảm bảo tệp cấu hình triển khai giữ đúng khai báo Custom Domain `routes: [{ "pattern": "quiz.tdy.io.vn", "custom_domain": true }]` (không dùng wildcard `/*`, không trộn `zone_name`) để Cloudflare duy trì tự động hóa DNS và gia hạn chứng chỉ TLS.
+3. Sau mỗi lần thay đổi cấu hình định tuyến, kiểm tra lại `curl -i https://quiz.tdy.io.vn/api/health`, `curl -i https://quiz.tdy.io.vn/api/ready` và truy cập trang `/login` trên trình duyệt.

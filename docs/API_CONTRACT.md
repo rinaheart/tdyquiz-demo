@@ -1,6 +1,6 @@
 # HỢP ĐỒNG API HỆ THỐNG TDYQUIZ (CLOUDFLARE WORKER + D1)
 
-- **Phiên bản:** `1.1.0` (Production MVP — Slices 1A, 1B, 2–8 + Phase C.0 Security & Data-Consistency Hardening)
+- **Phiên bản:** `1.1.1` (Production MVP — Slices 1A, 1B, 2–8 + Phase C.0 / C.0.1 Hardening & Verification Closure)
 - **Kiến trúc phục vụ:** Same-origin Cloudflare Worker (`/api/*`) kết hợp Static Assets (`ASSETS`).
 - **Xác thực:** `Authorization: Bearer <FIREBASE_ID_TOKEN>` (RS256 JWT xác thực qua Google SecureToken JWKS).
 - **Bảo mật HTTP Headers trên mọi phản hồi `/api/*`:**
@@ -39,7 +39,7 @@
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
 | --- | --- | --- | --- |
 | `GET`, `HEAD` | `/api/health` | Công khai | Kiểm tra tiến trình Worker (`200 OK`, `{"ok":true}`). |
-| `GET` | `/api/ready` | Công khai | Kiểm tra kết nối D1, đủ **21 bảng D1** (`0001` + `0002` + `0003_phase_c0_hardening.sql`), **7 triggers**, cột schema `0003`, `FIREBASE_PROJECT_ID` và trạng thái `ownerConfigured` (`ownerBootstrapped \|\| initialOwnerEmail`) bằng boolean (không làm lộ secret/email). Trả về `200` khi sẵn sàng, `503` khi thiếu. |
+| `GET` | `/api/ready` | Công khai | Kiểm tra kết nối D1, đủ **22 bảng D1** (`0001` + `0002` + `0003` + `0004_question_import_chunk_idempotency.sql`), **7 triggers**, cột schema `0003`, bảng/cột schema `0004` (`schema0004`), `FIREBASE_PROJECT_ID` và trạng thái `ownerConfigured` (`ownerBootstrapped \|\| initialOwnerEmail`) bằng boolean (không làm lộ secret/email). Trả về `200` khi sẵn sàng, `503` khi thiếu. |
 
 ### 2.2. Xác thực & Vòng đời Tài khoản (Slice 1A & Slice 1B)
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
@@ -90,7 +90,7 @@
 | `POST` | `/api/teacher/questions/:questionId/publish` | `teacher` / `owner` | Xuất bản câu hỏi trong phạm vi quản lý sau khi kiểm tra tính toàn vẹn của đáp án đúng. |
 | `POST` | `/api/teacher/questions/:questionId/archive` | `teacher` / `owner` | Lưu trữ câu hỏi (`status = 'archived'`) trong phạm vi quản lý. |
 | `POST` | `/api/teacher/questions/import/preview` | `teacher` / `owner` | Phân tích cú pháp CSV (RFC-4180) hoặc JSON và kiểm tra quyền `topicId` của từng dòng mà chưa ghi vào D1. |
-| `POST` | `/api/teacher/questions/import/commit` | `teacher` / `owner` | Ghi câu hỏi hợp lệ vào D1 với trần **`MAX_QUESTIONS_PER_COMMIT_REQUEST = 40` câu/request** (`400 VALIDATION_ERROR` nếu vượt quá). Client chia nhỏ tối đa ~500 câu thành các chunk `<= 40` kèm `idempotencyKey`/`chunkIndex`/`chunkKey` đồng bộ vào bảng `question_import_jobs` để chống trùng khi retry, trả biên nhận partial minh bạch và ghi `audit_logs` theo số câu thực nhập. |
+| `POST` | `/api/teacher/questions/import/commit` | `teacher` / `owner` | Ghi câu hỏi hợp lệ vào D1 với trần **`MAX_QUESTIONS_PER_COMMIT_REQUEST = 40` câu/request** (`400 VALIDATION_ERROR` nếu vượt quá). Client chia nhỏ tối đa ~500 câu thành các chunk `<= 40` kèm `idempotencyKey`, `chunkIndex`, `totalChunks`, `totalRows`. Server tự tính SHA-256 chuẩn hóa (`payload_sha256`) và lưu trên `question_import_job_chunks` (migration `0004`): retry cùng `(idempotencyKey, chunkIndex)` với nội dung giống hệt sẽ deduplicate (`deduplicated: true`, `chunkImportedCount: 0`, không thêm bản ghi hay audit log); nếu nội dung khác trả ngay **`409 CONFLICT`** (`details.reason = 'CHUNK_PAYLOAD_MISMATCH'`, `recoverable: false`); nếu job bị lỗi giữa chunk (`partial`), retry cùng nội dung phục hồi các dòng chưa ghi nhờ `committed_row_indices_json` mà không tạo trùng (kể cả khi không có `external_code`) và chỉ ghi `audit_logs` theo số dòng mới thực sự được chèn. |
 
 ### 2.6. Làm bài, Autosave, Chấm điểm & Thống kê (Slices 5–8)
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
@@ -99,7 +99,7 @@
 | `GET` | `/api/attempts/:attemptId` | Chủ sở hữu bài làm | Tải dữ liệu bài làm đang diễn ra. **Tuyệt đối không trả về `correctOptionId` hoặc `explanation`.** |
 | `PUT` | `/api/attempts/:attemptId/responses/:questionId` | Chủ sở hữu bài làm | Lưu tự động câu trả lời đơn điệu có guard ở cấp SQL (`WHERE excluded.revision > attempt_responses.revision AND EXISTS (... attempts.status = 'in_progress' AND submission_started_at IS NULL)`). Trả `409 ATTEMPT_NOT_IN_PROGRESS` nếu bài đang chốt/đã nộp. |
 | `POST` | `/api/attempts/:attemptId/flags/:questionId` | Chủ sở hữu bài làm | Đánh dấu / bỏ đánh dấu câu hỏi với guard SQL `status = 'in_progress' AND submission_started_at IS NULL` (`409 ATTEMPT_NOT_IN_PROGRESS` nếu đã khóa nộp). |
-| `POST` | `/api/attempts/:attemptId/submit` | Chủ sở hữu bài làm | Chiếm khóa finalization nguyên tử (`submission_started_at`, `submission_lease_token`, `submission_lease_expires_at` 30s kèm recovery khi lease hết hạn), đọc responses đã cam kết trước khóa, chấm điểm trên `question_snapshot_json` và lưu `attempt_results`. Idempotent khi gọi lại; trả `409 ATTEMPT_FINALIZING` nếu worker khác đang giữ lease còn hiệu lực. |
+| `POST` | `/api/attempts/:attemptId/submit` | Chủ sở hữu bài làm | Chiếm khóa finalization nguyên tử (`submission_started_at`, `submission_lease_token`, `submission_lease_expires_at` với **`DEFAULT_SUBMISSION_LEASE_TTL_MS = 30_000` ms / 30 giây** kèm reclaim tự động khi lease hết hạn), đọc responses đã cam kết trước khóa, chấm điểm trên `question_snapshot_json` và lưu đúng 1 dòng `attempt_results`. Worker cũ có token đã bị thay thế không thể finalize (`409 ATTEMPT_FINALIZING`, `details.reason = 'LEASE_TOKEN_SUPERSEDED'`). Idempotent khi gọi lại; nếu worker khác đang giữ lease còn hiệu lực trả `409 ATTEMPT_FINALIZING` kèm header `Retry-After: 3` và `details.leaseTtlSeconds = 30`. |
 | `GET` | `/api/results/:attemptId` | Chủ sở hữu hoặc `teacher`/`owner` | Xem kết quả chi tiết, đáp án đúng và giải thích sau khi bài làm đã nộp. |
 | `GET` | `/api/history` | `active` | Lịch sử các lượt làm bài của người dùng hiện tại. |
 | `GET` | `/api/dashboard/student` | `active` | Số liệu tổng quan học tập của sinh viên. |

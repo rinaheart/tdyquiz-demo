@@ -90,6 +90,7 @@ export const EXPECTED_SCHEMA_TABLES: readonly string[] = [
   'attempt_responses',
   'attempt_results',
   'question_import_jobs',
+  'question_import_job_chunks',
 ];
 
 export const EXPECTED_SCHEMA_TRIGGERS: readonly string[] = [
@@ -156,39 +157,50 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
   expectedTriggerCount: number;
   missingTriggers: string[];
   schema0003Ready: boolean;
+  schema0004Ready: boolean;
   ownerBootstrapped: boolean;
 }> {
   try {
-    const [tablesRes, triggersRes, attemptsInfo, reqInfo, usersInfo, bootstrapRow] =
-      await Promise.all([
-        db
-          .prepare(
-            `SELECT name
-             FROM sqlite_master
-             WHERE type = 'table'
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE '_cf_%'
-               AND name != 'd1_migrations'`,
-          )
-          .all<{ name: string }>(),
-        db
-          .prepare(
-            `SELECT name
-             FROM sqlite_master
-             WHERE type = 'trigger'`,
-          )
-          .all<{ name: string }>(),
-        db.prepare(`PRAGMA table_info(attempts)`).all<{ name: string }>(),
-        db.prepare(`PRAGMA table_info(access_requests)`).all<{ name: string }>(),
-        db.prepare(`PRAGMA table_info(app_users)`).all<{ name: string }>(),
-        db
-          .prepare(
-            `SELECT
-               EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped') AS has_marker,
-               EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner' AND account_status = 'active') AS has_owner`,
-          )
-          .first<{ has_marker: number; has_owner: number }>(),
-      ]);
+    const [
+      tablesRes,
+      triggersRes,
+      attemptsInfo,
+      reqInfo,
+      usersInfo,
+      importChunksInfo,
+      bootstrapRow,
+    ] = await Promise.all([
+      db
+        .prepare(
+          `SELECT name
+           FROM sqlite_master
+           WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%'
+             AND name NOT LIKE '_cf_%'
+             AND name != 'd1_migrations'`,
+        )
+        .all<{ name: string }>(),
+      db
+        .prepare(
+          `SELECT name
+           FROM sqlite_master
+           WHERE type = 'trigger'`,
+        )
+        .all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(attempts)`).all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(access_requests)`).all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(app_users)`).all<{ name: string }>(),
+      db
+        .prepare(`PRAGMA table_info(question_import_job_chunks)`)
+        .all<{ name: string }>(),
+      db
+        .prepare(
+          `SELECT
+             EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped') AS has_marker,
+             EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner' AND account_status = 'active') AS has_owner`,
+        )
+        .first<{ has_marker: number; has_owner: number }>(),
+    ]);
 
     const presentSet = new Set((tablesRes.results ?? []).map((r) => r.name));
     const missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !presentSet.has(t));
@@ -201,6 +213,7 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
     const attemptCols = new Set((attemptsInfo.results ?? []).map((r) => r.name));
     const reqCols = new Set((reqInfo.results ?? []).map((r) => r.name));
     const userCols = new Set((usersInfo.results ?? []).map((r) => r.name));
+    const importChunkCols = new Set((importChunksInfo.results ?? []).map((r) => r.name));
 
     const schema0003Ready =
       presentSet.has('question_import_jobs') &&
@@ -210,6 +223,13 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
       reqCols.has('decision_nonce') &&
       userCols.has('block_scope');
 
+    const schema0004Ready =
+      presentSet.has('question_import_job_chunks') &&
+      importChunkCols.has('payload_sha256') &&
+      importChunkCols.has('claim_token') &&
+      importChunkCols.has('claim_expires_at') &&
+      importChunkCols.has('committed_row_indices_json');
+
     const ownerBootstrapped =
       Number(bootstrapRow?.has_marker ?? 0) === 1 ||
       Number(bootstrapRow?.has_owner ?? 0) === 1;
@@ -217,7 +237,8 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
     const ready =
       missingTables.length === 0 &&
       missingTriggers.length === 0 &&
-      schema0003Ready;
+      schema0003Ready &&
+      schema0004Ready;
 
     return {
       ready,
@@ -228,6 +249,7 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
       expectedTriggerCount: EXPECTED_SCHEMA_TRIGGERS.length,
       missingTriggers,
       schema0003Ready,
+      schema0004Ready,
       ownerBootstrapped,
     };
   } catch {
@@ -240,6 +262,7 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
       expectedTriggerCount: EXPECTED_SCHEMA_TRIGGERS.length,
       missingTriggers: [...EXPECTED_SCHEMA_TRIGGERS],
       schema0003Ready: false,
+      schema0004Ready: false,
       ownerBootstrapped: false,
     };
   }
@@ -3625,10 +3648,225 @@ export async function previewQuestionsImport(
   };
 }
 
+export const DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS = 30_000;
+
+interface ImportJobLedgerRow {
+  id: string;
+  format: 'csv' | 'json';
+  status: 'in_progress' | 'completed' | 'partial' | 'failed';
+  total_rows: number;
+  imported_count: number;
+  skipped_invalid_count: number;
+  chunks_committed: number;
+  total_chunks: number;
+  last_chunk_index: number;
+  committed_chunk_keys_json: string;
+}
+
+interface ImportChunkLedgerRow {
+  id: string;
+  job_id: string;
+  chunk_index: number;
+  payload_sha256: string;
+  status: 'in_progress' | 'committed' | 'partial' | 'failed';
+  claim_token: string | null;
+  claim_expires_at: string | null;
+  total_rows: number;
+  valid_rows_count: number;
+  imported_count: number;
+  skipped_invalid_count: number;
+  committed_row_indices_json: string;
+  error_message: string | null;
+}
+
+export async function computeQuestionImportChunkSha256(params: {
+  format: 'csv' | 'json';
+  defaultTopicId?: string;
+  content: string;
+}): Promise<string> {
+  const normalizedContent = (params.content ?? '').replace(/\r\n/g, '\n').trim();
+  const canonical = JSON.stringify({
+    format: params.format,
+    defaultTopicId: (params.defaultTopicId ?? '').trim(),
+    content: normalizedContent,
+  });
+  const encoded = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function readImportJobRow(
+  db: D1DatabaseLike,
+  userId: string,
+  idempotencyKey: string,
+): Promise<ImportJobLedgerRow | null> {
+  return db
+    .prepare(
+      `SELECT
+         id, format, status, total_rows, imported_count, skipped_invalid_count,
+         chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json
+       FROM question_import_jobs
+       WHERE created_by_user_id = ?1 AND idempotency_key = ?2
+       LIMIT 1`,
+    )
+    .bind(userId, idempotencyKey)
+    .first<ImportJobLedgerRow>();
+}
+
+async function readImportChunkRow(
+  db: D1DatabaseLike,
+  jobId: string,
+  chunkIndex: number,
+): Promise<ImportChunkLedgerRow | null> {
+  return db
+    .prepare(
+      `SELECT
+         id, job_id, chunk_index, payload_sha256, status, claim_token, claim_expires_at,
+         total_rows, valid_rows_count, imported_count, skipped_invalid_count,
+         committed_row_indices_json, error_message
+       FROM question_import_job_chunks
+       WHERE job_id = ?1 AND chunk_index = ?2
+       LIMIT 1`,
+    )
+    .bind(jobId, chunkIndex)
+    .first<ImportChunkLedgerRow>();
+}
+
+async function recomputeAndPersistImportJobSummary(
+  db: D1DatabaseLike,
+  jobId: string,
+  lastChunkIndex: number,
+  nowIso: string,
+  errorRecordJson?: string,
+): Promise<ImportJobLedgerRow> {
+  const [chunksRes, jobMeta] = await Promise.all([
+    db
+      .prepare(
+        `SELECT chunk_index, status, imported_count, skipped_invalid_count
+         FROM question_import_job_chunks
+         WHERE job_id = ?1
+         ORDER BY chunk_index ASC`,
+      )
+      .bind(jobId)
+      .all<{
+        chunk_index: number;
+        status: 'in_progress' | 'committed' | 'partial' | 'failed';
+        imported_count: number;
+        skipped_invalid_count: number;
+      }>(),
+    db
+      .prepare(
+        `SELECT total_chunks, errors_json
+         FROM question_import_jobs
+         WHERE id = ?1
+         LIMIT 1`,
+      )
+      .bind(jobId)
+      .first<{ total_chunks: number; errors_json: string }>(),
+  ]);
+
+  const chunkRows = chunksRes.results ?? [];
+  const totalChunks = jobMeta?.total_chunks ?? 1;
+  let totalImported = 0;
+  let totalSkipped = 0;
+  const committedChunkIndices: string[] = [];
+  let hasPartial = false;
+  let hasFailed = false;
+  let hasInProgress = false;
+
+  for (const ch of chunkRows) {
+    totalImported += Number(ch.imported_count ?? 0);
+    totalSkipped += Number(ch.skipped_invalid_count ?? 0);
+    if (ch.status === 'committed') {
+      committedChunkIndices.push(String(ch.chunk_index));
+    } else if (ch.status === 'partial') {
+      hasPartial = true;
+    } else if (ch.status === 'failed') {
+      hasFailed = true;
+    } else if (ch.status === 'in_progress') {
+      hasInProgress = true;
+    }
+  }
+
+  let nextStatus: 'in_progress' | 'completed' | 'partial' | 'failed';
+  if (
+    committedChunkIndices.length >= totalChunks &&
+    !hasPartial &&
+    !hasFailed &&
+    !hasInProgress
+  ) {
+    nextStatus = 'completed';
+  } else if (hasPartial || (hasFailed && totalImported > 0)) {
+    nextStatus = 'partial';
+  } else if (hasFailed && totalImported === 0 && committedChunkIndices.length === 0) {
+    nextStatus = 'failed';
+  } else {
+    nextStatus = 'in_progress';
+  }
+
+  const nextErrorsJson =
+    errorRecordJson !== undefined
+      ? errorRecordJson
+      : nextStatus === 'completed'
+        ? '[]'
+        : jobMeta?.errors_json ?? '[]';
+
+  await db
+    .prepare(
+      `UPDATE question_import_jobs
+       SET status = ?2,
+           imported_count = ?3,
+           skipped_invalid_count = ?4,
+           chunks_committed = ?5,
+           last_chunk_index = CASE WHEN ?6 >= 0 THEN ?6 ELSE last_chunk_index END,
+           committed_chunk_keys_json = ?7,
+           errors_json = ?8,
+           updated_at = ?9
+       WHERE id = ?1`,
+    )
+    .bind(
+      jobId,
+      nextStatus,
+      totalImported,
+      totalSkipped,
+      committedChunkIndices.length,
+      lastChunkIndex,
+      JSON.stringify(committedChunkIndices),
+      nextErrorsJson,
+      nowIso,
+    )
+    .run();
+
+  const updated = await db
+    .prepare(
+      `SELECT
+         id, format, status, total_rows, imported_count, skipped_invalid_count,
+         chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json
+       FROM question_import_jobs
+       WHERE id = ?1
+       LIMIT 1`,
+    )
+    .bind(jobId)
+    .first<ImportJobLedgerRow>();
+
+  if (!updated) {
+    throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Không thể đọc trạng thái job nhập câu hỏi.');
+  }
+  return updated;
+}
+
 export async function commitQuestionsImport(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
   params: QuestionImportCommitInput,
+  options?: {
+    claimTtlMs?: number;
+    maxWaitPolls?: number;
+    pollIntervalMs?: number;
+    nowMs?: () => number;
+  },
 ): Promise<QuestionImportCommitResult> {
   assertTeacherOrOwner(principal);
 
@@ -3649,56 +3887,105 @@ export async function commitQuestionsImport(
     );
   }
 
+  const getNowMs = options?.nowMs ?? (() => Date.now());
+  const claimTtlMs = options?.claimTtlMs ?? DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS;
+  const maxWaitPolls = options?.maxWaitPolls ?? 10;
+  const pollIntervalMs = options?.pollIntervalMs ?? 25;
+
   const trimmedIdempotencyKey = params.idempotencyKey?.trim() || undefined;
   const effectiveIdempotencyKey = trimmedIdempotencyKey ?? `single-${crypto.randomUUID()}`;
+  const payloadSha256 = await computeQuestionImportChunkSha256({
+    format: params.format,
+    defaultTopicId: params.defaultTopicId,
+    content: params.content,
+  });
 
-  // 1. Check durable job ledger FIRST so idempotent retries succeed even after external_codes exist in DB
-  const existingJob = trimmedIdempotencyKey
-    ? await db
-        .prepare(
-          `SELECT
-             id, format, status, total_rows, imported_count, skipped_invalid_count,
-             chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json
-           FROM question_import_jobs
-           WHERE created_by_user_id = ?1 AND idempotency_key = ?2
-           LIMIT 1`,
-        )
-        .bind(principal.userId, trimmedIdempotencyKey)
-        .first<{
-          id: string;
-          format: 'csv' | 'json';
-          status: 'in_progress' | 'completed' | 'partial' | 'failed';
-          total_rows: number;
-          imported_count: number;
-          skipped_invalid_count: number;
-          chunks_committed: number;
-          total_chunks: number;
-          last_chunk_index: number;
-          committed_chunk_keys_json: string;
-        }>()
+  // 1. Check durable job & chunk ledger FIRST so identical retries deduplicate cleanly
+  //    and mismatched payloads on the same (idempotencyKey, chunkIndex) fail closed with 409 CONFLICT.
+  let existingJob = trimmedIdempotencyKey
+    ? await readImportJobRow(db, principal.userId, trimmedIdempotencyKey)
     : null;
+  let existingChunk: ImportChunkLedgerRow | null = null;
 
   if (existingJob) {
-    const committedChunkKeys = JSON.parse(
-      existingJob.committed_chunk_keys_json || '[]',
-    ) as string[];
-    if (committedChunkKeys.includes(String(chunkIndex))) {
-      return {
-        format: existingJob.format,
-        totalRows: existingJob.total_rows,
-        importedCount: existingJob.imported_count,
-        skippedInvalidCount: existingJob.skipped_invalid_count,
-        chunksCommitted: existingJob.chunks_committed,
-        importJobId: existingJob.id,
-        idempotencyKey: trimmedIdempotencyKey,
-        chunkImportedCount: 0,
-        totalChunks: existingJob.total_chunks,
-        status: existingJob.status,
-        deduplicated: true,
-      };
+    if (
+      existingJob.format !== params.format ||
+      existingJob.total_chunks !== totalChunks
+    ) {
+      throw new ApiHttpError(
+        409,
+        'CONFLICT',
+        'Tham số job (format hoặc totalChunks) không khớp với idempotencyKey đã sử dụng trước đó.',
+        {
+          details: {
+            reason: 'JOB_PARAMS_MISMATCH',
+            importJobId: existingJob.id,
+            idempotencyKey: trimmedIdempotencyKey,
+            expectedFormat: existingJob.format,
+            expectedTotalChunks: existingJob.total_chunks,
+          },
+        },
+      );
+    }
+
+    existingChunk = await readImportChunkRow(db, existingJob.id, chunkIndex);
+    if (existingChunk) {
+      if (existingChunk.payload_sha256 !== payloadSha256) {
+        throw new ApiHttpError(
+          409,
+          'CONFLICT',
+          `Nội dung chunk ${chunkIndex + 1}/${totalChunks} không khớp với dữ liệu đã gửi trước đó cho cùng idempotencyKey. Tuyệt đối không thể dùng lại idempotencyKey + chunkIndex cho nội dung khác.`,
+          {
+            details: {
+              reason: 'CHUNK_PAYLOAD_MISMATCH',
+              importJobId: existingJob.id,
+              idempotencyKey: trimmedIdempotencyKey,
+              chunkIndex,
+            },
+          },
+        );
+      }
+
+      if (existingChunk.status === 'committed') {
+        return {
+          format: existingJob.format,
+          totalRows: existingJob.total_rows,
+          importedCount: existingJob.imported_count,
+          skippedInvalidCount: existingJob.skipped_invalid_count,
+          chunksCommitted: existingJob.chunks_committed,
+          importJobId: existingJob.id,
+          idempotencyKey: trimmedIdempotencyKey,
+          chunkIndex,
+          chunkImportedCount: 0,
+          totalChunks: existingJob.total_chunks,
+          status: existingJob.status,
+          deduplicated: true,
+          partial: existingJob.status === 'partial',
+        };
+      }
+    } else {
+      const legacyCommittedKeys = JSON.parse(
+        existingJob.committed_chunk_keys_json || '[]',
+      ) as string[];
+      if (legacyCommittedKeys.includes(String(chunkIndex))) {
+        throw new ApiHttpError(
+          409,
+          'CONFLICT',
+          'Chunk này đã được ghi trước migration 0004 nên không có hash đối chiếu nội dung; không thể tự động bỏ qua an toàn.',
+          {
+            details: {
+              reason: 'LEGACY_CHUNK_HASH_UNAVAILABLE',
+              importJobId: existingJob.id,
+              idempotencyKey: trimmedIdempotencyKey,
+              chunkIndex,
+            },
+          },
+        );
+      }
     }
   }
 
+  // 2. Load authorization scope & existing external codes, validating chunk content
   const ctx = await loadQuestionImportValidationContext(db, principal);
 
   if (params.defaultTopicId && ctx.unauthorizedTopicIds.has(params.defaultTopicId.trim())) {
@@ -3709,12 +3996,39 @@ export async function commitQuestionsImport(
     );
   }
 
+  const initialPreviouslyCommittedRowIndices = new Set<number>(
+    existingChunk && existingChunk.payload_sha256 === payloadSha256
+      ? (JSON.parse(existingChunk.committed_row_indices_json || '[]') as number[])
+      : [],
+  );
+
+  // When resuming a partially committed chunk with identical payloadSha256,
+  // exclude external_codes belonging to rows already committed by THIS chunk
+  // so they are not falsely flagged as duplicates or added to skippedInvalidCount.
+  let effectiveExistingCodes = ctx.existingExternalCodes;
+  if (initialPreviouslyCommittedRowIndices.size > 0) {
+    const rawPreviewForCodes = validateAndBuildQuestionImportPreview({
+      format: params.format,
+      content: params.content,
+      defaultTopicId: params.defaultTopicId,
+      topicsById: ctx.topicsById,
+      existingExternalCodes: new Set<string>(),
+    });
+    const clonedCodes = new Set(ctx.existingExternalCodes);
+    for (const row of rawPreviewForCodes.rows) {
+      if (initialPreviouslyCommittedRowIndices.has(row.rowNumber) && row.externalCode) {
+        clonedCodes.delete(row.externalCode);
+      }
+    }
+    effectiveExistingCodes = clonedCodes;
+  }
+
   const preview = validateAndBuildQuestionImportPreview({
     format: params.format,
     content: params.content,
     defaultTopicId: params.defaultTopicId,
     topicsById: ctx.topicsById,
-    existingExternalCodes: ctx.existingExternalCodes,
+    existingExternalCodes: effectiveExistingCodes,
   });
 
   if (preview.rows.some((r) => r.topicId && ctx.unauthorizedTopicIds.has(r.topicId))) {
@@ -3725,11 +4039,9 @@ export async function commitQuestionsImport(
     );
   }
 
-  const validItems = preview.rows
-    .filter((r) => r.isValid && r.normalized)
-    .map((r) => r.normalized!);
+  const validRows = preview.rows.filter((r) => r.isValid && r.normalized);
 
-  if (validItems.length === 0) {
+  if (validRows.length === 0) {
     throw new ApiHttpError(
       422,
       'VALIDATION_ERROR',
@@ -3743,7 +4055,7 @@ export async function commitQuestionsImport(
     );
   }
 
-  if (validItems.length > MAX_QUESTIONS_PER_COMMIT_REQUEST) {
+  if (validRows.length > MAX_QUESTIONS_PER_COMMIT_REQUEST) {
     throw new ApiHttpError(
       400,
       'VALIDATION_ERROR',
@@ -3751,21 +4063,23 @@ export async function commitQuestionsImport(
       {
         details: {
           maxQuestionsPerRequest: MAX_QUESTIONS_PER_COMMIT_REQUEST,
-          receivedValidQuestions: validItems.length,
+          receivedValidQuestions: validRows.length,
         },
       },
     );
   }
 
-  const nowIso = new Date().toISOString();
-  const jobId = existingJob?.id ?? `imp-${crypto.randomUUID()}`;
   const declaredTotalRows =
-    typeof params.totalRows === 'number' && Number.isInteger(params.totalRows) && params.totalRows >= preview.totalRows
+    typeof params.totalRows === 'number' &&
+    Number.isInteger(params.totalRows) &&
+    params.totalRows >= preview.totalRows
       ? params.totalRows
       : preview.totalRows;
 
-  // Ensure durable job row exists BEFORE inserting chunk rows
+  // 3. Race-safe upsert of parent question_import_jobs row (handles concurrent chunks for same idempotencyKey)
+  const startNowIso = new Date(getNowMs()).toISOString();
   if (!existingJob) {
+    const candidateJobId = `imp-${crypto.randomUUID()}`;
     await db
       .prepare(
         `INSERT INTO question_import_jobs (
@@ -3773,31 +4087,237 @@ export async function commitQuestionsImport(
            chunks_committed, total_chunks, last_chunk_index, idempotency_key, committed_chunk_keys_json,
            errors_json, created_at, updated_at
          )
-         VALUES (?1, ?2, ?3, 'in_progress', ?4, 0, 0, 0, ?5, -1, ?6, '[]', '[]', ?7, ?7)`,
+         VALUES (?1, ?2, ?3, 'in_progress', ?4, 0, 0, 0, ?5, -1, ?6, '[]', '[]', ?7, ?7)
+         ON CONFLICT (created_by_user_id, idempotency_key) DO NOTHING`,
       )
       .bind(
-        jobId,
+        candidateJobId,
         principal.userId,
         params.format,
         declaredTotalRows,
         totalChunks,
         effectiveIdempotencyKey,
-        nowIso,
+        startNowIso,
       )
       .run();
+
+    existingJob = await readImportJobRow(db, principal.userId, effectiveIdempotencyKey);
+    if (!existingJob) {
+      throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Không thể khởi tạo phiên nhập câu hỏi.');
+    }
+    if (
+      existingJob.format !== params.format ||
+      existingJob.total_chunks !== totalChunks
+    ) {
+      throw new ApiHttpError(
+        409,
+        'CONFLICT',
+        'Tham số job (format hoặc totalChunks) không khớp với idempotencyKey đã sử dụng trước đó.',
+        {
+          details: {
+            reason: 'JOB_PARAMS_MISMATCH',
+            importJobId: existingJob.id,
+            idempotencyKey: trimmedIdempotencyKey,
+          },
+        },
+      );
+    }
   }
 
-  const QUESTIONS_PER_CHUNK = 8; // 8 questions * 5 stmts (1 question + 4 options) = 40 stmts per batch
-  let subBatchesCommitted = 0;
+  const jobId = existingJob.id;
+
+  // 4. Atomically claim (job_id, chunk_index) in question_import_job_chunks
+  let activeClaimToken: string | null = null;
+  let committedRowIndices: number[] = [];
+
+  for (let poll = 0; poll <= maxWaitPolls; poll += 1) {
+    const nowMs = getNowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const claimExpiresIso = new Date(nowMs + claimTtlMs).toISOString();
+    const candidateClaimToken = crypto.randomUUID();
+    const candidateChunkRowId = `impchk-${crypto.randomUUID()}`;
+
+    // Attempt initial atomic insert claim
+    const insertedRes = await db
+      .prepare(
+        `INSERT INTO question_import_job_chunks (
+           id, job_id, chunk_index, payload_sha256, status, claim_token, claim_expires_at,
+           total_rows, valid_rows_count, imported_count, skipped_invalid_count,
+           committed_row_indices_json, error_message, created_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, 'in_progress', ?5, ?6, ?7, ?8, 0, 0, '[]', NULL, ?9, ?9)
+         ON CONFLICT (job_id, chunk_index) DO NOTHING
+         RETURNING id, committed_row_indices_json`,
+      )
+      .bind(
+        candidateChunkRowId,
+        jobId,
+        chunkIndex,
+        payloadSha256,
+        candidateClaimToken,
+        claimExpiresIso,
+        preview.totalRows,
+        validRows.length,
+        nowIso,
+      )
+      .all<{ id: string; committed_row_indices_json: string }>();
+
+    if (insertedRes.results && insertedRes.results.length > 0) {
+      activeClaimToken = candidateClaimToken;
+      committedRowIndices = [];
+      break;
+    }
+
+    // Row already exists: inspect hash and status
+    const currentChunk = await readImportChunkRow(db, jobId, chunkIndex);
+    if (!currentChunk) {
+      continue;
+    }
+
+    if (currentChunk.payload_sha256 !== payloadSha256) {
+      throw new ApiHttpError(
+        409,
+        'CONFLICT',
+        `Nội dung chunk ${chunkIndex + 1}/${totalChunks} không khớp với dữ liệu đã gửi trước đó cho cùng idempotencyKey.`,
+        {
+          details: {
+            reason: 'CHUNK_PAYLOAD_MISMATCH',
+            importJobId: jobId,
+            idempotencyKey: trimmedIdempotencyKey,
+            chunkIndex,
+          },
+        },
+      );
+    }
+
+    if (currentChunk.status === 'committed') {
+      const freshJob = (await readImportJobRow(db, principal.userId, effectiveIdempotencyKey)) ?? existingJob;
+      return {
+        format: freshJob.format,
+        totalRows: freshJob.total_rows,
+        importedCount: freshJob.imported_count,
+        skippedInvalidCount: freshJob.skipped_invalid_count,
+        chunksCommitted: freshJob.chunks_committed,
+        importJobId: freshJob.id,
+        ...(trimmedIdempotencyKey ? { idempotencyKey: trimmedIdempotencyKey } : {}),
+        chunkIndex,
+        chunkImportedCount: 0,
+        totalChunks: freshJob.total_chunks,
+        status: freshJob.status,
+        deduplicated: true,
+        partial: freshJob.status === 'partial',
+      };
+    }
+
+    // Reclaim if partial/failed OR expired in_progress claim
+    const reclaimRes = await db
+      .prepare(
+        `UPDATE question_import_job_chunks
+         SET status = 'in_progress',
+             claim_token = ?4,
+             claim_expires_at = ?5,
+             updated_at = ?6
+         WHERE job_id = ?1
+           AND chunk_index = ?2
+           AND payload_sha256 = ?3
+           AND (
+             status IN ('partial', 'failed')
+             OR (
+               status = 'in_progress'
+               AND (claim_expires_at IS NULL OR claim_expires_at <= ?6)
+             )
+           )
+         RETURNING id, committed_row_indices_json`,
+      )
+      .bind(jobId, chunkIndex, payloadSha256, candidateClaimToken, claimExpiresIso, nowIso)
+      .all<{ id: string; committed_row_indices_json: string }>();
+
+    if (reclaimRes.results && reclaimRes.results.length > 0) {
+      activeClaimToken = candidateClaimToken;
+      committedRowIndices = JSON.parse(
+        reclaimRes.results[0].committed_row_indices_json || '[]',
+      ) as number[];
+      break;
+    }
+
+    if (poll < maxWaitPolls && pollIntervalMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  if (!activeClaimToken) {
+    const finalChunk = await readImportChunkRow(db, jobId, chunkIndex);
+    if (finalChunk && finalChunk.payload_sha256 !== payloadSha256) {
+      throw new ApiHttpError(
+        409,
+        'CONFLICT',
+        `Nội dung chunk ${chunkIndex + 1}/${totalChunks} không khớp với dữ liệu đã gửi trước đó cho cùng idempotencyKey.`,
+        {
+          details: {
+            reason: 'CHUNK_PAYLOAD_MISMATCH',
+            importJobId: jobId,
+            idempotencyKey: trimmedIdempotencyKey,
+            chunkIndex,
+          },
+        },
+      );
+    }
+    if (finalChunk && finalChunk.status === 'committed') {
+      const freshJob = (await readImportJobRow(db, principal.userId, effectiveIdempotencyKey)) ?? existingJob;
+      return {
+        format: freshJob.format,
+        totalRows: freshJob.total_rows,
+        importedCount: freshJob.imported_count,
+        skippedInvalidCount: freshJob.skipped_invalid_count,
+        chunksCommitted: freshJob.chunks_committed,
+        importJobId: freshJob.id,
+        ...(trimmedIdempotencyKey ? { idempotencyKey: trimmedIdempotencyKey } : {}),
+        chunkIndex,
+        chunkImportedCount: 0,
+        totalChunks: freshJob.total_chunks,
+        status: freshJob.status,
+        deduplicated: true,
+        partial: freshJob.status === 'partial',
+      };
+    }
+
+    throw new ApiHttpError(
+      409,
+      'CONFLICT',
+      `Chunk ${chunkIndex + 1}/${totalChunks} đang được xử lý đồng thời bởi một yêu cầu khác, vui lòng thử lại sau giây lát.`,
+      {
+        headers: { 'retry-after': '2' },
+        details: {
+          reason: 'CHUNK_IN_PROGRESS',
+          recoverable: true,
+          importJobId: jobId,
+          idempotencyKey: trimmedIdempotencyKey,
+          chunkIndex,
+        },
+      },
+    );
+  }
+
+  // 5. Filter out rows already durably committed in an earlier partial attempt of THIS chunk
+  const committedIndexSet = new Set<number>(committedRowIndices);
+  const remainingValidRows = validRows.filter((r) => !committedIndexSet.has(r.rowNumber));
+
+  const QUESTIONS_PER_SUB_BATCH = 8; // 8 * 5 (1 question + 4 options) + 1 chunk progress update = 41 stmts in 1 atomic D1 batch
   let questionsCommittedInRequest = 0;
 
   try {
-    for (let offset = 0; offset < validItems.length; offset += QUESTIONS_PER_CHUNK) {
-      const chunk = validItems.slice(offset, offset + QUESTIONS_PER_CHUNK);
+    for (let offset = 0; offset < remainingValidRows.length; offset += QUESTIONS_PER_SUB_BATCH) {
+      const batchRows = remainingValidRows.slice(offset, offset + QUESTIONS_PER_SUB_BATCH);
+      const batchNowIso = new Date(getNowMs()).toISOString();
       const stmts: D1PreparedStatement[] = [];
 
-      for (const item of chunk) {
+      const nextCommittedSet = new Set<number>(committedIndexSet);
+
+      for (const row of batchRows) {
+        const item = row.normalized!;
         const qId = `q-${crypto.randomUUID()}`;
+        nextCommittedSet.add(row.rowNumber);
+
         stmts.push(
           db
             .prepare(
@@ -3817,7 +4337,7 @@ export async function commitQuestionsImport(
               item.status,
               item.externalCode ?? null,
               principal.userId,
-              nowIso,
+              batchNowIso,
             ),
         );
 
@@ -3833,60 +4353,96 @@ export async function commitQuestionsImport(
         });
       }
 
+      const sortedNextCommitted = Array.from(nextCommittedSet).sort((a, b) => a - b);
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE question_import_job_chunks
+             SET committed_row_indices_json = ?4,
+                 imported_count = ?5,
+                 updated_at = ?6
+             WHERE job_id = ?1
+               AND chunk_index = ?2
+               AND claim_token = ?3`,
+          )
+          .bind(
+            jobId,
+            chunkIndex,
+            activeClaimToken,
+            JSON.stringify(sortedNextCommitted),
+            sortedNextCommitted.length,
+            batchNowIso,
+          ),
+      );
+
       await db.batch(stmts);
-      subBatchesCommitted += 1;
-      questionsCommittedInRequest += chunk.length;
+      for (const row of batchRows) {
+        committedIndexSet.add(row.rowNumber);
+      }
+      questionsCommittedInRequest += batchRows.length;
     }
   } catch (err) {
-    const partialImported = (existingJob?.imported_count ?? 0) + questionsCommittedInRequest;
-    const partialChunks = (existingJob?.chunks_committed ?? 0) + subBatchesCommitted;
+    const failNowIso = new Date(getNowMs()).toISOString();
     const partialErrorMsg =
       err instanceof Error ? err.message : 'Lỗi ghi lô câu hỏi vào D1.';
-    const errorRecordJson = JSON.stringify([
-      { chunkIndex, committedInChunk: questionsCommittedInRequest, message: partialErrorMsg },
-    ]);
+    const chunkTotalImported = committedIndexSet.size;
+    const chunkNextStatus: 'partial' | 'failed' =
+      chunkTotalImported > 0 ? 'partial' : 'failed';
 
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE question_import_jobs
-           SET status = ?2,
-               imported_count = imported_count + ?3,
-               chunks_committed = chunks_committed + ?4,
-               errors_json = ?5,
-               updated_at = ?6
-           WHERE id = ?1`,
-        )
-        .bind(
-          jobId,
-          partialImported > 0 ? 'partial' : 'failed',
-          questionsCommittedInRequest,
-          subBatchesCommitted,
-          errorRecordJson,
-          nowIso,
-        ),
-      buildAuditLogStatement(db, {
-        actorUserId: principal.userId,
-        actorEmail: principal.email,
-        action: 'QUESTION_IMPORT_PARTIAL',
-        targetType: 'question',
-        targetId: jobId,
-        metadata: {
-          importJobId: jobId,
-          idempotencyKey: effectiveIdempotencyKey,
-          chunkIndex,
-          totalChunks,
-          committedInRequest: questionsCommittedInRequest,
-          totalImportedSoFar: partialImported,
-        },
-        createdAt: nowIso,
-      }),
+    await db
+      .prepare(
+        `UPDATE question_import_job_chunks
+         SET status = ?4,
+             claim_token = NULL,
+             claim_expires_at = NULL,
+             error_message = ?5,
+             updated_at = ?6
+         WHERE job_id = ?1
+           AND chunk_index = ?2
+           AND claim_token = ?3`,
+      )
+      .bind(jobId, chunkIndex, activeClaimToken, chunkNextStatus, partialErrorMsg, failNowIso)
+      .run();
+
+    const errorRecordJson = JSON.stringify([
+      {
+        chunkIndex,
+        committedInChunk: chunkTotalImported,
+        committedInRequest: questionsCommittedInRequest,
+        message: partialErrorMsg,
+      },
     ]);
+    const updatedJob = await recomputeAndPersistImportJobSummary(
+      db,
+      jobId,
+      chunkIndex,
+      failNowIso,
+      errorRecordJson,
+    );
+
+    await buildAuditLogStatement(db, {
+      actorUserId: principal.userId,
+      actorEmail: principal.email,
+      action: 'QUESTION_IMPORT_PARTIAL',
+      targetType: 'question',
+      targetId: jobId,
+      metadata: {
+        importJobId: jobId,
+        idempotencyKey: effectiveIdempotencyKey,
+        chunkIndex,
+        totalChunks,
+        committedInRequest: questionsCommittedInRequest,
+        committedInChunk: chunkTotalImported,
+        totalImportedSoFar: updatedJob.imported_count,
+        status: updatedJob.status,
+      },
+      createdAt: failNowIso,
+    }).run();
 
     throw new ApiHttpError(
       409,
       'CONFLICT',
-      `Nhập dữ liệu gián đoạn ở chunk ${chunkIndex + 1}/${totalChunks}. Đã ghi nhận ${questionsCommittedInRequest} câu hợp lệ trong lượt này.`,
+      `Nhập dữ liệu gián đoạn ở chunk ${chunkIndex + 1}/${totalChunks}. Đã ghi nhận ${questionsCommittedInRequest} câu hợp lệ trong lượt này (tổng ${chunkTotalImported} câu trong chunk).`,
       {
         details: {
           recoverable: true,
@@ -3895,80 +4451,88 @@ export async function commitQuestionsImport(
           chunkIndex,
           totalChunks,
           committedInRequest: questionsCommittedInRequest,
-          totalImportedSoFar: partialImported,
-          chunksCommitted: partialChunks,
+          committedInChunk: chunkTotalImported,
+          totalImportedSoFar: updatedJob.imported_count,
+          chunksCommitted: updatedJob.chunks_committed,
+          status: updatedJob.status,
         },
       },
     );
   }
 
-  const prevChunkKeys = existingJob
-    ? (JSON.parse(existingJob.committed_chunk_keys_json || '[]') as string[])
-    : [];
-  const nextChunkKeys = Array.from(new Set([...prevChunkKeys, String(chunkIndex)]));
-  const nextImportedCount = (existingJob?.imported_count ?? 0) + validItems.length;
-  const nextSkippedCount = (existingJob?.skipped_invalid_count ?? 0) + preview.invalidCount;
-  const nextChunksCommitted = (existingJob?.chunks_committed ?? 0) + subBatchesCommitted;
-  const jobCompleted = nextChunkKeys.length >= (existingJob?.total_chunks ?? totalChunks);
-  const nextJobStatus: 'in_progress' | 'completed' = jobCompleted ? 'completed' : 'in_progress';
+  // 6. Finalize chunk row as 'committed' and recompute authoritative job totals
+  const doneNowIso = new Date(getNowMs()).toISOString();
+  const finalizeChunkRes = await db
+    .prepare(
+      `UPDATE question_import_job_chunks
+       SET status = 'committed',
+           claim_token = NULL,
+           claim_expires_at = NULL,
+           skipped_invalid_count = ?4,
+           error_message = NULL,
+           updated_at = ?5
+       WHERE job_id = ?1
+         AND chunk_index = ?2
+         AND claim_token = ?3
+       RETURNING id`,
+    )
+    .bind(jobId, chunkIndex, activeClaimToken, preview.invalidCount, doneNowIso)
+    .all<{ id: string }>();
 
-  await db.batch([
-    db
-      .prepare(
-        `UPDATE question_import_jobs
-         SET status = ?2,
-             imported_count = ?3,
-             skipped_invalid_count = ?4,
-             chunks_committed = ?5,
-             last_chunk_index = ?6,
-             committed_chunk_keys_json = ?7,
-             updated_at = ?8
-         WHERE id = ?1`,
-      )
-      .bind(
-        jobId,
-        nextJobStatus,
-        nextImportedCount,
-        nextSkippedCount,
-        nextChunksCommitted,
-        chunkIndex,
-        JSON.stringify(nextChunkKeys),
-        nowIso,
-      ),
-    buildAuditLogStatement(db, {
-      actorUserId: principal.userId,
-      actorEmail: principal.email,
-      action: 'QUESTION_IMPORTED_CSV_JSON',
-      targetType: 'question',
-      targetId: params.defaultTopicId ?? jobId,
-      metadata: {
-        importJobId: jobId,
-        idempotencyKey: trimmedIdempotencyKey,
-        format: params.format,
-        chunkIndex,
-        totalChunks,
-        chunkImportedCount: validItems.length,
-        importedCount: nextImportedCount,
-        skippedInvalidCount: nextSkippedCount,
-        chunksCommitted: nextChunksCommitted,
-        status: nextJobStatus,
+  if (!finalizeChunkRes.results || finalizeChunkRes.results.length === 0) {
+    throw new ApiHttpError(
+      409,
+      'CONFLICT',
+      'Phiên xử lý chunk import đã bị thay thế bởi một yêu cầu khôi phục mới hơn.',
+      {
+        details: {
+          reason: 'CHUNK_CLAIM_SUPERSEDED',
+          importJobId: jobId,
+          idempotencyKey: trimmedIdempotencyKey,
+          chunkIndex,
+        },
       },
-      createdAt: nowIso,
-    }),
-  ]);
+    );
+  }
+
+  const finalJob = await recomputeAndPersistImportJobSummary(db, jobId, chunkIndex, doneNowIso);
+
+  await buildAuditLogStatement(db, {
+    actorUserId: principal.userId,
+    actorEmail: principal.email,
+    action: 'QUESTION_IMPORTED_CSV_JSON',
+    targetType: 'question',
+    targetId: params.defaultTopicId ?? jobId,
+    metadata: {
+      importJobId: jobId,
+      idempotencyKey: trimmedIdempotencyKey,
+      payloadSha256,
+      format: params.format,
+      chunkIndex,
+      totalChunks: finalJob.total_chunks,
+      chunkImportedCount: questionsCommittedInRequest,
+      importedCount: finalJob.imported_count,
+      skippedInvalidCount: finalJob.skipped_invalid_count,
+      chunksCommitted: finalJob.chunks_committed,
+      status: finalJob.status,
+    },
+    createdAt: doneNowIso,
+  }).run();
 
   return {
-    format: params.format,
-    totalRows: existingJob?.total_rows ?? declaredTotalRows,
-    importedCount: nextImportedCount,
-    skippedInvalidCount: nextSkippedCount,
-    chunksCommitted: nextChunksCommitted,
+    format: finalJob.format,
+    totalRows: finalJob.total_rows,
+    importedCount: finalJob.imported_count,
+    skippedInvalidCount: finalJob.skipped_invalid_count,
+    chunksCommitted: finalJob.chunks_committed,
     importJobId: jobId,
     ...(trimmedIdempotencyKey ? { idempotencyKey: trimmedIdempotencyKey } : {}),
-    chunkImportedCount: validItems.length,
-    totalChunks: existingJob?.total_chunks ?? totalChunks,
-    status: nextJobStatus,
+    chunkIndex,
+    chunkImportedCount: questionsCommittedInRequest,
+    totalChunks: finalJob.total_chunks,
+    status: finalJob.status,
     deduplicated: false,
+    partial: finalJob.status === 'partial',
   };
 }
 
@@ -4865,7 +5429,7 @@ async function readStoredAttemptResultPayload(
   };
 }
 
-const DEFAULT_SUBMISSION_LEASE_TTL_MS = 15_000;
+export const DEFAULT_SUBMISSION_LEASE_TTL_MS = 30_000;
 
 export async function submitPracticeAttemptWithOptions(
   db: D1DatabaseLike,
@@ -4876,6 +5440,7 @@ export async function submitPracticeAttemptWithOptions(
     maxWaitPolls?: number;
     pollIntervalMs?: number;
     failAfterLeaseAcquire?: boolean;
+    beforeFinalizeHook?: (leaseToken: string) => Promise<void>;
     nowMs?: () => number;
   },
 ): Promise<AttemptResultPayload> {
@@ -4985,10 +5550,18 @@ export async function submitPracticeAttemptWithOptions(
     if (lateResult) {
       return lateResult;
     }
+    const leaseTtlSeconds = Math.max(1, Math.ceil(leaseTtlMs / 1000));
     throw new ApiHttpError(
       409,
       'ATTEMPT_FINALIZING',
-      'Bài làm đang được hệ thống chấm và hoàn tất, vui lòng thử lại sau giây lát.',
+      `Bài làm đang được hệ thống chấm và hoàn tất, vui lòng thử lại sau vài giây (tự động khôi phục sau tối đa ${leaseTtlSeconds} giây nếu gặp gián đoạn).`,
+      {
+        headers: { 'retry-after': '3' },
+        details: {
+          leaseTtlSeconds,
+          retryAfterSeconds: 3,
+        },
+      },
     );
   }
 
@@ -5091,6 +5664,10 @@ export async function submitPracticeAttemptWithOptions(
     submittedAt,
   });
 
+  if (options?.beforeFinalizeHook) {
+    await options.beforeFinalizeHook(acquiredLeaseToken);
+  }
+
   // Conditional atomic transition guarded by submission_lease_token + status='in_progress'
   const [finalizeRes] = await db.batch([
     db
@@ -5152,10 +5729,19 @@ export async function submitPracticeAttemptWithOptions(
   }
 
   if (!finalizeRes.results || finalizeRes.results.length === 0) {
+    const leaseTtlSeconds = Math.max(1, Math.ceil(leaseTtlMs / 1000));
     throw new ApiHttpError(
       409,
       'ATTEMPT_FINALIZING',
       'Phiên nộp bài vừa bị thay thế bởi yêu cầu khôi phục mới hơn, vui lòng tải lại kết quả.',
+      {
+        headers: { 'retry-after': '2' },
+        details: {
+          leaseTtlSeconds,
+          retryAfterSeconds: 2,
+          reason: 'LEASE_TOKEN_SUPERSEDED',
+        },
+      },
     );
   }
 
