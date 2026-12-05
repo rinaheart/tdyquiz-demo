@@ -20,6 +20,8 @@ interface PendingWrite {
   revision: number;
 }
 
+export const DEFAULT_AUTOSAVE_DEBOUNCE_MS = 2000;
+
 /**
  * Coordinates debounced optimistic autosave, monotonic revisions, in-flight race protection,
  * failure retention for retries, and strict flush-before-submit verification.
@@ -53,7 +55,7 @@ export class AutosaveCoordinator {
   }) {
     this.attemptId = options.attemptId;
     this.saveFn = options.saveFn;
-    this.debounceMs = options.debounceMs ?? 350;
+    this.debounceMs = options.debounceMs ?? DEFAULT_AUTOSAVE_DEBOUNCE_MS;
     this.onStateChange = options.onStateChange;
 
     if (options.initialRevisions) {
@@ -259,6 +261,58 @@ export class AutosaveCoordinator {
         : snapshot.errorMessage ??
           'Một số câu trả lời chưa được lưu thành công. Vui lòng thử lưu lại trước khi nộp bài.',
     };
+  }
+
+  /**
+   * Immediately flushes any pending or failed write for a single question (e.g. when navigating
+   * to another question) without touching unrelated questions' debounce timers or issuing extra
+   * writes if this question is already clean.
+   */
+  public async flushQuestion(questionId: string): Promise<boolean> {
+    const timer = this.timers.get(questionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(questionId);
+    }
+
+    for (let pass = 0; pass < 5; pass += 1) {
+      const active = this.inFlight.get(questionId);
+      if (active) {
+        await active.promise;
+      }
+
+      const failed = this.failedWrites.get(questionId);
+      const pending = this.pendingWrites.get(questionId);
+      const toSend =
+        pending && (!failed || pending.revision >= failed.revision)
+          ? pending
+          : failed;
+
+      if (!toSend) {
+        return true;
+      }
+
+      this.failedWrites.delete(questionId);
+      const ok = await this.executeSave(questionId, toSend);
+      if (!ok || this.failedWrites.has(questionId)) {
+        return false;
+      }
+    }
+
+    return (
+      !this.pendingWrites.has(questionId) &&
+      !this.inFlight.has(questionId) &&
+      !this.failedWrites.has(questionId)
+    );
+  }
+
+  /**
+   * Stops accepting new writes, silences UI state callbacks, and flushes any unsaved
+   * pending writes so navigating away from the attempt view does not silently drop answers.
+   */
+  public flushAndDispose(): Promise<FlushResult> {
+    this.disposed = true;
+    return this.flushAll();
   }
 
   public dispose(): void {

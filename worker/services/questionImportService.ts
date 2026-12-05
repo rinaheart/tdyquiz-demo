@@ -180,7 +180,7 @@ export function validateAndBuildQuestionImportPreview(params: {
       );
     }
 
-    const headers = matrix[0].map((h) => h.trim().toLowerCase());
+    const headers = matrix[0].map((h) => h.replace(/^\uFEFF/, '').trim().toLowerCase());
     for (let i = 1; i < matrix.length; i += 1) {
       const cells = matrix[i];
       const record: Record<string, string> = {};
@@ -229,7 +229,7 @@ export function validateAndBuildQuestionImportPreview(params: {
   } else {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmedContent);
+      parsed = JSON.parse(trimmedContent.replace(/^\uFEFF/, ''));
     } catch {
       throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Nội dung JSON không đúng cú pháp.');
     }

@@ -1263,10 +1263,16 @@ export class MockDataService implements IDataService {
     if (input.format === 'json') {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(input.content);
+        parsed = JSON.parse(input.content.replace(/^\uFEFF/, ''));
       } catch {
         throw new Error('Nội dung JSON không hợp lệ.');
       }
+      const existingExternalCodes = new Set(
+        this.demoQuestions
+          .map((q) => q.externalCode?.trim())
+          .filter((code): code is string => Boolean(code)),
+      );
+      const seenExternalCodes = new Set<string>();
       const list = Array.isArray(parsed)
         ? parsed
         : parsed &&
@@ -1326,8 +1332,18 @@ export class MockDataService implements IDataService {
         if (!options.some((o) => o.id === correctOptionId)) {
           errors.push('Đáp án đúng không khớp phương án');
         }
+        if (externalCode) {
+          if (existingExternalCodes.has(externalCode)) {
+            errors.push(`Mã external_code "${externalCode}" đã tồn tại`);
+          } else if (seenExternalCodes.has(externalCode)) {
+            errors.push(`Mã external_code "${externalCode}" bị trùng trong tệp nhập`);
+          }
+        }
 
         const isValid = errors.length === 0;
+        if (isValid && externalCode) {
+          seenExternalCodes.add(externalCode);
+        }
         rows.push({
           rowNumber: idx + 1,
           externalCode,
@@ -1351,12 +1367,63 @@ export class MockDataService implements IDataService {
         }
       });
     } else {
-      const lines = input.content
-        .replace(/^\uFEFF/, '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0);
-      if (lines.length < 2) {
+      const parseDemoCsvMatrix = (rawContent: string): string[][] => {
+        const cleaned = rawContent.replace(/^\uFEFF/, '');
+        const matrix: string[][] = [];
+        let currentRow: string[] = [];
+        let currentField = '';
+        let inQuotes = false;
+
+        for (let i = 0; i < cleaned.length; i += 1) {
+          const ch = cleaned[i];
+          if (inQuotes) {
+            if (ch === '"') {
+              if (cleaned[i + 1] === '"') {
+                currentField += '"';
+                i += 1;
+              } else {
+                inQuotes = false;
+              }
+            } else {
+              currentField += ch;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inQuotes = true;
+            continue;
+          }
+          if (ch === ',') {
+            currentRow.push(currentField.trim());
+            currentField = '';
+            continue;
+          }
+          if (ch === '\r' || ch === '\n') {
+            if (ch === '\r' && cleaned[i + 1] === '\n') {
+              i += 1;
+            }
+            currentRow.push(currentField.trim());
+            if (currentRow.some((cell) => cell.length > 0)) {
+              matrix.push(currentRow);
+            }
+            currentRow = [];
+            currentField = '';
+            continue;
+          }
+          currentField += ch;
+        }
+        if (inQuotes) {
+          throw new Error('Lỗi cú pháp CSV: có dấu ngoặc kép (") chưa được đóng đúng.');
+        }
+        currentRow.push(currentField.trim());
+        if (currentRow.some((cell) => cell.length > 0)) {
+          matrix.push(currentRow);
+        }
+        return matrix;
+      };
+
+      const matrix = parseDemoCsvMatrix(input.content);
+      if (matrix.length < 2) {
         return {
           preview: {
             format: 'csv',
@@ -1368,35 +1435,19 @@ export class MockDataService implements IDataService {
           validInputs: [],
         };
       }
-      const splitCsvLine = (line: string): string[] => {
-        const out: string[] = [];
-        let cur = '';
-        let inQuotes = false;
-        for (let i = 0; i < line.length; i += 1) {
-          const ch = line[i];
-          if (ch === '"') {
-            if (inQuotes && line[i + 1] === '"') {
-              cur += '"';
-              i += 1;
-            } else {
-              inQuotes = !inQuotes;
-            }
-          } else if (ch === ',' && !inQuotes) {
-            out.push(cur.trim());
-            cur = '';
-          } else {
-            cur += ch;
-          }
-        }
-        out.push(cur.trim());
-        return out;
-      };
-      const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-      for (let i = 1; i < lines.length; i += 1) {
-        const cols = splitCsvLine(lines[i]);
+
+      const existingExternalCodes = new Set(
+        this.demoQuestions
+          .map((q) => q.externalCode?.trim())
+          .filter((code): code is string => Boolean(code)),
+      );
+      const seenExternalCodes = new Set<string>();
+      const headers = matrix[0].map((h) => h.replace(/^\uFEFF/, '').trim().toLowerCase());
+      for (let i = 1; i < matrix.length; i += 1) {
+        const cols = matrix[i];
         const rowMap: Record<string, string> = {};
         headers.forEach((h, idx) => {
-          rowMap[h] = cols[idx] ?? '';
+          rowMap[h] = (cols[idx] ?? '').trim();
         });
         const topicId = (
           rowMap.topic_id ||
@@ -1446,8 +1497,18 @@ export class MockDataService implements IDataService {
         if (!options.some((o) => o.id === correctOptionId)) {
           errors.push('Đáp án đúng không khớp phương án');
         }
+        if (externalCode) {
+          if (existingExternalCodes.has(externalCode)) {
+            errors.push(`Mã external_code "${externalCode}" đã tồn tại`);
+          } else if (seenExternalCodes.has(externalCode)) {
+            errors.push(`Mã external_code "${externalCode}" bị trùng trong tệp nhập`);
+          }
+        }
 
         const isValid = errors.length === 0;
+        if (isValid && externalCode) {
+          seenExternalCodes.add(externalCode);
+        }
         rows.push({
           rowNumber: i,
           externalCode,

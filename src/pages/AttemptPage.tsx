@@ -88,7 +88,7 @@ export function AttemptPage() {
           attemptId: data.attempt.id,
           initialRevisions: initialRevs,
           saveFn: (input) => dataService.saveResponse(input),
-          debounceMs: 350,
+          debounceMs: 2000,
           onStateChange: (snapshot) => {
             if (active) {
               setAutosave(snapshot);
@@ -113,10 +113,56 @@ export function AttemptPage() {
 
     return () => {
       active = false;
-      coordinatorRef.current?.dispose();
+      const coord = coordinatorRef.current;
       coordinatorRef.current = null;
+      if (coord) {
+        if (coord.hasUnsavedChanges()) {
+          void coord.flushAndDispose();
+        } else {
+          coord.dispose();
+        }
+      }
     };
   }, [attemptId, dataService, navigate]);
+
+  useEffect(() => {
+    const flushIfNeeded = () => {
+      const coordinator = coordinatorRef.current;
+      if (!coordinator || submittingRef.current) return;
+      if (coordinator.hasUnsavedChanges()) {
+        void coordinator.flushAll();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushIfNeeded();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushIfNeeded();
+    };
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      const coordinator = coordinatorRef.current;
+      if (!coordinator || submittingRef.current) return;
+      if (coordinator.hasUnsavedChanges()) {
+        void coordinator.flushAll();
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, []);
 
   const handleRetrySave = useCallback(async () => {
     const coordinator = coordinatorRef.current;
@@ -142,6 +188,23 @@ export function AttemptPage() {
     // Debounced monotonic persistence through coordinator
     coordinator.scheduleSave(questionId, optionId);
   };
+
+  const handleNavigateToQuestion = useCallback(
+    (nextIndex: number) => {
+      if (!payload) return;
+      const clamped = Math.max(
+        0,
+        Math.min(payload.questions.length - 1, nextIndex)
+      );
+      if (clamped === currentIndex) return;
+      const leavingQuestion = payload.questions[currentIndex];
+      if (leavingQuestion && coordinatorRef.current && !submittingRef.current) {
+        void coordinatorRef.current.flushQuestion(leavingQuestion.id);
+      }
+      setCurrentIndex(clamped);
+    },
+    [payload, currentIndex]
+  );
 
   const handleToggleFlag = async (questionId: string) => {
     if (!payload || submittingRef.current) return;
@@ -441,7 +504,7 @@ export function AttemptPage() {
                 <button
                   type="button"
                   disabled={currentIndex === 0}
-                  onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                  onClick={() => handleNavigateToQuestion(currentIndex - 1)}
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[#DFE6E3] bg-white px-4 py-2 text-sm font-medium text-[#172422] hover:bg-[#F6F8F7] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ChevronLeft className="h-4 w-4" aria-hidden="true" />
@@ -452,11 +515,7 @@ export function AttemptPage() {
                   {currentIndex < payload.questions.length - 1 ? (
                     <button
                       type="button"
-                      onClick={() =>
-                        setCurrentIndex((i) =>
-                          Math.min(payload.questions.length - 1, i + 1)
-                        )
-                      }
+                      onClick={() => handleNavigateToQuestion(currentIndex + 1)}
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-[#0B5D56] px-5 py-2 text-sm font-medium text-white hover:bg-[#084741]"
                     >
                       Câu sau
@@ -495,7 +554,7 @@ export function AttemptPage() {
                     <button
                       key={q.id}
                       type="button"
-                      onClick={() => setCurrentIndex(idx)}
+                      onClick={() => handleNavigateToQuestion(idx)}
                       aria-label={`Câu ${idx + 1}${answered ? ', đã trả lời' : ', chưa trả lời'}${flagged ? ', đã đánh dấu' : ''}`}
                       className={`relative flex h-10 items-center justify-center rounded-lg border font-mono text-xs font-semibold tabular-nums transition-colors ${
                         isCurrent
@@ -542,7 +601,7 @@ export function AttemptPage() {
               <button
                 type="button"
                 disabled={currentIndex === 0}
-                onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                onClick={() => handleNavigateToQuestion(currentIndex - 1)}
                 aria-label="Câu trước"
                 className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg border border-[#DFE6E3] bg-white px-3 text-xs font-medium text-[#172422] disabled:opacity-40 whitespace-nowrap"
               >
@@ -562,11 +621,7 @@ export function AttemptPage() {
               <button
                 type="button"
                 disabled={currentIndex >= payload.questions.length - 1}
-                onClick={() =>
-                  setCurrentIndex((i) =>
-                    Math.min(payload.questions.length - 1, i + 1)
-                  )
-                }
+                onClick={() => handleNavigateToQuestion(currentIndex + 1)}
                 aria-label="Câu sau"
                 className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg bg-[#0B5D56] px-3 text-xs font-medium text-white disabled:opacity-40 whitespace-nowrap"
               >
@@ -609,7 +664,7 @@ export function AttemptPage() {
                         key={q.id}
                         type="button"
                         onClick={() => {
-                          setCurrentIndex(idx);
+                          handleNavigateToQuestion(idx);
                           setDrawerOpen(false);
                         }}
                         className={`relative flex h-11 items-center justify-center rounded-lg border font-mono text-sm font-semibold tabular-nums ${

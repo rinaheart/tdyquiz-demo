@@ -79,7 +79,7 @@ export function splitImportContentIntoChunks(
   const chunkLimit = Math.max(1, Math.floor(maxRowsPerChunk));
   if (format === 'json') {
     try {
-      const parsed = JSON.parse(content) as unknown;
+      const parsed = JSON.parse(content.replace(/^\uFEFF/, '')) as unknown;
       const list = Array.isArray(parsed)
         ? parsed
         : parsed &&
