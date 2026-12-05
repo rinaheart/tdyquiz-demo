@@ -27,6 +27,8 @@ const FORBIDDEN_SENTINELS: readonly string[] = [
   'q-bio-e1',
   'q-inf-e1',
   'q-vars-e1',
+  'q-dth-test-001',
+  'topic-dth-test-table',
   'cls-yk24a',
   'cls-yk24b',
   'cls-dd25a',

@@ -127,4 +127,43 @@ export const SEED_COURSES: Course[] = [
       },
     ],
   },
+  {
+    id: 'course-epidemiology-test',
+    code: 'DTH-TEST',
+    title: 'Dịch tễ học & Thực hành NCKH (Bộ kiểm thử GFM)',
+    description:
+      'Bộ đề kiểm thử độc lập gồm 35 câu hỏi Dịch tễ học & Thực hành NCKH (kèm 5 câu bảng số liệu GFM Markdown tag test-table), tách riêng để không ảnh hưởng dữ liệu học phần cũ.',
+    instructorName: 'TS. Trần Minh Quân',
+    allowedClassIds: ['cls-yk24a', 'cls-yk24b', 'cls-dd25a'],
+    chapters: [
+      {
+        id: 'chap-dth-test-1',
+        title: 'Chương kiểm thử: Ngân hàng 35 câu Dịch tễ học & NCKH',
+        order: 1,
+        lessons: [
+          {
+            id: 'les-dth-test-1-1',
+            title: 'Bài kiểm thử: 35 câu mẫu & Bảng số liệu GFM',
+            summary:
+              'Gồm 9 câu Dễ, 18 câu Trung bình, 8 câu Khó (trong đó 5 câu gắn tag test-table chứa bảng số liệu 6×3, 2×4, 5×4, 3×4, 3×2).',
+            topics: [
+              {
+                id: 'topic-dth-test-table',
+                courseId: 'course-epidemiology-test',
+                chapterId: 'chap-dth-test-1',
+                lessonId: 'les-dth-test-1-1',
+                title: 'Dịch tễ học & NCKH — Bộ kiểm thử 35 câu (GFM Table)',
+                description:
+                  'Chủ đề kiểm thử tách biệt chứa đủ 35 câu hỏi mẫu từ tệp CSV 18 cột, bao gồm 5 câu có bảng số liệu GFM Markdown.',
+                estimatedMinutes: 25,
+                defaultQuestionCount: 10,
+                defaultRatios: { easy: 30, medium: 50, hard: 20 },
+                defaultPassThresholdPercent: 70,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  },
 ];

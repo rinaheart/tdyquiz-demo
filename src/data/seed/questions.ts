@@ -1,4 +1,5 @@
 import type { Question } from '../../types/domain';
+import { EPIDEMIOLOGY_TEST_QUESTIONS } from './epidemiologyTestQuestions';
 
 export const SEED_QUESTIONS: Question[] = [
   // =========================================================================
@@ -1127,4 +1128,5 @@ export const SEED_QUESTIONS: Question[] = [
     explanation:
       'Đăng ký trước đề cương giúp cố định mục tiêu, tiêu chí đánh giá chính và kế hoạch phân tích trước khi nhìn thấy dữ liệu, tăng tính minh bạch và khả năng tái lập.',
   },
+  ...EPIDEMIOLOGY_TEST_QUESTIONS,
 ];

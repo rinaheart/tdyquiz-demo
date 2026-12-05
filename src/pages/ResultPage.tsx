@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 import { useAppServices } from '../app/providers';
+import { MarkdownContent } from '../components/common/MarkdownContent';
 import { ErrorState, LoadingState } from '../components/common/StateViews';
 import { AppShell } from '../components/layout/AppShell';
 import type { AttemptResultPayload } from '../types/domain';
@@ -248,7 +249,9 @@ export function ResultPage() {
                   return (
                     <article
                       key={item.questionId}
-                      className="rounded-xl border border-[#DFE6E3] bg-white p-5"
+                      data-testid="result-question-card"
+                      data-question-id={item.questionId}
+                      className="min-w-0 rounded-xl border border-[#DFE6E3] bg-white p-5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-medium text-[#5A6B68] tabular-nums">
@@ -284,9 +287,9 @@ export function ResultPage() {
                         </span>
                       </div>
 
-                      <h3 className="mt-2.5 text-sm font-semibold leading-relaxed text-[#172422] sm:text-base">
-                        {item.stem}
-                      </h3>
+                      <div className="mt-2.5 text-sm font-medium leading-relaxed text-[#172422] sm:text-base">
+                        <MarkdownContent content={item.stem} />
+                      </div>
 
                       <div className="mt-4 space-y-2">
                         {item.options.map((option, optIdx) => {
@@ -341,9 +344,9 @@ export function ResultPage() {
                         <p className="text-xs font-semibold text-[#172422]">
                           Giải thích đáp án
                         </p>
-                        <p className="mt-1 leading-relaxed text-[#5A6B68]">
-                          {item.explanation}
-                        </p>
+                        <div className="mt-1 leading-relaxed text-[#5A6B68]">
+                          <MarkdownContent content={item.explanation} compact />
+                        </div>
                       </div>
                     </article>
                   );

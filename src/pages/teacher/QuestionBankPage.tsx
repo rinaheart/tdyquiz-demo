@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppServices } from '../../app/providers';
+import { MarkdownContent } from '../../components/common/MarkdownContent';
 import {
   DemoModeBanner,
   EmptyState,
@@ -87,6 +88,7 @@ export function QuestionBankPage() {
   // Import modal state
   const [importOpen, setImportOpen] = useState(false);
   const [importFormat, setImportFormat] = useState<'csv' | 'json'>('csv');
+  const [importDefaultTopicId, setImportDefaultTopicId] = useState('');
   const [importContent, setImportContent] = useState('');
   const [previewResult, setPreviewResult] = useState<QuestionImportPreview | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -110,6 +112,7 @@ export function QuestionBankPage() {
       setTopics(topicList);
       setQuestions(questionList);
       setQTopicId((prev) => prev || topicList[0]?.id || '');
+      setImportDefaultTopicId((prev) => prev || topicList[0]?.id || '');
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Không thể tải ngân hàng câu hỏi.'
@@ -299,6 +302,7 @@ export function QuestionBankPage() {
       const result = await dataService.previewQuestionImport({
         format: importFormat,
         content: importContent,
+        ...(importDefaultTopicId ? { defaultTopicId: importDefaultTopicId } : {}),
       });
       setPreviewResult(result);
     } catch (err) {
@@ -320,6 +324,7 @@ export function QuestionBankPage() {
         {
           format: importFormat,
           content: importContent,
+          ...(importDefaultTopicId ? { defaultTopicId: importDefaultTopicId } : {}),
           idempotencyKey,
         },
         {
@@ -368,6 +373,9 @@ export function QuestionBankPage() {
               onClick={() => {
                 setImportError(null);
                 setPreviewResult(null);
+                setImportDefaultTopicId(
+                  topicFilter !== 'all' ? topicFilter : topics[0]?.id ?? '',
+                );
                 setImportOpen(true);
               }}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#DFE6E3] bg-white px-4 py-2 text-sm font-medium text-[#172422] hover:bg-[#F6F8F7]"
@@ -489,7 +497,9 @@ export function QuestionBankPage() {
               return (
                 <article
                   key={q.id}
-                  className="rounded-xl border border-[#DFE6E3] bg-white p-5"
+                  data-testid="bank-question-card"
+                  data-external-code={q.externalCode ?? ''}
+                  className="min-w-0 rounded-xl border border-[#DFE6E3] bg-white p-5"
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -546,9 +556,26 @@ export function QuestionBankPage() {
                     </div>
                   </div>
 
-                  <p className="mt-3 text-sm font-semibold text-[#172422]">
-                    {q.stem}
-                  </p>
+                  <div className="mt-3 text-sm font-medium text-[#172422]">
+                    <MarkdownContent content={q.stem} compact />
+                  </div>
+
+                  {q.tags && q.tags.length > 0 ? (
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {q.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                            tag === 'test-table'
+                              ? 'border-[#C6E4DC] bg-[#EBF5F3] font-medium text-[#0B5D56]'
+                              : 'border-[#EBF0EE] bg-[#F6F8F7] text-[#5A6B68]'
+                          }`}
+                        >
+                          #{tag}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
 
                   <ul className="mt-3 grid gap-2 sm:grid-cols-2">
                     {q.options.map((opt) => {
@@ -572,10 +599,12 @@ export function QuestionBankPage() {
                     })}
                   </ul>
 
-                  <p className="mt-3 text-xs text-[#5A6B68]">
-                    <strong className="text-[#172422]">Giải thích:</strong>{' '}
-                    {q.explanation}
-                  </p>
+                  <div className="mt-3 text-xs text-[#5A6B68]">
+                    <p className="font-semibold text-[#172422]">Giải thích:</p>
+                    <div className="mt-0.5">
+                      <MarkdownContent content={q.explanation} compact />
+                    </div>
+                  </div>
                 </article>
               );
             })}
@@ -872,6 +901,31 @@ export function QuestionBankPage() {
               </label>
             </div>
 
+            <div className="mt-3">
+              <label
+                htmlFor="import-default-topic"
+                className="block text-xs font-medium text-[#172422]"
+              >
+                Chủ đề mặc định (dùng khi tệp không có cột topic_id khớp trực tiếp)
+              </label>
+              <select
+                id="import-default-topic"
+                value={importDefaultTopicId}
+                onChange={(e) => {
+                  setImportDefaultTopicId(e.target.value);
+                  setPreviewResult(null);
+                }}
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-[#DFE6E3] bg-white px-3 py-1.5 text-sm focus:border-[#0B5D56] focus:outline-none"
+              >
+                <option value="">-- Yêu cầu tệp chỉ định topic_id --</option>
+                {topics.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title} ({t.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <textarea
               rows={8}
               value={importContent}
@@ -881,15 +935,16 @@ export function QuestionBankPage() {
               }}
               placeholder={
                 importFormat === 'csv'
-                  ? 'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status'
+                  ? 'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status (hoặc mẫu 18 cột có question_text, correct_option, topic, tags)'
                   : '[{"topicId":"...","difficulty":"easy","stem":"...","options":[...],"correctOptionId":"A","explanation":"..."}]'
               }
               className="mt-3 w-full rounded-lg border border-[#DFE6E3] bg-[#F6F8F7] p-3 font-mono text-xs text-[#172422] focus:border-[#0B5D56] focus:bg-white focus:outline-none"
             />
 
             <p className="mt-2 text-xs text-[#5A6B68]">
-              Hệ thống tự động chia tối đa 40 câu mỗi lượt gửi (hỗ trợ tệp lớn
-              tới ~500 câu) với khóa idempotency chống trùng lặp khi thử lại.
+              Hỗ trợ chuẩn RFC-4180 (UTF-8 BOM, ngoặc kép escape &quot;&quot;, cả
+              ký tự \n tường minh lẫn xuống dòng trong ô), bảng số liệu GFM
+              Markdown và tự động chia lô tối đa 40 câu kèm khóa idempotency.
             </p>
 
             {importProgress ? (

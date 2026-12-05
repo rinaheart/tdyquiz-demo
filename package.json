@@ -32,6 +32,7 @@
     "firebase": "^13.4.0",
     "jose": "^6.2.19",
     "lucide-react": "^0.546.0",
+    "marked": "^18.4.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "react-router-dom": "^7.18.7",

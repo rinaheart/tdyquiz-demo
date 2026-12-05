@@ -4,7 +4,11 @@ import type {
   QuestionStatus,
 } from '../../src/types/domain';
 import { ApiHttpError } from '../api/httpError';
-import { parseCsvMatrix } from '../utils/csvParser';
+import {
+  normalizeEscapedNewlines,
+  parseCsvMatrix,
+  parseSemicolonTags,
+} from '../utils/csvParser';
 
 export interface TopicLookupInfo {
   id: string;
@@ -20,6 +24,7 @@ export interface NormalizedImportQuestion {
   explanation: string;
   status: QuestionStatus;
   externalCode?: string;
+  tags?: string[];
 }
 
 export interface QuestionImportRowPreview {
@@ -28,6 +33,7 @@ export interface QuestionImportRowPreview {
   topicId?: string;
   difficulty?: string;
   stemPreview: string;
+  tags?: string[];
   isValid: boolean;
   errors: string[];
   normalized?: NormalizedImportQuestion;
@@ -57,6 +63,27 @@ function normalizeDifficulty(raw: unknown): Difficulty | null {
   return null;
 }
 
+function resolveImportTopicId(params: {
+  explicitTopicId: string;
+  topicCode: string;
+  defaultTopicId?: string;
+  topicsById: Map<string, TopicLookupInfo>;
+}): string {
+  if (params.explicitTopicId) {
+    return params.explicitTopicId;
+  }
+  if (params.topicCode) {
+    if (params.topicsById.has(params.topicCode)) {
+      return params.topicCode;
+    }
+    if (params.defaultTopicId?.trim()) {
+      return params.defaultTopicId.trim();
+    }
+    return params.topicCode;
+  }
+  return (params.defaultTopicId ?? '').trim();
+}
+
 function validateImportRecord(params: {
   rowNumber: number;
   topicId: string;
@@ -67,6 +94,7 @@ function validateImportRecord(params: {
   explanation: string;
   status: QuestionStatus;
   externalCode?: string;
+  tags?: string[];
   topicsById: Map<string, TopicLookupInfo>;
   existingExternalCodes: Set<string>;
   seenExternalCodesInBatch: Set<string>;
@@ -127,12 +155,15 @@ function validateImportRecord(params: {
     params.seenExternalCodesInBatch.add(params.externalCode);
   }
 
+  const cleanTags = params.tags && params.tags.length > 0 ? params.tags : undefined;
+
   return {
     rowNumber: params.rowNumber,
     ...(params.externalCode ? { externalCode: params.externalCode } : {}),
     ...(params.topicId ? { topicId: params.topicId } : {}),
     ...(params.rawDifficulty ? { difficulty: params.rawDifficulty } : {}),
-    stemPreview: params.stem.slice(0, 100),
+    stemPreview: params.stem.replace(/\s+/g, ' ').trim().slice(0, 100),
+    ...(cleanTags ? { tags: cleanTags } : {}),
     isValid,
     errors,
     ...(isValid && difficulty
@@ -149,6 +180,7 @@ function validateImportRecord(params: {
             explanation: params.explanation,
             status: params.status,
             ...(params.externalCode ? { externalCode: params.externalCode } : {}),
+            ...(cleanTags ? { tags: cleanTags } : {}),
           },
         }
       : {}),
@@ -198,26 +230,37 @@ export function validateAndBuildQuestionImportPreview(params: {
         record[header] = (cells[idx] ?? '').trim();
       });
 
-      const topicId = (record.topic_id || record.topicid || params.defaultTopicId || '').trim();
+      const explicitTopicId = (record.topic_id || record.topicid || '').trim();
+      const topicCode = (record.topic || '').trim();
+      const topicId = resolveImportTopicId({
+        explicitTopicId,
+        topicCode,
+        defaultTopicId: params.defaultTopicId,
+        topicsById: params.topicsById,
+      });
       const rawDifficulty = (record.difficulty || '').trim().toLowerCase();
-      const stem = (record.stem || '').trim();
+      const stem = normalizeEscapedNewlines(
+        record.stem || record.question_text || record.questiontext || '',
+      ).trim();
       const options: QuestionOption[] = [
-        { id: 'A', text: (record.option_a || record.optiona || '').trim() },
-        { id: 'B', text: (record.option_b || record.optionb || '').trim() },
-        { id: 'C', text: (record.option_c || record.optionc || '').trim() },
-        { id: 'D', text: (record.option_d || record.optiond || '').trim() },
+        { id: 'A', text: normalizeEscapedNewlines(record.option_a || record.optiona || '').trim() },
+        { id: 'B', text: normalizeEscapedNewlines(record.option_b || record.optionb || '').trim() },
+        { id: 'C', text: normalizeEscapedNewlines(record.option_c || record.optionc || '').trim() },
+        { id: 'D', text: normalizeEscapedNewlines(record.option_d || record.optiond || '').trim() },
       ].filter((opt) => opt.text.length > 0);
       const correctOptionId = (
         record.correct_option_id ||
         record.correct_option ||
         record.correctoptionid ||
+        record.correctoption ||
         ''
       )
         .trim()
         .toUpperCase();
-      const explanation = (record.explanation || '').trim();
+      const explanation = normalizeEscapedNewlines(record.explanation || '').trim();
       const status = normalizeStatus(record.status);
       const externalCode = (record.external_code || record.externalcode || '').trim() || undefined;
+      const tags = parseSemicolonTags(record.tags);
 
       rows.push(
         validateImportRecord({
@@ -230,6 +273,7 @@ export function validateAndBuildQuestionImportPreview(params: {
           explanation,
           status,
           externalCode,
+          tags,
           topicsById: params.topicsById,
           existingExternalCodes: params.existingExternalCodes,
           seenExternalCodesInBatch,
@@ -262,9 +306,18 @@ export function validateAndBuildQuestionImportPreview(params: {
 
     items.forEach((raw, idx) => {
       const rec = (raw ?? {}) as Record<string, unknown>;
-      const topicId = String(rec.topicId ?? rec.topic_id ?? params.defaultTopicId ?? '').trim();
+      const explicitTopicId = String(rec.topicId ?? rec.topic_id ?? '').trim();
+      const topicCode = String(rec.topic ?? '').trim();
+      const topicId = resolveImportTopicId({
+        explicitTopicId,
+        topicCode,
+        defaultTopicId: params.defaultTopicId,
+        topicsById: params.topicsById,
+      });
       const rawDifficulty = String(rec.difficulty ?? '').trim().toLowerCase();
-      const stem = String(rec.stem ?? '').trim();
+      const stem = normalizeEscapedNewlines(
+        String(rec.stem ?? rec.question_text ?? rec.questionText ?? ''),
+      ).trim();
 
       let options: QuestionOption[] = [];
       if (Array.isArray(rec.options)) {
@@ -274,28 +327,36 @@ export function validateAndBuildQuestionImportPreview(params: {
             const fallbackId = ['A', 'B', 'C', 'D'][optIdx] ?? `O${optIdx + 1}`;
             return {
               id: String(obj.id ?? fallbackId).trim().toUpperCase(),
-              text: String(obj.text ?? '').trim(),
+              text: normalizeEscapedNewlines(String(obj.text ?? '')).trim(),
             };
           })
           .filter((opt) => opt.id.length > 0);
       } else {
         options = [
-          { id: 'A', text: String(rec.option_a ?? rec.optionA ?? '').trim() },
-          { id: 'B', text: String(rec.option_b ?? rec.optionB ?? '').trim() },
-          { id: 'C', text: String(rec.option_c ?? rec.optionC ?? '').trim() },
-          { id: 'D', text: String(rec.option_d ?? rec.optionD ?? '').trim() },
+          { id: 'A', text: normalizeEscapedNewlines(String(rec.option_a ?? rec.optionA ?? '')).trim() },
+          { id: 'B', text: normalizeEscapedNewlines(String(rec.option_b ?? rec.optionB ?? '')).trim() },
+          { id: 'C', text: normalizeEscapedNewlines(String(rec.option_c ?? rec.optionC ?? '')).trim() },
+          { id: 'D', text: normalizeEscapedNewlines(String(rec.option_d ?? rec.optionD ?? '')).trim() },
         ].filter((opt) => opt.text.length > 0);
       }
 
       const correctOptionId = String(
-        rec.correctOptionId ?? rec.correct_option_id ?? rec.correct_option ?? '',
+        rec.correctOptionId ??
+          rec.correct_option_id ??
+          rec.correct_option ??
+          rec.correctOption ??
+          '',
       )
         .trim()
         .toUpperCase();
-      const explanation = String(rec.explanation ?? '').trim();
+      const explanation = normalizeEscapedNewlines(String(rec.explanation ?? '')).trim();
       const status = normalizeStatus(rec.status);
       const rawCode = rec.externalCode ?? rec.external_code;
-      const externalCode = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() || undefined : undefined;
+      const externalCode =
+        rawCode !== undefined && rawCode !== null
+          ? String(rawCode).trim() || undefined
+          : undefined;
+      const tags = parseSemicolonTags(rec.tags);
 
       rows.push(
         validateImportRecord({
@@ -308,6 +369,7 @@ export function validateAndBuildQuestionImportPreview(params: {
           explanation,
           status,
           externalCode,
+          tags,
           topicsById: params.topicsById,
           existingExternalCodes: params.existingExternalCodes,
           seenExternalCodesInBatch,

@@ -41,6 +41,11 @@ import type {
   TopicWithStats,
 } from '../../types/domain';
 import {
+  normalizeEscapedNewlines,
+  parseCsvMatrix,
+  parseSemicolonTags,
+} from '../../utils/csvParser';
+import {
   hasDuplicateEmail,
   isValidEmail,
   normalizeEmail,
@@ -111,7 +116,8 @@ export class MockDataService implements IDataService {
         ...q,
         status: 'published' as QuestionStatus,
         version: 1,
-        externalCode: q.id.toUpperCase(),
+        externalCode: q.externalCode ?? q.id.toUpperCase(),
+        ...(q.tags && q.tags.length > 0 ? { tags: q.tags } : {}),
         createdAt: nowIso,
         updatedAt: nowIso,
       })
@@ -1164,7 +1170,7 @@ export class MockDataService implements IDataService {
       }
       if (filters?.status && q.status !== filters.status) return false;
       if (searchLower) {
-        const hay = `${q.stem} ${q.explanation} ${q.externalCode ?? ''}`.toLowerCase();
+        const hay = `${q.stem} ${q.explanation} ${q.externalCode ?? ''} ${(q.tags ?? []).join(' ')}`.toLowerCase();
         if (!hay.includes(searchLower)) return false;
       }
       return true;
@@ -1181,16 +1187,17 @@ export class MockDataService implements IDataService {
       id: createId('q'),
       topicId: input.topicId.trim(),
       difficulty: input.difficulty,
-      stem: input.stem.trim(),
+      stem: normalizeEscapedNewlines(input.stem).trim(),
       options: input.options.map((o) => ({
         id: o.id.trim().toUpperCase(),
-        text: o.text.trim(),
+        text: normalizeEscapedNewlines(o.text).trim(),
       })),
       correctOptionId: input.correctOptionId.trim().toUpperCase(),
-      explanation: input.explanation.trim(),
+      explanation: normalizeEscapedNewlines(input.explanation).trim(),
       status: input.status ?? 'published',
       version: 1,
       externalCode: input.externalCode?.trim() || undefined,
+      ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -1212,12 +1219,15 @@ export class MockDataService implements IDataService {
       ...cur,
       topicId: input.topicId !== undefined ? input.topicId.trim() : cur.topicId,
       difficulty: input.difficulty ?? cur.difficulty,
-      stem: input.stem !== undefined ? input.stem.trim() : cur.stem,
+      stem:
+        input.stem !== undefined
+          ? normalizeEscapedNewlines(input.stem).trim()
+          : cur.stem,
       options:
         input.options !== undefined
           ? input.options.map((o) => ({
               id: o.id.trim().toUpperCase(),
-              text: o.text.trim(),
+              text: normalizeEscapedNewlines(o.text).trim(),
             }))
           : cur.options,
       correctOptionId:
@@ -1226,13 +1236,14 @@ export class MockDataService implements IDataService {
           : cur.correctOptionId,
       explanation:
         input.explanation !== undefined
-          ? input.explanation.trim()
+          ? normalizeEscapedNewlines(input.explanation).trim()
           : cur.explanation,
       status: input.status ?? cur.status,
       externalCode:
         input.externalCode !== undefined
           ? input.externalCode.trim() || undefined
           : cur.externalCode,
+      tags: input.tags !== undefined ? input.tags : cur.tags,
       version: cur.version + 1,
       updatedAt: new Date().toISOString(),
     };
@@ -1257,8 +1268,93 @@ export class MockDataService implements IDataService {
     validInputs: QuestionInput[];
   } {
     const validTopics = new Set(this.getAllTopicLookups().map((t) => t.topic.id));
+    const resolveTopicId = (explicitTopicId: string, topicCode: string): string => {
+      if (explicitTopicId) return explicitTopicId;
+      if (topicCode) {
+        if (validTopics.has(topicCode)) return topicCode;
+        if (input.defaultTopicId?.trim()) return input.defaultTopicId.trim();
+        return topicCode;
+      }
+      return (input.defaultTopicId ?? '').trim();
+    };
+
+    const existingExternalCodes = new Set(
+      this.demoQuestions
+        .map((q) => q.externalCode?.trim())
+        .filter((code): code is string => Boolean(code)),
+    );
+    const seenExternalCodes = new Set<string>();
     const rows: QuestionImportPreviewRow[] = [];
     const validInputs: QuestionInput[] = [];
+
+    const pushValidatedRow = (params: {
+      rowNumber: number;
+      topicId: string;
+      difficulty: Difficulty;
+      stem: string;
+      options: { id: string; text: string }[];
+      correctOptionId: string;
+      explanation: string;
+      externalCode?: string;
+      status: QuestionStatus;
+      tags: string[];
+    }) => {
+      const errors: string[] = [];
+      if (!params.topicId || !validTopics.has(params.topicId)) {
+        errors.push(`Topic "${params.topicId}" không tồn tại`);
+      }
+      if (
+        params.difficulty !== 'easy' &&
+        params.difficulty !== 'medium' &&
+        params.difficulty !== 'hard'
+      ) {
+        errors.push('Độ khó không hợp lệ');
+      }
+      if (params.stem.length < 3) {
+        errors.push('Nội dung câu hỏi quá ngắn');
+      }
+      if (params.options.length !== 4 || params.options.some((o) => !o.id || !o.text)) {
+        errors.push('Mỗi câu hỏi cần đủ 4 phương án A, B, C, D');
+      }
+      if (!params.options.some((o) => o.id === params.correctOptionId)) {
+        errors.push('Đáp án đúng không khớp phương án');
+      }
+      if (params.externalCode) {
+        if (existingExternalCodes.has(params.externalCode)) {
+          errors.push(`Mã external_code "${params.externalCode}" đã tồn tại`);
+        } else if (seenExternalCodes.has(params.externalCode)) {
+          errors.push(`Mã external_code "${params.externalCode}" bị trùng trong tệp nhập`);
+        }
+      }
+
+      const isValid = errors.length === 0;
+      if (isValid && params.externalCode) {
+        seenExternalCodes.add(params.externalCode);
+      }
+      rows.push({
+        rowNumber: params.rowNumber,
+        externalCode: params.externalCode,
+        topicId: params.topicId,
+        difficulty: params.difficulty,
+        stemPreview: params.stem.replace(/\s+/g, ' ').trim().slice(0, 90),
+        ...(params.tags.length > 0 ? { tags: params.tags } : {}),
+        isValid,
+        errors,
+      });
+      if (isValid) {
+        validInputs.push({
+          topicId: params.topicId,
+          difficulty: params.difficulty,
+          stem: params.stem,
+          options: params.options,
+          correctOptionId: params.correctOptionId,
+          explanation: params.explanation || 'Đáp án đúng đã được xác nhận.',
+          status: params.status,
+          externalCode: params.externalCode,
+          ...(params.tags.length > 0 ? { tags: params.tags } : {}),
+        });
+      }
+    };
 
     if (input.format === 'json') {
       let parsed: unknown;
@@ -1267,12 +1363,6 @@ export class MockDataService implements IDataService {
       } catch {
         throw new Error('Nội dung JSON không hợp lệ.');
       }
-      const existingExternalCodes = new Set(
-        this.demoQuestions
-          .map((q) => q.externalCode?.trim())
-          .filter((code): code is string => Boolean(code)),
-      );
-      const seenExternalCodes = new Set<string>();
       const list = Array.isArray(parsed)
         ? parsed
         : parsed &&
@@ -1282,147 +1372,65 @@ export class MockDataService implements IDataService {
           : [];
       list.forEach((raw, idx) => {
         const rec = (raw ?? {}) as Record<string, unknown>;
-        const topicId = String(
-          rec.topicId ?? rec.topic_id ?? input.defaultTopicId ?? '',
+        const explicitTopicId = String(rec.topicId ?? rec.topic_id ?? '').trim();
+        const topicCode = String(rec.topic ?? '').trim();
+        const topicId = resolveTopicId(explicitTopicId, topicCode);
+        const difficulty = String(rec.difficulty ?? '').trim().toLowerCase() as Difficulty;
+        const stem = normalizeEscapedNewlines(
+          String(rec.stem ?? rec.question_text ?? rec.questionText ?? ''),
         ).trim();
-        const difficulty = String(rec.difficulty ?? '').trim() as Difficulty;
-        const stem = String(rec.stem ?? '').trim();
-        const optionsRaw = Array.isArray(rec.options) ? rec.options : [];
-        const options = optionsRaw.map((o) => {
-          const opt = (o ?? {}) as Record<string, unknown>;
-          return {
-            id: String(opt.id ?? '').trim().toUpperCase(),
-            text: String(opt.text ?? '').trim(),
-          };
-        });
+        const options = Array.isArray(rec.options)
+          ? rec.options.map((o, optIdx) => {
+              const opt = (o ?? {}) as Record<string, unknown>;
+              const fallbackId = ['A', 'B', 'C', 'D'][optIdx] ?? `O${optIdx + 1}`;
+              return {
+                id: String(opt.id ?? fallbackId).trim().toUpperCase(),
+                text: normalizeEscapedNewlines(String(opt.text ?? '')).trim(),
+              };
+            })
+          : [
+              { id: 'A', text: normalizeEscapedNewlines(String(rec.option_a ?? rec.optionA ?? '')).trim() },
+              { id: 'B', text: normalizeEscapedNewlines(String(rec.option_b ?? rec.optionB ?? '')).trim() },
+              { id: 'C', text: normalizeEscapedNewlines(String(rec.option_c ?? rec.optionC ?? '')).trim() },
+              { id: 'D', text: normalizeEscapedNewlines(String(rec.option_d ?? rec.optionD ?? '')).trim() },
+            ].filter((o) => o.text.length > 0);
         const correctOptionId = String(
-          rec.correctOptionId ?? rec.correct_option_id ?? rec.correct_option ?? ''
+          rec.correctOptionId ??
+            rec.correct_option_id ??
+            rec.correct_option ??
+            rec.correctOption ??
+            '',
         )
           .trim()
           .toUpperCase();
-        const explanation = String(rec.explanation ?? '').trim();
-        const externalCode = rec.externalCode
-          ? String(rec.externalCode).trim()
-          : rec.external_code
-            ? String(rec.external_code).trim()
+        const explanation = normalizeEscapedNewlines(String(rec.explanation ?? '')).trim();
+        const rawCode = rec.externalCode ?? rec.external_code;
+        const externalCode =
+          rawCode !== undefined && rawCode !== null
+            ? String(rawCode).trim() || undefined
             : undefined;
         const status = (
           rec.status === 'draft' || rec.status === 'archived'
             ? rec.status
             : 'published'
         ) as QuestionStatus;
+        const tags = parseSemicolonTags(rec.tags);
 
-        const errors: string[] = [];
-        if (!topicId || !validTopics.has(topicId)) {
-          errors.push(`Topic "${topicId}" không tồn tại`);
-        }
-        if (
-          difficulty !== 'easy' &&
-          difficulty !== 'medium' &&
-          difficulty !== 'hard'
-        ) {
-          errors.push('Độ khó không hợp lệ');
-        }
-        if (stem.length < 5) {
-          errors.push('Nội dung câu hỏi quá ngắn');
-        }
-        if (options.length < 2 || options.some((o) => !o.id || !o.text)) {
-          errors.push('Phương án lựa chọn không đầy đủ');
-        }
-        if (!options.some((o) => o.id === correctOptionId)) {
-          errors.push('Đáp án đúng không khớp phương án');
-        }
-        if (externalCode) {
-          if (existingExternalCodes.has(externalCode)) {
-            errors.push(`Mã external_code "${externalCode}" đã tồn tại`);
-          } else if (seenExternalCodes.has(externalCode)) {
-            errors.push(`Mã external_code "${externalCode}" bị trùng trong tệp nhập`);
-          }
-        }
-
-        const isValid = errors.length === 0;
-        if (isValid && externalCode) {
-          seenExternalCodes.add(externalCode);
-        }
-        rows.push({
+        pushValidatedRow({
           rowNumber: idx + 1,
-          externalCode,
           topicId,
           difficulty,
-          stemPreview: stem.slice(0, 80),
-          isValid,
-          errors,
+          stem,
+          options,
+          correctOptionId,
+          explanation,
+          externalCode,
+          status,
+          tags,
         });
-        if (isValid) {
-          validInputs.push({
-            topicId,
-            difficulty,
-            stem,
-            options,
-            correctOptionId,
-            explanation: explanation || 'Đáp án đúng đã được xác nhận.',
-            status,
-            externalCode,
-          });
-        }
       });
     } else {
-      const parseDemoCsvMatrix = (rawContent: string): string[][] => {
-        const cleaned = rawContent.replace(/^\uFEFF/, '');
-        const matrix: string[][] = [];
-        let currentRow: string[] = [];
-        let currentField = '';
-        let inQuotes = false;
-
-        for (let i = 0; i < cleaned.length; i += 1) {
-          const ch = cleaned[i];
-          if (inQuotes) {
-            if (ch === '"') {
-              if (cleaned[i + 1] === '"') {
-                currentField += '"';
-                i += 1;
-              } else {
-                inQuotes = false;
-              }
-            } else {
-              currentField += ch;
-            }
-            continue;
-          }
-          if (ch === '"') {
-            inQuotes = true;
-            continue;
-          }
-          if (ch === ',') {
-            currentRow.push(currentField.trim());
-            currentField = '';
-            continue;
-          }
-          if (ch === '\r' || ch === '\n') {
-            if (ch === '\r' && cleaned[i + 1] === '\n') {
-              i += 1;
-            }
-            currentRow.push(currentField.trim());
-            if (currentRow.some((cell) => cell.length > 0)) {
-              matrix.push(currentRow);
-            }
-            currentRow = [];
-            currentField = '';
-            continue;
-          }
-          currentField += ch;
-        }
-        if (inQuotes) {
-          throw new Error('Lỗi cú pháp CSV: có dấu ngoặc kép (") chưa được đóng đúng.');
-        }
-        currentRow.push(currentField.trim());
-        if (currentRow.some((cell) => cell.length > 0)) {
-          matrix.push(currentRow);
-        }
-        return matrix;
-      };
-
-      const matrix = parseDemoCsvMatrix(input.content);
+      const matrix = parseCsvMatrix(input.content);
       if (matrix.length < 2) {
         return {
           preview: {
@@ -1436,12 +1444,6 @@ export class MockDataService implements IDataService {
         };
       }
 
-      const existingExternalCodes = new Set(
-        this.demoQuestions
-          .map((q) => q.externalCode?.trim())
-          .filter((code): code is string => Boolean(code)),
-      );
-      const seenExternalCodes = new Set<string>();
       const headers = matrix[0].map((h) => h.replace(/^\uFEFF/, '').trim().toLowerCase());
       for (let i = 1; i < matrix.length; i += 1) {
         const cols = matrix[i];
@@ -1449,87 +1451,49 @@ export class MockDataService implements IDataService {
         headers.forEach((h, idx) => {
           rowMap[h] = (cols[idx] ?? '').trim();
         });
-        const topicId = (
-          rowMap.topic_id ||
-          input.defaultTopicId ||
-          ''
+        const explicitTopicId = (rowMap.topic_id || rowMap.topicid || '').trim();
+        const topicCode = (rowMap.topic || '').trim();
+        const topicId = resolveTopicId(explicitTopicId, topicCode);
+        const difficulty = (rowMap.difficulty ?? '').trim().toLowerCase() as Difficulty;
+        const stem = normalizeEscapedNewlines(
+          rowMap.stem || rowMap.question_text || rowMap.questiontext || '',
         ).trim();
-        const difficulty = (rowMap.difficulty ?? '').trim() as Difficulty;
-        const stem = (rowMap.stem ?? '').trim();
         const options = [
-          { id: 'A', text: (rowMap.option_a ?? '').trim() },
-          { id: 'B', text: (rowMap.option_b ?? '').trim() },
-          { id: 'C', text: (rowMap.option_c ?? '').trim() },
-          { id: 'D', text: (rowMap.option_d ?? '').trim() },
+          { id: 'A', text: normalizeEscapedNewlines(rowMap.option_a || rowMap.optiona || '').trim() },
+          { id: 'B', text: normalizeEscapedNewlines(rowMap.option_b || rowMap.optionb || '').trim() },
+          { id: 'C', text: normalizeEscapedNewlines(rowMap.option_c || rowMap.optionc || '').trim() },
+          { id: 'D', text: normalizeEscapedNewlines(rowMap.option_d || rowMap.optiond || '').trim() },
         ].filter((o) => o.text.length > 0);
         const correctOptionId = (
           rowMap.correct_option_id ||
           rowMap.correct_option ||
+          rowMap.correctoptionid ||
+          rowMap.correctoption ||
           ''
         )
           .trim()
           .toUpperCase();
-        const explanation = (rowMap.explanation ?? '').trim();
-        const externalCode = (rowMap.external_code ?? '').trim() || undefined;
+        const explanation = normalizeEscapedNewlines(rowMap.explanation ?? '').trim();
+        const externalCode = (rowMap.external_code || rowMap.externalcode || '').trim() || undefined;
         const status = (
           rowMap.status === 'draft' || rowMap.status === 'archived'
             ? rowMap.status
             : 'published'
         ) as QuestionStatus;
+        const tags = parseSemicolonTags(rowMap.tags);
 
-        const errors: string[] = [];
-        if (!topicId || !validTopics.has(topicId)) {
-          errors.push(`Topic "${topicId}" không tồn tại`);
-        }
-        if (
-          difficulty !== 'easy' &&
-          difficulty !== 'medium' &&
-          difficulty !== 'hard'
-        ) {
-          errors.push('Độ khó không hợp lệ');
-        }
-        if (stem.length < 5) {
-          errors.push('Nội dung câu hỏi quá ngắn');
-        }
-        if (options.length < 2) {
-          errors.push('Cần tối thiểu 2 phương án');
-        }
-        if (!options.some((o) => o.id === correctOptionId)) {
-          errors.push('Đáp án đúng không khớp phương án');
-        }
-        if (externalCode) {
-          if (existingExternalCodes.has(externalCode)) {
-            errors.push(`Mã external_code "${externalCode}" đã tồn tại`);
-          } else if (seenExternalCodes.has(externalCode)) {
-            errors.push(`Mã external_code "${externalCode}" bị trùng trong tệp nhập`);
-          }
-        }
-
-        const isValid = errors.length === 0;
-        if (isValid && externalCode) {
-          seenExternalCodes.add(externalCode);
-        }
-        rows.push({
+        pushValidatedRow({
           rowNumber: i,
-          externalCode,
           topicId,
           difficulty,
-          stemPreview: stem.slice(0, 80),
-          isValid,
-          errors,
+          stem,
+          options,
+          correctOptionId,
+          explanation,
+          externalCode,
+          status,
+          tags,
         });
-        if (isValid) {
-          validInputs.push({
-            topicId,
-            difficulty,
-            stem,
-            options,
-            correctOptionId,
-            explanation: explanation || 'Đáp án đúng đã được xác nhận.',
-            status,
-            externalCode,
-          });
-        }
       }
     }
 

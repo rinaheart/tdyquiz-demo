@@ -15,6 +15,7 @@ import {
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAppServices } from '../app/providers';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
+import { MarkdownContent } from '../components/common/MarkdownContent';
 import { ErrorState, LoadingState } from '../components/common/StateViews';
 import { AppShell } from '../components/layout/AppShell';
 import type { ActiveAttemptPayload } from '../types/domain';
@@ -469,7 +470,7 @@ export function AttemptPage() {
             {/* Active Question Card */}
             <section
               aria-labelledby="active-question-stem"
-              className="rounded-xl border border-[#DFE6E3] bg-white p-5 sm:p-6 lg:col-span-8"
+              className="min-w-0 rounded-xl border border-[#DFE6E3] bg-white p-5 sm:p-6 lg:col-span-8"
               data-testid="question-card"
               data-question-id={currentQuestion.id}
             >
@@ -501,12 +502,12 @@ export function AttemptPage() {
                 </button>
               </div>
 
-              <h2
+              <div
                 id="active-question-stem"
-                className="mt-5 text-base font-semibold leading-relaxed text-[#172422] sm:text-lg"
+                className="mt-5 text-base font-medium leading-relaxed text-[#172422] sm:text-lg"
               >
-                {currentQuestion.stem}
-              </h2>
+                <MarkdownContent content={currentQuestion.stem} />
+              </div>
 
               <div
                 className="mt-5 space-y-2.5"

@@ -275,13 +275,14 @@ export function TopicPage() {
                         id="cfg-total"
                         type="number"
                         min={1}
-                        max={30}
+                        max={Math.max(30, topic.questionCounts.total)}
                         value={questionCount}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const maxCount = Math.max(30, topic.questionCounts.total);
                           setQuestionCount(
-                            Math.max(1, Math.min(30, Number(e.target.value) || 1))
-                          )
-                        }
+                            Math.max(1, Math.min(maxCount, Number(e.target.value) || 1))
+                          );
+                        }}
                         className="mt-1 min-h-[40px] w-full rounded-lg border border-[#DFE6E3] bg-white px-3 font-mono text-sm tabular-nums text-[#172422]"
                       />
                     </div>

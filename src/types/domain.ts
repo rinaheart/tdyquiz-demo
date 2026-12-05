@@ -153,6 +153,8 @@ export interface Question {
   options: QuestionOption[];
   correctOptionId: string;
   explanation: string;
+  externalCode?: string;
+  tags?: string[];
 }
 
 /**
@@ -391,12 +393,14 @@ export interface QuestionInput {
   explanation: string;
   status?: QuestionStatus;
   externalCode?: string;
+  tags?: string[];
 }
 
 export interface ManagedQuestion extends Question {
   status: QuestionStatus;
   version: number;
   externalCode?: string;
+  tags?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -407,6 +411,7 @@ export interface QuestionImportPreviewRow {
   topicId?: string;
   difficulty?: string;
   stemPreview: string;
+  tags?: string[];
   isValid: boolean;
   errors: string[];
 }

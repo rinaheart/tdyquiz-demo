@@ -35,41 +35,11 @@ import type {
   QuestionListFilter,
 } from '../interfaces/dataService';
 import { ApiClient, ApiClientError } from './apiClient';
+import { splitCsvLogicalLines } from '../../utils/csvParser';
+
+export { splitCsvLogicalLines };
 
 export const CLIENT_MAX_IMPORT_ROWS_PER_CHUNK = 40;
-
-export function splitCsvLogicalLines(rawContent: string): string[] {
-  const cleaned = rawContent.replace(/^\uFEFF/, '');
-  const records: string[] = [];
-  let current = '';
-  let inQuotes = false;
-  for (let i = 0; i < cleaned.length; i += 1) {
-    const ch = cleaned[i];
-    if (ch === '"') {
-      if (inQuotes && cleaned[i + 1] === '"') {
-        current += '""';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-        current += ch;
-      }
-    } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
-      if (ch === '\r' && cleaned[i + 1] === '\n') {
-        i += 1;
-      }
-      if (current.trim().length > 0) {
-        records.push(current);
-      }
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim().length > 0) {
-    records.push(current);
-  }
-  return records;
-}
 
 export function splitImportContentIntoChunks(
   format: 'csv' | 'json',
