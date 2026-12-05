@@ -1,0 +1,317 @@
+import type {
+  Difficulty,
+  QuestionOption,
+  QuestionStatus,
+} from '../../src/types/domain';
+import { ApiHttpError } from '../api/httpError';
+import { parseCsvMatrix } from '../utils/csvParser';
+
+export interface TopicLookupInfo {
+  id: string;
+  title?: string;
+}
+
+export interface NormalizedImportQuestion {
+  topicId: string;
+  difficulty: Difficulty;
+  stem: string;
+  options: QuestionOption[];
+  correctOptionId: string;
+  explanation: string;
+  status: QuestionStatus;
+  externalCode?: string;
+}
+
+export interface QuestionImportRowPreview {
+  rowNumber: number;
+  externalCode?: string;
+  topicId?: string;
+  difficulty?: string;
+  stemPreview: string;
+  isValid: boolean;
+  errors: string[];
+  normalized?: NormalizedImportQuestion;
+}
+
+export interface QuestionImportValidationResult {
+  format: 'csv' | 'json';
+  totalRows: number;
+  validCount: number;
+  invalidCount: number;
+  rows: QuestionImportRowPreview[];
+}
+
+function normalizeStatus(raw: unknown): QuestionStatus {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'draft' || val === 'archived' || val === 'published') {
+    return val;
+  }
+  return 'published';
+}
+
+function normalizeDifficulty(raw: unknown): Difficulty | null {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'easy' || val === 'medium' || val === 'hard') {
+    return val;
+  }
+  return null;
+}
+
+function validateImportRecord(params: {
+  rowNumber: number;
+  topicId: string;
+  rawDifficulty: string;
+  stem: string;
+  options: QuestionOption[];
+  correctOptionId: string;
+  explanation: string;
+  status: QuestionStatus;
+  externalCode?: string;
+  topicsById: Map<string, TopicLookupInfo>;
+  existingExternalCodes: Set<string>;
+  seenExternalCodesInBatch: Set<string>;
+}): QuestionImportRowPreview {
+  const errors: string[] = [];
+
+  if (!params.topicId) {
+    errors.push('Thiếu topic_id.');
+  } else if (!params.topicsById.has(params.topicId)) {
+    errors.push(`Không tìm thấy chủ đề "${params.topicId}".`);
+  }
+
+  const difficulty = normalizeDifficulty(params.rawDifficulty);
+  if (!difficulty) {
+    errors.push('Độ khó phải là easy, medium hoặc hard.');
+  }
+
+  if (!params.stem || params.stem.length < 3) {
+    errors.push('Nội dung câu hỏi (stem) quá ngắn hoặc bị trống.');
+  }
+
+  if (params.options.length !== 4) {
+    errors.push('Mỗi câu hỏi phải có đúng 4 phương án A, B, C, D.');
+  } else if (params.options.some((opt) => !opt.text)) {
+    errors.push('Tất cả 4 phương án A, B, C, D phải có nội dung.');
+  }
+
+  const normalizedCorrect = params.correctOptionId.trim().toUpperCase();
+  const validOptionIds = new Set(params.options.map((opt) => opt.id.toUpperCase()));
+  if (!normalizedCorrect || !validOptionIds.has(normalizedCorrect)) {
+    errors.push('correct_option_id phải khớp với một phương án (A, B, C hoặc D).');
+  }
+
+  if (!params.explanation) {
+    errors.push('Giải thích đáp án (explanation) không được để trống.');
+  }
+
+  if (params.externalCode) {
+    if (params.existingExternalCodes.has(params.externalCode)) {
+      errors.push(`Mã external_code "${params.externalCode}" đã tồn tại trong ngân hàng câu hỏi.`);
+    } else if (params.seenExternalCodesInBatch.has(params.externalCode)) {
+      errors.push(`Mã external_code "${params.externalCode}" bị trùng trong tệp nhập.`);
+    }
+  }
+
+  const isValid = errors.length === 0;
+  if (isValid && params.externalCode) {
+    params.seenExternalCodesInBatch.add(params.externalCode);
+  }
+
+  return {
+    rowNumber: params.rowNumber,
+    ...(params.externalCode ? { externalCode: params.externalCode } : {}),
+    ...(params.topicId ? { topicId: params.topicId } : {}),
+    ...(params.rawDifficulty ? { difficulty: params.rawDifficulty } : {}),
+    stemPreview: params.stem.slice(0, 100),
+    isValid,
+    errors,
+    ...(isValid && difficulty
+      ? {
+          normalized: {
+            topicId: params.topicId,
+            difficulty,
+            stem: params.stem,
+            options: params.options.map((opt) => ({
+              id: opt.id.toUpperCase(),
+              text: opt.text,
+            })),
+            correctOptionId: normalizedCorrect,
+            explanation: params.explanation,
+            status: params.status,
+            ...(params.externalCode ? { externalCode: params.externalCode } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export function validateAndBuildQuestionImportPreview(params: {
+  format: 'csv' | 'json';
+  content: string;
+  defaultTopicId?: string;
+  topicsById: Map<string, TopicLookupInfo>;
+  existingExternalCodes: Set<string>;
+}): QuestionImportValidationResult {
+  const trimmedContent = (params.content ?? '').trim();
+  if (!trimmedContent) {
+    throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Nội dung tệp nhập câu hỏi đang bị trống.');
+  }
+
+  const seenExternalCodesInBatch = new Set<string>();
+  const rows: QuestionImportRowPreview[] = [];
+
+  if (params.format === 'csv') {
+    let matrix: string[][];
+    try {
+      matrix = parseCsvMatrix(trimmedContent);
+    } catch (err) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        err instanceof Error ? err.message : 'Định dạng CSV không hợp lệ.',
+      );
+    }
+
+    if (matrix.length < 2) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Tệp CSV cần ít nhất 1 dòng tiêu đề và 1 dòng dữ liệu câu hỏi.',
+      );
+    }
+
+    const headers = matrix[0].map((h) => h.trim().toLowerCase());
+    for (let i = 1; i < matrix.length; i += 1) {
+      const cells = matrix[i];
+      const record: Record<string, string> = {};
+      headers.forEach((header, idx) => {
+        record[header] = (cells[idx] ?? '').trim();
+      });
+
+      const topicId = (record.topic_id || record.topicid || params.defaultTopicId || '').trim();
+      const rawDifficulty = (record.difficulty || '').trim().toLowerCase();
+      const stem = (record.stem || '').trim();
+      const options: QuestionOption[] = [
+        { id: 'A', text: (record.option_a || record.optiona || '').trim() },
+        { id: 'B', text: (record.option_b || record.optionb || '').trim() },
+        { id: 'C', text: (record.option_c || record.optionc || '').trim() },
+        { id: 'D', text: (record.option_d || record.optiond || '').trim() },
+      ].filter((opt) => opt.text.length > 0);
+      const correctOptionId = (
+        record.correct_option_id ||
+        record.correct_option ||
+        record.correctoptionid ||
+        ''
+      )
+        .trim()
+        .toUpperCase();
+      const explanation = (record.explanation || '').trim();
+      const status = normalizeStatus(record.status);
+      const externalCode = (record.external_code || record.externalcode || '').trim() || undefined;
+
+      rows.push(
+        validateImportRecord({
+          rowNumber: i,
+          topicId,
+          rawDifficulty,
+          stem,
+          options,
+          correctOptionId,
+          explanation,
+          status,
+          externalCode,
+          topicsById: params.topicsById,
+          existingExternalCodes: params.existingExternalCodes,
+          seenExternalCodesInBatch,
+        }),
+      );
+    }
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmedContent);
+    } catch {
+      throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Nội dung JSON không đúng cú pháp.');
+    }
+
+    const items = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as { questions?: unknown[] }).questions)
+        ? (parsed as { questions: unknown[] }).questions
+        : null;
+
+    if (!items || items.length === 0) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Dữ liệu JSON phải là một mảng câu hỏi hoặc đối tượng { "questions": [...] } khác rỗng.',
+      );
+    }
+
+    items.forEach((raw, idx) => {
+      const rec = (raw ?? {}) as Record<string, unknown>;
+      const topicId = String(rec.topicId ?? rec.topic_id ?? params.defaultTopicId ?? '').trim();
+      const rawDifficulty = String(rec.difficulty ?? '').trim().toLowerCase();
+      const stem = String(rec.stem ?? '').trim();
+
+      let options: QuestionOption[] = [];
+      if (Array.isArray(rec.options)) {
+        options = rec.options
+          .map((opt, optIdx) => {
+            const obj = (opt ?? {}) as Record<string, unknown>;
+            const fallbackId = ['A', 'B', 'C', 'D'][optIdx] ?? `O${optIdx + 1}`;
+            return {
+              id: String(obj.id ?? fallbackId).trim().toUpperCase(),
+              text: String(obj.text ?? '').trim(),
+            };
+          })
+          .filter((opt) => opt.id.length > 0);
+      } else {
+        options = [
+          { id: 'A', text: String(rec.option_a ?? rec.optionA ?? '').trim() },
+          { id: 'B', text: String(rec.option_b ?? rec.optionB ?? '').trim() },
+          { id: 'C', text: String(rec.option_c ?? rec.optionC ?? '').trim() },
+          { id: 'D', text: String(rec.option_d ?? rec.optionD ?? '').trim() },
+        ].filter((opt) => opt.text.length > 0);
+      }
+
+      const correctOptionId = String(
+        rec.correctOptionId ?? rec.correct_option_id ?? rec.correct_option ?? '',
+      )
+        .trim()
+        .toUpperCase();
+      const explanation = String(rec.explanation ?? '').trim();
+      const status = normalizeStatus(rec.status);
+      const rawCode = rec.externalCode ?? rec.external_code;
+      const externalCode = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() || undefined : undefined;
+
+      rows.push(
+        validateImportRecord({
+          rowNumber: idx + 1,
+          topicId,
+          rawDifficulty,
+          stem,
+          options,
+          correctOptionId,
+          explanation,
+          status,
+          externalCode,
+          topicsById: params.topicsById,
+          existingExternalCodes: params.existingExternalCodes,
+          seenExternalCodesInBatch,
+        }),
+      );
+    });
+  }
+
+  const validCount = rows.filter((r) => r.isValid).length;
+  return {
+    format: params.format,
+    totalRows: rows.length,
+    validCount,
+    invalidCount: rows.length - validCount,
+    rows,
+  };
+}

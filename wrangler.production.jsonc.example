@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "tdyquiz-production",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2025-12-01",
+  "routes": [
+    {
+      "pattern": "quiz.tdy.io.vn/*",
+      "zone_name": "tdy.io.vn"
+    }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/api"]
+  },
+  "vars": {
+    "FIREBASE_PROJECT_ID": "<REPLACE_WITH_YOUR_FIREBASE_PROJECT_ID>",
+    "INITIAL_OWNER_EMAIL": "<REPLACE_WITH_YOUR_OWNER_EMAIL>"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tdyquiz-prod",
+      "database_id": "<REPLACE_WITH_YOUR_REMOTE_D1_DATABASE_ID>",
+      "migrations_dir": "./migrations"
+    }
+  ]
+}
