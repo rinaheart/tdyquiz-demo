@@ -125,4 +125,7 @@ Trước khi chạy `wrangler deploy`, người vận hành phải kiểm tra đ
    - Đăng nhập bằng tài khoản Google trùng với `INITIAL_OWNER_EMAIL` (Worker Secret).
    - Hệ thống hiển thị màn hình xác nhận **"Khởi tạo tài khoản Owner hệ thống"**.
    - Nhấn **"Xác nhận khởi tạo quyền Owner"** để hoàn tất bootstrap một lần duy nhất.
-   - Truy cập `/teacher/setup` để tạo Lớp học phần, phân quyền Giảng viên, tạo Khóa học/Chương/Bài/Chủ đề và truy cập `/teacher/questions` để nhập ngân hàng câu hỏi từ CSV/JSON (client tự chia nhỏ tối đa 40 câu/request, hỗ trợ tới ~500 câu).
+   - Truy cập `/teacher/setup` để tạo Lớp học phần, phân quyền Giảng viên, tạo Khóa học/Chương/Bài/Chủ đề và truy cập `/teacher/questions` để nhập ngân hàng câu hỏi từ CSV/JSON (client tự chia nhỏ tối đa 40 câu/request, hỗ trợ tới ~500 câu, có SQL lease fencing và tổng hợp trạng thái job nguyên tử).
+4. **Kiểm thử tải Staging trước khi mở rộng người dùng (tách biệt hoàn toàn với Production):**
+   - Trước khi đưa vào vận hành quy mô lớp học thật, chạy `bun run load:test:staging` (mức `50 / 100 / 150` CCU) lên một môi trường **Staging riêng biệt** trong `LOAD_TEST_STAGING_ALLOWLIST` (tuyệt đối không trỏ tới `quiz.tdy.io.vn` hay bất kỳ subdomain `*.tdy.io.vn` nào).
+   - Chuẩn bị đủ `CCU` tài khoản sinh viên test **độc lập nhau về `user.id`** (tất cả đều `active` và có quyền truy cập vào chủ đề mục tiêu trên staging); runner sẽ từ chối chạy ngay ở pha preflight trước khi tạo bất kỳ bài làm nào nếu phát hiện tài khoản trùng `user.id`, tài khoản `pending`/`blocked` hoặc thiếu quyền truy cập chủ đề. *(Lưu ý: các mức `50 / 100 / 150` CCU hiện mới được chứng minh qua mock workload tests ngoại tuyến; kiểm thử tải staging từ xa vẫn cần người vận hành chạy thủ công sau khi cấp phát staging).*

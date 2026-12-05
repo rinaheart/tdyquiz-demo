@@ -45,9 +45,13 @@ Cloudflare D1 tự động lưu lịch sử điểm khôi phục (Point-in-Time 
    bun run load:test:local
    ```
 3. **Kiểm thử tải trên môi trường Staging thực tế (`bun run load:test:staging` — KHÔNG chạy trong CI, KHÔNG bao giờ chạy lên Production):**
-   - Hỗ trợ các mức tải: `LOAD_TEST_CCU=50`, `100`, hoặc `150`.
-   - Điều kiện bắt buộc: `LOAD_TEST_TARGET=staging`, `LOAD_TEST_BASE_URL` phải là HTTPS thuộc danh sách `LOAD_TEST_STAGING_ALLOWLIST` (từ chối tuyệt đối `quiz.tdy.io.vn`, `tdy.io.vn` và mọi subdomain `*.tdy.io.vn`), không cho phép redirect sang hostname khác, không tự bootstrap Owner hay tạo dữ liệu quản trị, và `LOAD_TEST_TOKENS_JSON` phải chứa đủ ít nhất `CCU` token tài khoản test riêng biệt đã được cấp quyền vào lớp & chủ đề test trên staging (không bao giờ in token ra log).
-   - Trước khi phát tải, runner tự kiểm tra preflight: `GET /api/health` (`200`), `GET /api/ready` (`200`, `ready=true`), xác thực tài khoản test (`POST /api/auth/initialize`), và xác nhận chủ đề test có đủ câu hỏi đã xuất bản (`GET /api/topics`).
+   - Hỗ trợ các mức tải: `LOAD_TEST_CCU=50`, `100`, hoặc `150`. *(Trạng thái hiện tại: cả 3 mức `50 / 100 / 150` CCU đã được kiểm chứng đầy đủ bằng mock workload tests ngoại tuyến trong `tests/unit/loadTestStaging.test.ts`; kiểm thử tải từ xa trên staging thực tế vẫn ở trạng thái **chưa thực thi**, chờ người vận hành chuẩn bị môi trường staging).*
+   - Điều kiện bắt buộc: `LOAD_TEST_TARGET=staging`, `LOAD_TEST_BASE_URL` phải là HTTPS thuộc danh sách `LOAD_TEST_STAGING_ALLOWLIST` (từ chối tuyệt đối `quiz.tdy.io.vn`, `tdy.io.vn` và mọi subdomain `*.tdy.io.vn`), không cho phép redirect sang hostname khác, không tự bootstrap Owner hay tạo dữ liệu quản trị, và `LOAD_TEST_TOKENS_JSON` phải chứa đủ ít nhất `CCU` token của các **tài khoản test thực sự khác nhau** đã được cấp quyền vào lớp & chủ đề test trên staging.
+   - **Preflight bắt buộc trước khi tạo bất kỳ bài làm nào (`/api/attempts/start`):**
+     1. `GET /api/health` (`200`, `ok = true`) và `GET /api/ready` (`200`, `ready = true`).
+     2. Gọi `POST /api/auth/initialize` cho **toàn bộ `CCU` token** (không chỉ token đầu tiên), xác nhận mọi tài khoản đều `status = 'active'`, phản hồi có `user.id` hợp lệ và **tất cả `CCU` token ánh xạ tới đúng `CCU` `user.id` khác nhau** (từ chối ngay `DUPLICATE_STAGING_USER_ID` nếu nhiều token thuộc cùng một tài khoản).
+     3. Gọi `GET /api/topics` cho **toàn bộ `CCU` tài khoản**, xác nhận mọi tài khoản đều truy cập được chủ đề mục tiêu có đủ câu hỏi đã xuất bản (từ chối `STAGING_TOPIC_ACCESS_DENIED` trước workload nếu bất kỳ tài khoản nào thiếu quyền).
+   - **Bảo mật redaction token toàn diện:** Mọi nhánh lỗi HTTP, preflight, redirect (`Location`), timeout, lỗi mạng, báo cáo JSON và thông báo CLI `stderr` đều được sanitize tự động (`sanitizeErrorMessage` / `formatStagingCliError`), không bao giờ làm rò rỉ token hay chuỗi JWT phản chiếu từ server.
    ```bash
    LOAD_TEST_TARGET=staging \
    LOAD_TEST_CCU=50 \
@@ -86,8 +90,9 @@ Cloudflare D1 tự động lưu lịch sử điểm khôi phục (Point-in-Time 
 2. Giảng viên chỉ được phép xem/thêm/sửa/nhập câu hỏi cho các chủ đề nằm trong khóa học gắn với lớp do chính mình quản lý (Option B Scoped Question Bank; Owner có toàn quyền).
 3. Tại trang `/teacher/questions`, nhấn **"Nhập từ CSV / JSON"** → chọn **"1. Xem trước & Kiểm tra hợp lệ"**.
 4. Khi nhấn **"2. Nhập câu hỏi hợp lệ"**, client tự động chia nhỏ dữ liệu (tối đa tới ~500 câu) thành các chunk `<= 40` câu/request gắn `idempotencyKey` và ghi nhận tiến độ vào `question_import_jobs` + `question_import_job_chunks` (migration `0004`, kiểm chứng SHA-256 `payload_sha256` trên từng `(idempotencyKey, chunkIndex)`):
-   - Retry cùng nội dung sẽ deduplicate an toàn không tạo câu hỏi trùng và phục hồi sạch các dòng còn thiếu nếu chunk bị lỗi giữa chừng (`partial`).
-   - Gửi lại cùng `(idempotencyKey, chunkIndex)` nhưng với **nội dung khác** bị từ chối bằng `409 CONFLICT` (`CHUNK_PAYLOAD_MISMATCH`) và client dừng ngay (không retry tự động).
+   - **Lease fencing ở cấp SQL (`DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS = 30_000` ms):** Mỗi sub-batch 8 câu rào chặn trực tiếp câu `INSERT INTO questions`, `INSERT INTO question_options` và `UPDATE question_import_job_chunks` bằng `claim_token` + `status = 'in_progress'` + `payload_sha256` + `claim_expires_at > now`, đồng thời gia hạn lease sau mỗi sub-batch. Nếu worker bị gián đoạn quá 30 giây và worker khôi phục chiếm lại lease (`reclaim`), worker cũ khi tỉnh dậy sẽ ghi `0` bản ghi và nhận `409 CONFLICT` (`CHUNK_CLAIM_SUPERSEDED`, `recoverable: true`) mà không làm hỏng ledger hay ghi trùng câu hỏi (kể cả khi không có `external_code`).
+   - **Tổng hợp trạng thái job nguyên tử:** `question_import_jobs` được cập nhật bằng một câu lệnh SQL `UPDATE ... RETURNING` tổng hợp trực tiếp từ `question_import_job_chunks`, đảm bảo nhiều chunk hoàn tất đồng thời không thể ghi đè nhau bằng snapshot cũ và job chỉ chuyển `completed` khi toàn bộ chunk đã `committed`.
+   - Retry cùng nội dung sẽ deduplicate an toàn hoặc phục hồi tiếp các dòng còn thiếu nhờ `committed_row_indices_json`; gửi lại cùng `(idempotencyKey, chunkIndex)` với **nội dung khác** bị từ chối bằng `409 CONFLICT` (`CHUNK_PAYLOAD_MISMATCH`) và client dừng ngay (không retry tự động).
 5. Nhờ cơ chế đóng băng `question_snapshot_json` trên bảng `attempt_items`, việc giảng viên chỉnh sửa câu hỏi hoặc đáp án đúng trong ngân hàng câu hỏi **không bao giờ làm sai lệch** các bài làm đang diễn ra (`in_progress`) hoặc kết quả đã nộp (`attempt_results`).
 
 ---

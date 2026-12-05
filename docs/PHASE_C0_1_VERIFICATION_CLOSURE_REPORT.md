@@ -2,11 +2,12 @@
 
 - **Project:** TdyQuiz (`rinaheart/tdyquiz-demo`, branch `main`, target domain `https://quiz.tdy.io.vn`)
 - **Report Date:** `2026-12-05`
-- **Phase C.0 Baseline Commit:** `3b8de06028c99d73363b5a81c1d5e556514c3b9c`
-- **Phase C.0 GitHub Actions Verification:** Run #15 (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47488947146`) — **`ubuntu-latest` PASS** & **`windows-latest` PASS**
+- **Phase C.0 Baseline Commit:** `3b8de06028c99d73363b5a81c1d5e556514c3b9c` (GitHub Actions Run #15 `https://github.com/rinaheart/tdyquiz-demo/actions/runs/47488947146` — `ubuntu-latest` PASS & `windows-latest` PASS)
+- **Phase C.0.1 Pushed Commit:** `bbe70cf1a8123359c41bba166a1a9d99a751d4e1`
+- **Phase C.0.1 GitHub Actions Verification:** Run #16 (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47497511081`) — **`ubuntu-latest` PASS** & **`windows-latest` PASS**
 - **Architecture Decision (`ADR-001`):** Strictly unchanged — remains **`Proposed`**
 - **Schema Integrity:** `0001_auth_core.sql`, `0002_business_schema.sql`, and `0003_phase_c0_hardening.sql` strictly untouched; forward-only `0004_question_import_chunk_idempotency.sql` added (**22 tables + 7 triggers**)
-- **Phase C.0.1 Final Status:** **`VERIFIED_LOCAL_ONLY`** *(Phase C.0 baseline `3b8de060` passed CI Run #15; new Phase C.0.1 diff is verified locally and awaits user commit/push for CI, plus user-executed remote staging/production provisioning)*
+- **Phase C.0.1 Final Status:** **`VERIFIED_LOCAL_AND_CI`** *(Commit `bbe70cf1a8123359c41bba166a1a9d99a751d4e1` passed both Ubuntu and Windows CI in Run #16; follow-up concurrency & staging-identity hardening is tracked in `docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md`, which is currently unpushed `VERIFIED_LOCAL_ONLY`. Remote staging & production remain unexecuted/undeployed.)*
 
 ---
 
@@ -159,9 +160,12 @@ All local verification commands were executed on the final workspace state. No r
 
 ---
 
-## 7. Remaining User Actions Before Production Cutover
+## 7. Post-C.0.1 Verification Update & Remaining User Actions
 
-1. Review, commit, and push the Phase C.0.1 diff on `main` to verify GitHub Actions CI (`ubuntu-latest` + `windows-latest`) on the updated 4-migration / 89-test codebase.
-2. Provision Firebase Auth (`quiz.tdy.io.vn` authorized domain) and Cloudflare D1 + Worker Secrets (`INITIAL_OWNER_EMAIL`) per `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`.
-3. Verify Cloudflare DNS zone `tdy.io.vn` ownership and absence of conflicting `CNAME` records on `quiz.tdy.io.vn`, run `bun run d1:migrate:remote` (`0001`–`0004`), and deploy via `bunx wrangler deploy --config wrangler.production.jsonc`.
-4. Run `bun run load:test:staging` against an allowlisted staging deployment with pre-provisioned staging test accounts (`50 / 100 / 150` CCU) to record real remote staging latency and D1 telemetry.
+- **Completed since initial C.0.1 report:** Commit `bbe70cf1a8123359c41bba166a1a9d99a751d4e1` was pushed to `main` and **PASSED** GitHub Actions Run #16 (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47497511081`) on both `ubuntu-latest` and `windows-latest`.
+- **Follow-up Phase C.0.2:** SQL-level Question Import lease fencing, atomic SQL job summary recomputation, full preflight real user ID uniqueness & topic-access validation, exhaustive token redaction, and `50 / 100 / 150` CCU mock workload coverage are documented in `docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md` (currently unpushed, `VERIFIED_LOCAL_ONLY`).
+- **Remaining User Actions Before Production Cutover:**
+  1. Review, commit, and push the Phase C.0.2 diff on `main` to verify GitHub Actions CI (`ubuntu-latest` + `windows-latest`).
+  2. Provision Firebase Auth (`quiz.tdy.io.vn` authorized domain) and Cloudflare D1 + Worker Secrets (`INITIAL_OWNER_EMAIL`) per `docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`.
+  3. Verify Cloudflare DNS zone `tdy.io.vn` ownership and absence of conflicting `CNAME` records on `quiz.tdy.io.vn`, run `bun run d1:migrate:remote` (`0001`–`0004`), and deploy via `bunx wrangler deploy --config wrangler.production.jsonc`.
+  4. Run `bun run load:test:staging` against an allowlisted staging deployment with `50 / 100 / 150` distinct pre-provisioned staging student accounts to record real remote staging latency and D1 telemetry.

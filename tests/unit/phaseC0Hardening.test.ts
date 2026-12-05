@@ -14,6 +14,8 @@ import {
   type VerifiedPrincipal,
 } from '../../worker/middleware/authMiddleware';
 import {
+  commitQuestionsImport,
+  DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS,
   DEFAULT_SUBMISSION_LEASE_TTL_MS,
   saveAttemptResponseMonotonic,
   submitPracticeAttemptWithOptions,
@@ -1976,6 +1978,715 @@ test('L8: Question Import chunk SHA-256 verification, payload mismatch 409, conc
     assert.equal(mc1RecoverRes.json.status, 'completed');
     assert.equal(mc1RecoverRes.json.chunksCommitted, 3);
     assert.equal(mc1RecoverRes.json.importedCount, 14);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// ============================================================================
+// L9. PHASE C.0.2 (TEST A) — STALE IMPORT WORKER LEASE FENCING
+// ============================================================================
+test('L9: Stale import worker cannot insert questions/options, update ledger, finalize chunk, or overwrite summary after lease expiry & takeover (with and without external_code)', async () => {
+  const harness = await createHardeningHarness();
+  try {
+    const { topicAId } = await seedOwnerAndClasses(harness);
+
+    const teacherPrincipal: VerifiedPrincipal = await authenticatePrincipal(
+      new Request('https://quiz.tdy.io.vn/api/teacher/questions/import/commit', {
+        headers: { authorization: 'Bearer tok-teacher-a' },
+      }),
+      harness.db,
+      harness.verifier,
+    );
+
+    const header =
+      'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status';
+    const makeRow = (prefix: string, n: number, withExternalCode: boolean) =>
+      `${withExternalCode ? `${prefix}-${n}` : ''},${topicAId},easy,"Stem ${prefix} #${n}?",A,B,C,D,A,"Exp ${prefix} ${n}",published`;
+
+    // ------------------------------------------------------------------------
+    // Scenario A1: NO external_code, deterministic takeover while Worker B is active
+    //   1. Worker A claims chunk, writes sub-batch 1 (rows 1..8), pauses.
+    //   2. Lease expires (+DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS = 30_000ms).
+    //   3. Worker B reclaims chunk (new claim_token) and pauses before sub-batch 2.
+    //   4. Worker A resumes (even with stale un-expired local clock!) -> SQL fence blocks
+    //      ALL question INSERTs, option INSERTs, ledger UPDATEs, and finalize!
+    //   5. Worker B resumes and finishes rows 9..12 cleanly -> exactly 12 questions,
+    //      48 options, 1 audit log, accurate job summary, 0 duplicates.
+    //   6. Retry with different payload STILL returns 409 CHUNK_PAYLOAD_MISMATCH.
+    // ------------------------------------------------------------------------
+    const t0 = 1_765_000_000_000;
+    const keyNoCode = `idem-fence-nocode-${crypto.randomUUID()}`;
+    const csvNoCode = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('FENCE-NC', idx + 1, false)),
+    ].join('\n');
+
+    let workerAClaimToken = '';
+    let workerAJobId = '';
+    let workerAPausedResolve!: () => void;
+    const workerAPaused = new Promise<void>((resolve) => {
+      workerAPausedResolve = resolve;
+    });
+    let releaseWorkerA!: () => void;
+    const workerAGate = new Promise<void>((resolve) => {
+      releaseWorkerA = resolve;
+    });
+
+    const workerAPromise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvNoCode,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyNoCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+      {
+        // Keep Worker A's local clock intentionally inside the original 30s TTL even after wake-up
+        // to prove SQL claim_token fencing rejects Worker A regardless of local clock skew!
+        nowMs: () => t0 + 5_000,
+        maxWaitPolls: 0,
+        afterSubBatchHook: async (info) => {
+          if (info.batchIndex === 0) {
+            workerAClaimToken = info.claimToken;
+            workerAJobId = info.jobId;
+            workerAPausedResolve();
+            await workerAGate;
+          }
+        },
+      },
+    );
+
+    await workerAPaused;
+    assert.ok(workerAClaimToken);
+    assert.ok(workerAJobId);
+
+    // Verify sub-batch 1 committed exactly 8 questions & 32 options
+    const qAfterBatch1 = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE stem LIKE 'Stem FENCE-NC #%'`)
+      .first<{ cnt: number }>();
+    const optAfterBatch1 = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM question_options qo
+         INNER JOIN questions q ON q.id = qo.question_id
+         WHERE q.stem LIKE 'Stem FENCE-NC #%'`,
+      )
+      .first<{ cnt: number }>();
+    assert.equal(Number(qAfterBatch1?.cnt), 8);
+    assert.equal(Number(optAfterBatch1?.cnt), 32);
+
+    // Worker B reclaims after lease expires (t0 + 5_000 + 30_000 = t0 + 35_000)
+    const tAfterExpiry = t0 + 5_000 + DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS;
+    let workerBClaimToken = '';
+    let workerBReclaimedResolve!: () => void;
+    const workerBReclaimed = new Promise<void>((resolve) => {
+      workerBReclaimedResolve = resolve;
+    });
+    let releaseWorkerB!: () => void;
+    const workerBGate = new Promise<void>((resolve) => {
+      releaseWorkerB = resolve;
+    });
+
+    const workerBPromise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvNoCode,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyNoCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+      {
+        nowMs: () => tAfterExpiry,
+        maxWaitPolls: 0,
+        beforeSubBatchHook: async (info) => {
+          workerBClaimToken = info.claimToken;
+          assert.deepEqual(info.committedRowIndices, [1, 2, 3, 4, 5, 6, 7, 8]);
+          workerBReclaimedResolve();
+          await workerBGate;
+        },
+      },
+    );
+
+    await workerBReclaimed;
+    assert.ok(workerBClaimToken);
+    assert.notEqual(workerBClaimToken, workerAClaimToken);
+
+    // NOW resume stale Worker A while Worker B holds the active claim!
+    releaseWorkerA();
+    await assert.rejects(
+      () => workerAPromise,
+      (err: unknown) => {
+        assert.ok(err instanceof ApiHttpError);
+        assert.equal(err.status, 409);
+        assert.equal(err.code, 'CONFLICT');
+        const details = err.details as Record<string, unknown> | undefined;
+        assert.equal(details?.reason, 'CHUNK_CLAIM_SUPERSEDED');
+        assert.equal(details?.recoverable, true);
+        return true;
+      },
+    );
+
+    // CRITICAL ASSERTIONS RIGHT AFTER STALE WORKER A RAN:
+    //   - 0 new questions written (still 8)
+    //   - 0 new options written (still 32)
+    //   - chunk ledger untouched (still 'in_progress', still owned by Worker B, still [1..8])
+    //   - job summary NOT finalized (still 'in_progress')
+    //   - 0 audit logs written by stale Worker A
+    const qAfterStaleA = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE stem LIKE 'Stem FENCE-NC #%'`)
+      .first<{ cnt: number }>();
+    const optAfterStaleA = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM question_options qo
+         INNER JOIN questions q ON q.id = qo.question_id
+         WHERE q.stem LIKE 'Stem FENCE-NC #%'`,
+      )
+      .first<{ cnt: number }>();
+    const chunkAfterStaleA = await harness.db
+      .prepare(
+        `SELECT status, claim_token, imported_count, committed_row_indices_json
+         FROM question_import_job_chunks
+         WHERE job_id = ?1 AND chunk_index = 0`,
+      )
+      .bind(workerAJobId)
+      .first<{
+        status: string;
+        claim_token: string;
+        imported_count: number;
+        committed_row_indices_json: string;
+      }>();
+    const jobAfterStaleA = await harness.db
+      .prepare(`SELECT status, imported_count, chunks_committed FROM question_import_jobs WHERE id = ?1`)
+      .bind(workerAJobId)
+      .first<{ status: string; imported_count: number; chunks_committed: number }>();
+    const auditsAfterStaleA = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1`,
+      )
+      .bind(workerAJobId)
+      .first<{ cnt: number }>();
+
+    assert.equal(Number(qAfterStaleA?.cnt), 8);
+    assert.equal(Number(optAfterStaleA?.cnt), 32);
+    assert.equal(chunkAfterStaleA?.status, 'in_progress');
+    assert.equal(chunkAfterStaleA?.claim_token, workerBClaimToken);
+    assert.equal(Number(chunkAfterStaleA?.imported_count), 8);
+    assert.equal(chunkAfterStaleA?.committed_row_indices_json, '[1,2,3,4,5,6,7,8]');
+    assert.equal(jobAfterStaleA?.status, 'in_progress');
+    assert.equal(Number(auditsAfterStaleA?.cnt), 0);
+
+    // NOW release Worker B -> completes rows 9..12 cleanly!
+    releaseWorkerB();
+    const workerBResult = await workerBPromise;
+    assert.equal(workerBResult.deduplicated, false);
+    assert.equal(workerBResult.chunkImportedCount, 4);
+    assert.equal(workerBResult.importedCount, 12);
+    assert.equal(workerBResult.skippedInvalidCount, 0);
+    assert.equal(workerBResult.chunksCommitted, 1);
+    assert.equal(workerBResult.status, 'completed');
+
+    // Final DB invariants (0 duplicates even with NULL external_code!)
+    const finalQs = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt, COUNT(DISTINCT stem) AS distinct_stems FROM questions WHERE stem LIKE 'Stem FENCE-NC #%'`)
+      .first<{ cnt: number; distinct_stems: number }>();
+    const finalOpts = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM question_options qo
+         INNER JOIN questions q ON q.id = qo.question_id
+         WHERE q.stem LIKE 'Stem FENCE-NC #%'`,
+      )
+      .first<{ cnt: number }>();
+    const finalAudits = await harness.db
+      .prepare(
+        `SELECT action, COUNT(*) AS cnt
+         FROM audit_logs
+         WHERE json_extract(metadata_json, '$.importJobId') = ?1
+         GROUP BY action`,
+      )
+      .bind(workerAJobId)
+      .all<{ action: string; cnt: number }>();
+
+    assert.equal(Number(finalQs?.cnt), 12);
+    assert.equal(Number(finalQs?.distinct_stems), 12);
+    assert.equal(Number(finalOpts?.cnt), 48);
+    assert.equal(finalAudits.results?.length, 1);
+    assert.equal(finalAudits.results?.[0].action, 'QUESTION_IMPORTED_CSV_JSON');
+    assert.equal(Number(finalAudits.results?.[0].cnt), 1);
+
+    // Retry with DIFFERENT payload on the same chunk still returns 409 CHUNK_PAYLOAD_MISMATCH
+    const diffCsvNoCode = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('FENCE-NC-DIFF', idx + 1, false)),
+    ].join('\n');
+    await assert.rejects(
+      () =>
+        commitQuestionsImport(harness.db, teacherPrincipal, {
+          format: 'csv',
+          content: diffCsvNoCode,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyNoCode,
+          chunkIndex: 0,
+          totalChunks: 1,
+          totalRows: 12,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiHttpError);
+        assert.equal(err.status, 409);
+        const details = err.details as Record<string, unknown> | undefined;
+        assert.equal(details?.reason, 'CHUNK_PAYLOAD_MISMATCH');
+        return true;
+      },
+    );
+
+    // ------------------------------------------------------------------------
+    // Scenario A2: WITH external_code, Worker A wakes up AFTER Worker B completed
+    //   + Direct SQL check that stale claim_token cannot insert options even on a
+    //     question created by Worker B
+    // ------------------------------------------------------------------------
+    const keyWithCode = `idem-fence-code-${crypto.randomUUID()}`;
+    const csvWithCode = [
+      header,
+      ...Array.from({ length: 12 }, (_, idx) => makeRow('FENCE-EC', idx + 1, true)),
+    ].join('\n');
+
+    let w2PausedResolve!: () => void;
+    const w2Paused = new Promise<void>((resolve) => {
+      w2PausedResolve = resolve;
+    });
+    let releaseW2!: () => void;
+    const w2Gate = new Promise<void>((resolve) => {
+      releaseW2 = resolve;
+    });
+    let w2JobId = '';
+    let w2StaleToken = '';
+
+    const w2APromise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvWithCode,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+      {
+        nowMs: () => t0,
+        maxWaitPolls: 0,
+        afterSubBatchHook: async (info) => {
+          if (info.batchIndex === 0) {
+            w2JobId = info.jobId;
+            w2StaleToken = info.claimToken;
+            w2PausedResolve();
+            await w2Gate;
+          }
+        },
+      },
+    );
+
+    await w2Paused;
+
+    // Worker B reclaims after 30s and completes end-to-end
+    const w2BRes = await commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvWithCode,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyWithCode,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 12,
+      },
+      {
+        nowMs: () => t0 + DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS,
+        maxWaitPolls: 0,
+      },
+    );
+    assert.equal(w2BRes.status, 'completed');
+    assert.equal(w2BRes.chunkImportedCount, 4);
+    assert.equal(w2BRes.importedCount, 12);
+    assert.equal(w2BRes.skippedInvalidCount, 0);
+
+    // Release stale Worker A -> must fail closed with 409 CHUNK_CLAIM_SUPERSEDED, 0 extra writes
+    releaseW2();
+    await assert.rejects(
+      () => w2APromise,
+      (err: unknown) => {
+        assert.ok(err instanceof ApiHttpError);
+        assert.equal(err.status, 409);
+        assert.equal((err.details as Record<string, unknown> | undefined)?.reason, 'CHUNK_CLAIM_SUPERSEDED');
+        return true;
+      },
+    );
+
+    // Verify stale claim_token cannot insert a stray option onto a question created by Worker B
+    const workerBQuestion = await harness.db
+      .prepare(`SELECT id FROM questions WHERE external_code = 'FENCE-EC-12' LIMIT 1`)
+      .first<{ id: string }>();
+    assert.ok(workerBQuestion?.id);
+    const staleOptAttempt = await harness.db
+      .prepare(
+        `INSERT INTO question_options (question_id, option_id, option_text, sort_order)
+         SELECT ?1, 'E', 'Stale Option', 5
+         WHERE EXISTS (
+           SELECT 1
+           FROM questions q
+           INNER JOIN question_import_job_chunks c
+             ON c.job_id = ?2
+            AND c.chunk_index = 0
+            AND c.status = 'in_progress'
+            AND c.claim_token = ?3
+           WHERE q.id = ?1
+         )
+         RETURNING question_id`,
+      )
+      .bind(workerBQuestion.id, w2JobId, w2StaleToken)
+      .all<{ question_id: string }>();
+    assert.equal(staleOptAttempt.results?.length ?? 0, 0);
+
+    const ecFinalCount = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE external_code LIKE 'FENCE-EC-%'`)
+      .first<{ cnt: number }>();
+    const ecAudits = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1 AND action = 'QUESTION_IMPORTED_CSV_JSON'`,
+      )
+      .bind(w2JobId)
+      .first<{ cnt: number }>();
+    assert.equal(Number(ecFinalCount?.cnt), 12);
+    assert.equal(Number(ecAudits?.cnt), 1);
+
+    // ------------------------------------------------------------------------
+    // Scenario A3: Worker A pauses right before finalize (all rows committed),
+    //   lease expires, Worker B reclaims & finalizes -> Worker A cannot finalize
+    // ------------------------------------------------------------------------
+    const keyBeforeFin = `idem-fence-fin-${crypto.randomUUID()}`;
+    const csvBeforeFin = [header, makeRow('FENCE-FIN', 1, false), makeRow('FENCE-FIN', 2, false)].join('\n');
+    let finPausedResolve!: () => void;
+    const finPaused = new Promise<void>((resolve) => {
+      finPausedResolve = resolve;
+    });
+    let releaseFinA!: () => void;
+    const finAGate = new Promise<void>((resolve) => {
+      releaseFinA = resolve;
+    });
+
+    const finAPromise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvBeforeFin,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyBeforeFin,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 2,
+      },
+      {
+        nowMs: () => t0,
+        maxWaitPolls: 0,
+        beforeFinalizeChunkHook: async () => {
+          finPausedResolve();
+          await finAGate;
+        },
+      },
+    );
+
+    await finPaused;
+
+    const finBRes = await commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: csvBeforeFin,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyBeforeFin,
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalRows: 2,
+      },
+      {
+        nowMs: () => t0 + DEFAULT_IMPORT_CHUNK_CLAIM_TTL_MS,
+        maxWaitPolls: 0,
+      },
+    );
+    assert.equal(finBRes.status, 'completed');
+    assert.equal(finBRes.chunkImportedCount, 0); // all 2 rows were already durably committed
+    assert.equal(finBRes.importedCount, 2);
+
+    releaseFinA();
+    await assert.rejects(
+      () => finAPromise,
+      (err: unknown) =>
+        err instanceof ApiHttpError &&
+        err.status === 409 &&
+        (err.details as Record<string, unknown> | undefined)?.reason === 'CHUNK_CLAIM_SUPERSEDED',
+    );
+
+    const finQs = await harness.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE stem LIKE 'Stem FENCE-FIN #%'`)
+      .first<{ cnt: number }>();
+    const finAudits = await harness.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs WHERE json_extract(metadata_json, '$.importJobId') = ?1 AND action = 'QUESTION_IMPORTED_CSV_JSON'`,
+      )
+      .bind(finBRes.importJobId)
+      .first<{ cnt: number }>();
+    assert.equal(Number(finQs?.cnt), 2);
+    assert.equal(Number(finAudits?.cnt), 1);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// ============================================================================
+// L10. PHASE C.0.2 (TEST B) — ATOMIC JOB SUMMARY RECOMPUTATION RACE
+// ============================================================================
+test('L10: Atomic SQL job summary recomputation prevents stale snapshot overwrite under deterministic multi-chunk interleaving', async () => {
+  const harness = await createHardeningHarness();
+  try {
+    const { topicAId } = await seedOwnerAndClasses(harness);
+
+    const teacherPrincipal: VerifiedPrincipal = await authenticatePrincipal(
+      new Request('https://quiz.tdy.io.vn/api/teacher/questions/import/commit', {
+        headers: { authorization: 'Bearer tok-teacher-a' },
+      }),
+      harness.db,
+      harness.verifier,
+    );
+
+    const header =
+      'external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status';
+    const makeRow = (prefix: string, n: number) =>
+      `${prefix}-${n},${topicAId},easy,"Stem ${prefix} #${n}?",A,B,C,D,A,"Exp ${prefix} ${n}",published`;
+
+    // ------------------------------------------------------------------------
+    // Race 1: 2-chunk job where Flow A (chunk 0) pauses right before summary UPDATE,
+    //   Flow B (chunk 1) commits & updates summary to 'completed' (4 imported, 2 chunks),
+    //   then Flow A resumes and executes its atomic summary UPDATE.
+    //   Final summary MUST remain 'completed', imported_count=4, chunks_committed=2!
+    // ------------------------------------------------------------------------
+    const keyRace = `idem-summary-race-${crypto.randomUUID()}`;
+    const c0Csv = [header, makeRow('SR0', 1), makeRow('SR0', 2)].join('\n');
+    const c1Csv = [header, makeRow('SR1', 1), makeRow('SR1', 2)].join('\n');
+
+    let flowAPausedResolve!: () => void;
+    const flowAPaused = new Promise<void>((resolve) => {
+      flowAPausedResolve = resolve;
+    });
+    let releaseFlowA!: () => void;
+    const flowAGate = new Promise<void>((resolve) => {
+      releaseFlowA = resolve;
+    });
+
+    let raceJobId = '';
+    const flowAPromise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: c0Csv,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyRace,
+        chunkIndex: 0,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+      {
+        nowMs: () => 1_765_100_000_000,
+        beforeSummaryUpdateHook: async (info) => {
+          raceJobId = info.jobId;
+          // At this exact moment, only chunk 0 is committed in question_import_job_chunks
+          const midCount = await harness.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM question_import_job_chunks WHERE job_id = ?1 AND status = 'committed'`,
+            )
+            .bind(info.jobId)
+            .first<{ cnt: number }>();
+          assert.equal(Number(midCount?.cnt), 1);
+          flowAPausedResolve();
+          await flowAGate;
+        },
+      },
+    );
+
+    await flowAPaused;
+    assert.ok(raceJobId);
+
+    // While Flow A is paused before summary UPDATE, Flow B finishes chunk 1 & updates summary!
+    const flowBResult = await commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: c1Csv,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyRace,
+        chunkIndex: 1,
+        totalChunks: 2,
+        totalRows: 4,
+      },
+      {
+        nowMs: () => 1_765_100_001_000,
+      },
+    );
+    assert.equal(flowBResult.status, 'completed');
+    assert.equal(flowBResult.importedCount, 4);
+    assert.equal(flowBResult.chunksCommitted, 2);
+
+    // NOW release Flow A -> Flow A's atomic SQL UPDATE runs AFTER Flow B!
+    releaseFlowA();
+    const flowAResult = await flowAPromise;
+
+    // Neither Flow A nor the persisted DB row may revert to stale snapshot (1 chunk / in_progress)!
+    assert.equal(flowAResult.status, 'completed');
+    assert.equal(flowAResult.importedCount, 4);
+    assert.equal(flowAResult.chunksCommitted, 2);
+
+    const persistedJob = await harness.db
+      .prepare(
+        `SELECT status, imported_count, skipped_invalid_count, chunks_committed, committed_chunk_keys_json, last_chunk_index, errors_json
+         FROM question_import_jobs
+         WHERE id = ?1`,
+      )
+      .bind(raceJobId)
+      .first<{
+        status: string;
+        imported_count: number;
+        skipped_invalid_count: number;
+        chunks_committed: number;
+        committed_chunk_keys_json: string;
+        last_chunk_index: number;
+        errors_json: string;
+      }>();
+
+    assert.equal(persistedJob?.status, 'completed');
+    assert.equal(Number(persistedJob?.imported_count), 4);
+    assert.equal(Number(persistedJob?.skipped_invalid_count), 0);
+    assert.equal(Number(persistedJob?.chunks_committed), 2);
+    assert.equal(persistedJob?.committed_chunk_keys_json, '["0","1"]');
+    assert.equal(Number(persistedJob?.last_chunk_index), 1);
+    assert.equal(persistedJob?.errors_json, '[]');
+
+    // ------------------------------------------------------------------------
+    // Race 2: 3-chunk job where chunk 1 is 'partial' and chunks 0 & 2 interleave
+    //   -> job MUST NEVER become 'completed' while any chunk is partial/in_progress/failed!
+    // ------------------------------------------------------------------------
+    const keyRacePartial = `idem-summary-partial-${crypto.randomUUID()}`;
+    const p0Csv = [header, makeRow('SP0', 1), makeRow('SP0', 2)].join('\n');
+    const p1Csv = [
+      header,
+      ...Array.from({ length: 10 }, (_, idx) => makeRow('SP1', idx + 1)),
+    ].join('\n');
+    const p2Csv = [header, makeRow('SP2', 1), makeRow('SP2', 2)].join('\n');
+
+    await harness.db
+      .prepare(
+        `CREATE TRIGGER trg_abort_sp1_9
+         BEFORE INSERT ON questions
+         WHEN NEW.external_code = 'SP1-9'
+         BEGIN
+           SELECT RAISE(ABORT, 'SIMULATED_SUMMARY_RACE_PARTIAL');
+         END;`,
+      )
+      .run();
+
+    // Chunk 1 fails partially after committing 8 of 10 rows
+    await assert.rejects(
+      () =>
+        commitQuestionsImport(harness.db, teacherPrincipal, {
+          format: 'csv',
+          content: p1Csv,
+          defaultTopicId: topicAId,
+          idempotencyKey: keyRacePartial,
+          chunkIndex: 1,
+          totalChunks: 3,
+          totalRows: 14,
+        }),
+      (err: unknown) => err instanceof ApiHttpError && err.status === 409,
+    );
+
+    // Chunk 0 pauses before summary update while Chunk 2 finishes
+    let p0PausedResolve!: () => void;
+    const p0Paused = new Promise<void>((resolve) => {
+      p0PausedResolve = resolve;
+    });
+    let releaseP0!: () => void;
+    const p0Gate = new Promise<void>((resolve) => {
+      releaseP0 = resolve;
+    });
+
+    const p0Promise = commitQuestionsImport(
+      harness.db,
+      teacherPrincipal,
+      {
+        format: 'csv',
+        content: p0Csv,
+        defaultTopicId: topicAId,
+        idempotencyKey: keyRacePartial,
+        chunkIndex: 0,
+        totalChunks: 3,
+        totalRows: 14,
+      },
+      {
+        beforeSummaryUpdateHook: async () => {
+          p0PausedResolve();
+          await p0Gate;
+        },
+      },
+    );
+    await p0Paused;
+
+    const p2Res = await commitQuestionsImport(harness.db, teacherPrincipal, {
+      format: 'csv',
+      content: p2Csv,
+      defaultTopicId: topicAId,
+      idempotencyKey: keyRacePartial,
+      chunkIndex: 2,
+      totalChunks: 3,
+      totalRows: 14,
+    });
+    assert.equal(p2Res.status, 'partial');
+    assert.equal(p2Res.chunksCommitted, 2);
+    assert.equal(p2Res.importedCount, 12);
+
+    releaseP0();
+    const p0Res = await p0Promise;
+    assert.equal(p0Res.status, 'partial');
+    assert.equal(p0Res.chunksCommitted, 2);
+    assert.equal(p0Res.importedCount, 12);
+
+    // Now drop trigger and recover chunk 1 -> transitions cleanly to 'completed'
+    await harness.db.prepare(`DROP TRIGGER trg_abort_sp1_9`).run();
+    const p1Recover = await commitQuestionsImport(harness.db, teacherPrincipal, {
+      format: 'csv',
+      content: p1Csv,
+      defaultTopicId: topicAId,
+      idempotencyKey: keyRacePartial,
+      chunkIndex: 1,
+      totalChunks: 3,
+      totalRows: 14,
+    });
+    assert.equal(p1Recover.status, 'completed');
+    assert.equal(p1Recover.chunksCommitted, 3);
+    assert.equal(p1Recover.importedCount, 14);
   } finally {
     await harness.dispose();
   }

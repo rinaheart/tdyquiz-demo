@@ -3740,115 +3740,112 @@ async function recomputeAndPersistImportJobSummary(
   lastChunkIndex: number,
   nowIso: string,
   errorRecordJson?: string,
+  beforeSummaryUpdateHook?: (info: {
+    jobId: string;
+    chunkIndex: number;
+  }) => Promise<void> | void,
 ): Promise<ImportJobLedgerRow> {
-  const [chunksRes, jobMeta] = await Promise.all([
-    db
-      .prepare(
-        `SELECT chunk_index, status, imported_count, skipped_invalid_count
-         FROM question_import_job_chunks
-         WHERE job_id = ?1
-         ORDER BY chunk_index ASC`,
-      )
-      .bind(jobId)
-      .all<{
-        chunk_index: number;
-        status: 'in_progress' | 'committed' | 'partial' | 'failed';
-        imported_count: number;
-        skipped_invalid_count: number;
-      }>(),
-    db
-      .prepare(
-        `SELECT total_chunks, errors_json
-         FROM question_import_jobs
-         WHERE id = ?1
-         LIMIT 1`,
-      )
-      .bind(jobId)
-      .first<{ total_chunks: number; errors_json: string }>(),
-  ]);
-
-  const chunkRows = chunksRes.results ?? [];
-  const totalChunks = jobMeta?.total_chunks ?? 1;
-  let totalImported = 0;
-  let totalSkipped = 0;
-  const committedChunkIndices: string[] = [];
-  let hasPartial = false;
-  let hasFailed = false;
-  let hasInProgress = false;
-
-  for (const ch of chunkRows) {
-    totalImported += Number(ch.imported_count ?? 0);
-    totalSkipped += Number(ch.skipped_invalid_count ?? 0);
-    if (ch.status === 'committed') {
-      committedChunkIndices.push(String(ch.chunk_index));
-    } else if (ch.status === 'partial') {
-      hasPartial = true;
-    } else if (ch.status === 'failed') {
-      hasFailed = true;
-    } else if (ch.status === 'in_progress') {
-      hasInProgress = true;
-    }
+  if (beforeSummaryUpdateHook) {
+    await beforeSummaryUpdateHook({ jobId, chunkIndex: lastChunkIndex });
   }
 
-  let nextStatus: 'in_progress' | 'completed' | 'partial' | 'failed';
-  if (
-    committedChunkIndices.length >= totalChunks &&
-    !hasPartial &&
-    !hasFailed &&
-    !hasInProgress
-  ) {
-    nextStatus = 'completed';
-  } else if (hasPartial || (hasFailed && totalImported > 0)) {
-    nextStatus = 'partial';
-  } else if (hasFailed && totalImported === 0 && committedChunkIndices.length === 0) {
-    nextStatus = 'failed';
-  } else {
-    nextStatus = 'in_progress';
-  }
-
-  const nextErrorsJson =
-    errorRecordJson !== undefined
-      ? errorRecordJson
-      : nextStatus === 'completed'
-        ? '[]'
-        : jobMeta?.errors_json ?? '[]';
-
-  await db
-    .prepare(
-      `UPDATE question_import_jobs
-       SET status = ?2,
-           imported_count = ?3,
-           skipped_invalid_count = ?4,
-           chunks_committed = ?5,
-           last_chunk_index = CASE WHEN ?6 >= 0 THEN ?6 ELSE last_chunk_index END,
-           committed_chunk_keys_json = ?7,
-           errors_json = ?8,
-           updated_at = ?9
-       WHERE id = ?1`,
-    )
-    .bind(
-      jobId,
-      nextStatus,
-      totalImported,
-      totalSkipped,
-      committedChunkIndices.length,
-      lastChunkIndex,
-      JSON.stringify(committedChunkIndices),
-      nextErrorsJson,
-      nowIso,
-    )
-    .run();
-
+  // Single atomic SQL UPDATE computing every aggregate directly from the live
+  // `question_import_job_chunks` ledger at execution time. Independent Worker
+  // isolates can never overwrite a newer summary with a stale JS snapshot.
   const updated = await db
     .prepare(
-      `SELECT
-         id, format, status, total_rows, imported_count, skipped_invalid_count,
-         chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json
-       FROM question_import_jobs
+      `UPDATE question_import_jobs
+       SET imported_count = COALESCE(
+             (SELECT SUM(c.imported_count) FROM question_import_job_chunks c WHERE c.job_id = ?1),
+             0
+           ),
+           skipped_invalid_count = COALESCE(
+             (SELECT SUM(c.skipped_invalid_count) FROM question_import_job_chunks c WHERE c.job_id = ?1),
+             0
+           ),
+           chunks_committed = COALESCE(
+             (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'committed'),
+             0
+           ),
+           committed_chunk_keys_json = COALESCE(
+             (
+               SELECT json_group_array(CAST(ordered.chunk_index AS TEXT))
+               FROM (
+                 SELECT c.chunk_index
+                 FROM question_import_job_chunks c
+                 WHERE c.job_id = ?1 AND c.status = 'committed'
+                 ORDER BY c.chunk_index ASC
+               ) ordered
+             ),
+             '[]'
+           ),
+           status = CASE
+             WHEN COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'committed'),
+                    0
+                  ) >= question_import_jobs.total_chunks
+               AND COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status IN ('partial', 'failed', 'in_progress')),
+                    0
+                  ) = 0
+               THEN 'completed'
+             WHEN COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'partial'),
+                    0
+                  ) > 0
+               OR (
+                 COALESCE(
+                   (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'failed'),
+                   0
+                 ) > 0
+                 AND COALESCE(
+                   (SELECT SUM(c.imported_count) FROM question_import_job_chunks c WHERE c.job_id = ?1),
+                   0
+                 ) > 0
+               )
+               THEN 'partial'
+             WHEN COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'failed'),
+                    0
+                  ) > 0
+               AND COALESCE(
+                    (SELECT SUM(c.imported_count) FROM question_import_job_chunks c WHERE c.job_id = ?1),
+                    0
+                  ) = 0
+               AND COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'committed'),
+                    0
+                  ) = 0
+               THEN 'failed'
+             ELSE 'in_progress'
+           END,
+           last_chunk_index = CASE
+             WHEN ?2 >= 0 AND ?2 > last_chunk_index THEN ?2
+             ELSE last_chunk_index
+           END,
+           errors_json = CASE
+             WHEN COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status = 'committed'),
+                    0
+                  ) >= question_import_jobs.total_chunks
+               AND COALESCE(
+                    (SELECT COUNT(*) FROM question_import_job_chunks c WHERE c.job_id = ?1 AND c.status IN ('partial', 'failed', 'in_progress')),
+                    0
+                  ) = 0
+               THEN '[]'
+             WHEN ?3 IS NOT NULL THEN ?3
+             ELSE errors_json
+           END,
+           updated_at = CASE
+             WHEN updated_at > ?4 THEN updated_at
+             ELSE ?4
+           END
        WHERE id = ?1
-       LIMIT 1`,
+       RETURNING
+         id, format, status, total_rows, imported_count, skipped_invalid_count,
+         chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json`,
     )
-    .bind(jobId)
+    .bind(jobId, lastChunkIndex, errorRecordJson ?? null, nowIso)
     .first<ImportJobLedgerRow>();
 
   if (!updated) {
@@ -3857,16 +3854,65 @@ async function recomputeAndPersistImportJobSummary(
   return updated;
 }
 
+export interface CommitQuestionsImportOptions {
+  claimTtlMs?: number;
+  maxWaitPolls?: number;
+  pollIntervalMs?: number;
+  nowMs?: () => number;
+  beforeSubBatchHook?: (info: {
+    jobId: string;
+    chunkIndex: number;
+    batchIndex: number;
+    offset: number;
+    claimToken: string;
+    committedRowIndices: number[];
+  }) => Promise<void> | void;
+  afterSubBatchHook?: (info: {
+    jobId: string;
+    chunkIndex: number;
+    batchIndex: number;
+    offset: number;
+    claimToken: string;
+    committedRowIndices: number[];
+  }) => Promise<void> | void;
+  beforeFinalizeChunkHook?: (info: {
+    jobId: string;
+    chunkIndex: number;
+    claimToken: string;
+  }) => Promise<void> | void;
+  beforeSummaryUpdateHook?: (info: {
+    jobId: string;
+    chunkIndex: number;
+  }) => Promise<void> | void;
+}
+
+function createClaimSupersededError(params: {
+  jobId: string;
+  idempotencyKey?: string;
+  chunkIndex: number;
+}): ApiHttpError {
+  return new ApiHttpError(
+    409,
+    'CONFLICT',
+    'Phiên xử lý chunk import đã hết hạn hoặc bị thay thế bởi một yêu cầu khôi phục mới hơn.',
+    {
+      headers: { 'retry-after': '2' },
+      details: {
+        reason: 'CHUNK_CLAIM_SUPERSEDED',
+        recoverable: true,
+        importJobId: params.jobId,
+        ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+        chunkIndex: params.chunkIndex,
+      },
+    },
+  );
+}
+
 export async function commitQuestionsImport(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
   params: QuestionImportCommitInput,
-  options?: {
-    claimTtlMs?: number;
-    maxWaitPolls?: number;
-    pollIntervalMs?: number;
-    nowMs?: () => number;
-  },
+  options?: CommitQuestionsImportOptions,
 ): Promise<QuestionImportCommitResult> {
   assertTeacherOrOwner(principal);
 
@@ -3996,40 +4042,41 @@ export async function commitQuestionsImport(
     );
   }
 
+  const buildPreviewExcludingCommittedRows = (committedRows: Set<number>) => {
+    let effectiveExistingCodes = ctx.existingExternalCodes;
+    if (committedRows.size > 0) {
+      const rawPreviewForCodes = validateAndBuildQuestionImportPreview({
+        format: params.format,
+        content: params.content,
+        defaultTopicId: params.defaultTopicId,
+        topicsById: ctx.topicsById,
+        existingExternalCodes: new Set<string>(),
+      });
+      const clonedCodes = new Set(ctx.existingExternalCodes);
+      for (const row of rawPreviewForCodes.rows) {
+        if (committedRows.has(row.rowNumber) && row.externalCode) {
+          clonedCodes.delete(row.externalCode);
+        }
+      }
+      effectiveExistingCodes = clonedCodes;
+    }
+
+    return validateAndBuildQuestionImportPreview({
+      format: params.format,
+      content: params.content,
+      defaultTopicId: params.defaultTopicId,
+      topicsById: ctx.topicsById,
+      existingExternalCodes: effectiveExistingCodes,
+    });
+  };
+
   const initialPreviouslyCommittedRowIndices = new Set<number>(
     existingChunk && existingChunk.payload_sha256 === payloadSha256
       ? (JSON.parse(existingChunk.committed_row_indices_json || '[]') as number[])
       : [],
   );
 
-  // When resuming a partially committed chunk with identical payloadSha256,
-  // exclude external_codes belonging to rows already committed by THIS chunk
-  // so they are not falsely flagged as duplicates or added to skippedInvalidCount.
-  let effectiveExistingCodes = ctx.existingExternalCodes;
-  if (initialPreviouslyCommittedRowIndices.size > 0) {
-    const rawPreviewForCodes = validateAndBuildQuestionImportPreview({
-      format: params.format,
-      content: params.content,
-      defaultTopicId: params.defaultTopicId,
-      topicsById: ctx.topicsById,
-      existingExternalCodes: new Set<string>(),
-    });
-    const clonedCodes = new Set(ctx.existingExternalCodes);
-    for (const row of rawPreviewForCodes.rows) {
-      if (initialPreviouslyCommittedRowIndices.has(row.rowNumber) && row.externalCode) {
-        clonedCodes.delete(row.externalCode);
-      }
-    }
-    effectiveExistingCodes = clonedCodes;
-  }
-
-  const preview = validateAndBuildQuestionImportPreview({
-    format: params.format,
-    content: params.content,
-    defaultTopicId: params.defaultTopicId,
-    topicsById: ctx.topicsById,
-    existingExternalCodes: effectiveExistingCodes,
-  });
+  let preview = buildPreviewExcludingCommittedRows(initialPreviouslyCommittedRowIndices);
 
   if (preview.rows.some((r) => r.topicId && ctx.unauthorizedTopicIds.has(r.topicId))) {
     throw new ApiHttpError(
@@ -4039,7 +4086,7 @@ export async function commitQuestionsImport(
     );
   }
 
-  const validRows = preview.rows.filter((r) => r.isValid && r.normalized);
+  let validRows = preview.rows.filter((r) => r.isValid && r.normalized);
 
   if (validRows.length === 0) {
     throw new ApiHttpError(
@@ -4298,18 +4345,44 @@ export async function commitQuestionsImport(
     );
   }
 
-  // 5. Filter out rows already durably committed in an earlier partial attempt of THIS chunk
+  // 5. Filter out rows already durably committed in an earlier partial attempt of THIS chunk.
+  //    If additional rows were committed between initial read and claim takeover, rebuild
+  //    the in-memory preview excluding those rows' external_codes so skipped_invalid_count stays exact.
   const committedIndexSet = new Set<number>(committedRowIndices);
+  if (
+    committedIndexSet.size !== initialPreviouslyCommittedRowIndices.size ||
+    committedRowIndices.some((idx) => !initialPreviouslyCommittedRowIndices.has(idx))
+  ) {
+    preview = buildPreviewExcludingCommittedRows(committedIndexSet);
+    validRows = preview.rows.filter((r) => r.isValid && r.normalized);
+  }
   const remainingValidRows = validRows.filter((r) => !committedIndexSet.has(r.rowNumber));
 
-  const QUESTIONS_PER_SUB_BATCH = 8; // 8 * 5 (1 question + 4 options) + 1 chunk progress update = 41 stmts in 1 atomic D1 batch
+  const QUESTIONS_PER_SUB_BATCH = 8; // 8 * 5 (1 fenced question + 4 fenced options) + 1 fenced chunk progress & lease renewal update = 41 stmts in 1 atomic D1 batch
   let questionsCommittedInRequest = 0;
 
   try {
+    let batchIndex = 0;
     for (let offset = 0; offset < remainingValidRows.length; offset += QUESTIONS_PER_SUB_BATCH) {
+      if (options?.beforeSubBatchHook) {
+        await options.beforeSubBatchHook({
+          jobId,
+          chunkIndex,
+          batchIndex,
+          offset,
+          claimToken: activeClaimToken,
+          committedRowIndices: Array.from(committedIndexSet).sort((a, b) => a - b),
+        });
+      }
+
       const batchRows = remainingValidRows.slice(offset, offset + QUESTIONS_PER_SUB_BATCH);
-      const batchNowIso = new Date(getNowMs()).toISOString();
+      const batchNowMs = getNowMs();
+      const batchNowIso = new Date(batchNowMs).toISOString();
+      const renewedExpiresIso = new Date(batchNowMs + claimTtlMs).toISOString();
       const stmts: D1PreparedStatement[] = [];
+      const questionStmtIndices: number[] = [];
+      const optionStmtIndices: number[] = [];
+      let expectedOptionsCount = 0;
 
       const nextCommittedSet = new Set<number>(committedIndexSet);
 
@@ -4318,6 +4391,9 @@ export async function commitQuestionsImport(
         const qId = `q-${crypto.randomUUID()}`;
         nextCommittedSet.add(row.rowNumber);
 
+        // Lease-fenced INSERT: writes 0 rows if claim_token was superseded, chunk left
+        // 'in_progress', payload_sha256 mismatched, or claim_expires_at already passed.
+        questionStmtIndices.push(stmts.length);
         stmts.push(
           db
             .prepare(
@@ -4325,7 +4401,18 @@ export async function commitQuestionsImport(
                  id, topic_id, difficulty, stem, correct_option_id, explanation,
                  status, version, external_code, created_by_user_id, created_at, updated_at
                )
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?10)`,
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?10
+               WHERE EXISTS (
+                 SELECT 1
+                 FROM question_import_job_chunks c
+                 WHERE c.job_id = ?11
+                   AND c.chunk_index = ?12
+                   AND c.status = 'in_progress'
+                   AND c.claim_token = ?13
+                   AND c.payload_sha256 = ?14
+                   AND (c.claim_expires_at IS NULL OR c.claim_expires_at > ?10)
+               )
+               RETURNING id`,
             )
             .bind(
               qId,
@@ -4338,32 +4425,67 @@ export async function commitQuestionsImport(
               item.externalCode ?? null,
               principal.userId,
               batchNowIso,
+              jobId,
+              chunkIndex,
+              activeClaimToken,
+              payloadSha256,
             ),
         );
 
         item.options.forEach((opt, idx) => {
+          expectedOptionsCount += 1;
+          optionStmtIndices.push(stmts.length);
           stmts.push(
             db
               .prepare(
                 `INSERT INTO question_options (question_id, option_id, option_text, sort_order)
-                 VALUES (?1, ?2, ?3, ?4)`,
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE EXISTS (
+                   SELECT 1
+                   FROM questions q
+                   INNER JOIN question_import_job_chunks c
+                     ON c.job_id = ?5
+                    AND c.chunk_index = ?6
+                    AND c.status = 'in_progress'
+                    AND c.claim_token = ?7
+                    AND c.payload_sha256 = ?8
+                    AND (c.claim_expires_at IS NULL OR c.claim_expires_at > ?9)
+                   WHERE q.id = ?1
+                 )
+                 RETURNING question_id`,
               )
-              .bind(qId, opt.id, opt.text, idx + 1),
+              .bind(
+                qId,
+                opt.id,
+                opt.text,
+                idx + 1,
+                jobId,
+                chunkIndex,
+                activeClaimToken,
+                payloadSha256,
+                batchNowIso,
+              ),
           );
         });
       }
 
       const sortedNextCommitted = Array.from(nextCommittedSet).sort((a, b) => a - b);
+      const ledgerStmtIndex = stmts.length;
       stmts.push(
         db
           .prepare(
             `UPDATE question_import_job_chunks
              SET committed_row_indices_json = ?4,
                  imported_count = ?5,
-                 updated_at = ?6
+                 claim_expires_at = ?6,
+                 updated_at = ?7
              WHERE job_id = ?1
                AND chunk_index = ?2
-               AND claim_token = ?3`,
+               AND status = 'in_progress'
+               AND claim_token = ?3
+               AND payload_sha256 = ?8
+               AND (claim_expires_at IS NULL OR claim_expires_at > ?7)
+             RETURNING id`,
           )
           .bind(
             jobId,
@@ -4371,17 +4493,71 @@ export async function commitQuestionsImport(
             activeClaimToken,
             JSON.stringify(sortedNextCommitted),
             sortedNextCommitted.length,
+            renewedExpiresIso,
             batchNowIso,
+            payloadSha256,
           ),
       );
 
-      await db.batch(stmts);
+      const batchResults = await db.batch(stmts);
+      const ledgerResult = batchResults[ledgerStmtIndex];
+      const ledgerChanges =
+        (ledgerResult?.results?.length ?? 0) > 0
+          ? ledgerResult.results.length
+          : Number(ledgerResult?.meta?.changes ?? 0);
+
+      let insertedQuestionsCount = 0;
+      for (const qStmtIdx of questionStmtIndices) {
+        const res = batchResults[qStmtIdx];
+        insertedQuestionsCount +=
+          (res?.results?.length ?? 0) > 0 ? res.results.length : Number(res?.meta?.changes ?? 0);
+      }
+
+      let insertedOptionsCount = 0;
+      for (const oStmtIdx of optionStmtIndices) {
+        const res = batchResults[oStmtIdx];
+        insertedOptionsCount +=
+          (res?.results?.length ?? 0) > 0 ? res.results.length : Number(res?.meta?.changes ?? 0);
+      }
+
+      if (
+        ledgerChanges !== 1 ||
+        insertedQuestionsCount !== batchRows.length ||
+        insertedOptionsCount !== expectedOptionsCount
+      ) {
+        // Because all INSERTs and the ledger UPDATE share the same SQL lease fence inside
+        // one atomic D1 batch, a superseded/expired worker commits 0 questions, 0 options,
+        // and 0 ledger changes, then aborts cleanly without touching summary or audit logs.
+        throw createClaimSupersededError({
+          jobId,
+          idempotencyKey: trimmedIdempotencyKey,
+          chunkIndex,
+        });
+      }
+
       for (const row of batchRows) {
         committedIndexSet.add(row.rowNumber);
       }
       questionsCommittedInRequest += batchRows.length;
+
+      if (options?.afterSubBatchHook) {
+        await options.afterSubBatchHook({
+          jobId,
+          chunkIndex,
+          batchIndex,
+          offset,
+          claimToken: activeClaimToken,
+          committedRowIndices: Array.from(committedIndexSet).sort((a, b) => a - b),
+        });
+      }
+      batchIndex += 1;
     }
   } catch (err) {
+    // If lease was superseded/expired, never overwrite chunk/job state or emit false audit logs.
+    if (err instanceof ApiHttpError) {
+      throw err;
+    }
+
     const failNowIso = new Date(getNowMs()).toISOString();
     const partialErrorMsg =
       err instanceof Error ? err.message : 'Lỗi ghi lô câu hỏi vào D1.';
@@ -4389,7 +4565,7 @@ export async function commitQuestionsImport(
     const chunkNextStatus: 'partial' | 'failed' =
       chunkTotalImported > 0 ? 'partial' : 'failed';
 
-    await db
+    const failChunkRes = await db
       .prepare(
         `UPDATE question_import_job_chunks
          SET status = ?4,
@@ -4399,10 +4575,21 @@ export async function commitQuestionsImport(
              updated_at = ?6
          WHERE job_id = ?1
            AND chunk_index = ?2
-           AND claim_token = ?3`,
+           AND status = 'in_progress'
+           AND claim_token = ?3
+         RETURNING id`,
       )
       .bind(jobId, chunkIndex, activeClaimToken, chunkNextStatus, partialErrorMsg, failNowIso)
-      .run();
+      .all<{ id: string }>();
+
+    // Only transition summary & write partial audit if THIS worker still owned the claim.
+    if (!failChunkRes.results || failChunkRes.results.length === 0) {
+      throw createClaimSupersededError({
+        jobId,
+        idempotencyKey: trimmedIdempotencyKey,
+        chunkIndex,
+      });
+    }
 
     const errorRecordJson = JSON.stringify([
       {
@@ -4418,6 +4605,7 @@ export async function commitQuestionsImport(
       chunkIndex,
       failNowIso,
       errorRecordJson,
+      options?.beforeSummaryUpdateHook,
     );
 
     await buildAuditLogStatement(db, {
@@ -4460,7 +4648,15 @@ export async function commitQuestionsImport(
     );
   }
 
-  // 6. Finalize chunk row as 'committed' and recompute authoritative job totals
+  // 6. Finalize chunk row as 'committed' under strict claim fence and recompute authoritative job totals
+  if (options?.beforeFinalizeChunkHook) {
+    await options.beforeFinalizeChunkHook({
+      jobId,
+      chunkIndex,
+      claimToken: activeClaimToken,
+    });
+  }
+
   const doneNowIso = new Date(getNowMs()).toISOString();
   const finalizeChunkRes = await db
     .prepare(
@@ -4473,29 +4669,31 @@ export async function commitQuestionsImport(
            updated_at = ?5
        WHERE job_id = ?1
          AND chunk_index = ?2
+         AND status = 'in_progress'
          AND claim_token = ?3
+         AND payload_sha256 = ?6
+         AND (claim_expires_at IS NULL OR claim_expires_at > ?5)
        RETURNING id`,
     )
-    .bind(jobId, chunkIndex, activeClaimToken, preview.invalidCount, doneNowIso)
+    .bind(jobId, chunkIndex, activeClaimToken, preview.invalidCount, doneNowIso, payloadSha256)
     .all<{ id: string }>();
 
   if (!finalizeChunkRes.results || finalizeChunkRes.results.length === 0) {
-    throw new ApiHttpError(
-      409,
-      'CONFLICT',
-      'Phiên xử lý chunk import đã bị thay thế bởi một yêu cầu khôi phục mới hơn.',
-      {
-        details: {
-          reason: 'CHUNK_CLAIM_SUPERSEDED',
-          importJobId: jobId,
-          idempotencyKey: trimmedIdempotencyKey,
-          chunkIndex,
-        },
-      },
-    );
+    throw createClaimSupersededError({
+      jobId,
+      idempotencyKey: trimmedIdempotencyKey,
+      chunkIndex,
+    });
   }
 
-  const finalJob = await recomputeAndPersistImportJobSummary(db, jobId, chunkIndex, doneNowIso);
+  const finalJob = await recomputeAndPersistImportJobSummary(
+    db,
+    jobId,
+    chunkIndex,
+    doneNowIso,
+    undefined,
+    options?.beforeSummaryUpdateHook,
+  );
 
   await buildAuditLogStatement(db, {
     actorUserId: principal.userId,

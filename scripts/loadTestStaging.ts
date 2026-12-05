@@ -63,6 +63,7 @@ export interface StagingLoadTestReport {
   };
   targetHostname: string;
   ccu: StagingCcuLevel;
+  distinctUserIdsVerified: number;
   topicId: string;
   elapsedMs: number;
   totalRequests: number;
@@ -131,20 +132,89 @@ export function parseAllowlist(raw: string): string[] {
   );
 }
 
+export function extractTokensFromEnvForRedaction(
+  env: Record<string, string | undefined>,
+): string[] {
+  const raw = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
+  if (!raw) return [];
+  const extracted: string[] = [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          extracted.push(item.trim());
+        }
+      }
+    }
+  } catch {
+    // Best-effort quoted string extraction for malformed JSON so partial tokens never leak
+    const matches = raw.match(/"([^"\\]{6,})"/g) ?? [];
+    for (const m of matches) {
+      const inner = m.slice(1, -1).trim();
+      if (inner.length > 0) extracted.push(inner);
+    }
+  }
+  return Array.from(new Set(extracted));
+}
+
+export function sanitizeErrorMessage(raw: string, tokens: readonly string[]): string {
+  let clean = raw;
+  const sortedTokens = Array.from(new Set(tokens.filter((t) => typeof t === 'string' && t.length > 0)))
+    .sort((a, b) => b.length - a.length);
+
+  for (const tok of sortedTokens) {
+    if (clean.includes(tok)) {
+      clean = clean.split(tok).join('[REDACTED_TOKEN]');
+    }
+    try {
+      const encoded = encodeURIComponent(tok);
+      if (encoded !== tok && clean.includes(encoded)) {
+        clean = clean.split(encoded).join('[REDACTED_TOKEN]');
+      }
+    } catch {
+      // Ignore unencodable string edge cases
+    }
+  }
+
+  clean = clean.replace(/Bearer\s+[^\s"',;)}]+/gi, 'Bearer [REDACTED_TOKEN]');
+  clean = clean.replace(
+    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    '[REDACTED_JWT]',
+  );
+  return clean;
+}
+
+function createGuardError(
+  code: string,
+  message: string,
+  tokens: readonly string[],
+  guidance?: string,
+): StagingGuardError {
+  return new StagingGuardError(
+    code,
+    sanitizeErrorMessage(message, tokens),
+    guidance ? sanitizeErrorMessage(guidance, tokens) : undefined,
+  );
+}
+
 export function validateStagingLoadTestConfig(
   env: Record<string, string | undefined>,
 ): StagingLoadTestConfig {
+  const redactionTokens = extractTokensFromEnvForRedaction(env);
   const target = (env.LOAD_TEST_TARGET ?? '').trim().toLowerCase();
   if (!target) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'MISSING_TARGET',
       'Refusing to execute remote load test: LOAD_TEST_TARGET is not set. Set LOAD_TEST_TARGET=staging explicitly.',
+      redactionTokens,
     );
   }
   if (target !== 'staging') {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_TARGET',
       `Refusing to execute remote load test: LOAD_TEST_TARGET="${target}" is not allowed. Only LOAD_TEST_TARGET=staging is permitted.`,
+      redactionTokens,
     );
   }
 
@@ -153,21 +223,24 @@ export function validateStagingLoadTestConfig(
   const tokensRaw = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
 
   if (!baseUrlRaw) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'MISSING_BASE_URL',
       'Missing required environment variable LOAD_TEST_BASE_URL (no default URL is permitted).',
+      redactionTokens,
     );
   }
   if (!allowlistRaw) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'MISSING_ALLOWLIST',
       'Missing required environment variable LOAD_TEST_STAGING_ALLOWLIST.',
+      redactionTokens,
     );
   }
   if (!tokensRaw) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'MISSING_TOKENS',
       'Missing required environment variable LOAD_TEST_TOKENS_JSON.',
+      redactionTokens,
     );
   }
 
@@ -175,62 +248,70 @@ export function validateStagingLoadTestConfig(
   try {
     parsedUrl = new URL(baseUrlRaw);
   } catch {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_URL',
       `Invalid LOAD_TEST_BASE_URL: "${baseUrlRaw}" is not a valid URL.`,
+      redactionTokens,
     );
   }
 
   if (parsedUrl.protocol !== 'https:') {
-    throw new StagingGuardError(
+    throw createGuardError(
       'NON_HTTPS_URL',
       `REFUSED: LOAD_TEST_BASE_URL must use https:// (received protocol "${parsedUrl.protocol}").`,
+      redactionTokens,
     );
   }
 
   if (parsedUrl.username || parsedUrl.password) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'URL_CREDENTIALS_FORBIDDEN',
       'REFUSED: LOAD_TEST_BASE_URL must not contain embedded credentials.',
+      redactionTokens,
     );
   }
 
   const hostname = parsedUrl.hostname.trim().toLowerCase().replace(/\.+$/, '');
   if (!hostname) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_URL',
       'REFUSED: LOAD_TEST_BASE_URL must contain a valid hostname.',
+      redactionTokens,
     );
   }
 
   if (isForbiddenProductionHostname(hostname)) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'PRODUCTION_HOST_FORBIDDEN',
       `REFUSED: Hostname "${hostname}" belongs to tdy.io.vn / production and is unconditionally blocked from load testing.`,
+      redactionTokens,
     );
   }
 
   const allowlistedHosts = parseAllowlist(allowlistRaw);
   if (allowlistedHosts.length === 0) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'EMPTY_ALLOWLIST',
       'REFUSED: LOAD_TEST_STAGING_ALLOWLIST must contain at least one explicit staging hostname.',
+      redactionTokens,
     );
   }
 
   for (const allowedHost of allowlistedHosts) {
     if (isForbiddenProductionHostname(allowedHost)) {
-      throw new StagingGuardError(
+      throw createGuardError(
         'PRODUCTION_HOST_IN_ALLOWLIST',
         `REFUSED: Allowlist entry "${allowedHost}" belongs to tdy.io.vn / production and is unconditionally blocked.`,
+        redactionTokens,
       );
     }
   }
 
   if (!allowlistedHosts.includes(hostname)) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'HOST_NOT_ALLOWLISTED',
       `REFUSED: Hostname "${hostname}" is not explicitly listed in LOAD_TEST_STAGING_ALLOWLIST.`,
+      redactionTokens,
     );
   }
 
@@ -240,9 +321,10 @@ export function validateStagingLoadTestConfig(
     !Number.isInteger(ccuNum) ||
     !(ALLOWED_STAGING_CCU_LEVELS as readonly number[]).includes(ccuNum)
   ) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_CCU',
       `Invalid LOAD_TEST_CCU="${ccuRaw}". Allowed staging concurrency levels are strictly 50, 100, or 150.`,
+      redactionTokens,
     );
   }
   const ccu = ccuNum as StagingCcuLevel;
@@ -250,9 +332,10 @@ export function validateStagingLoadTestConfig(
   const timeoutRaw = (env.LOAD_TEST_TIMEOUT_MS ?? '10000').trim();
   const timeoutMs = Number(timeoutRaw);
   if (!Number.isFinite(timeoutMs) || !Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_TIMEOUT',
       `Invalid LOAD_TEST_TIMEOUT_MS="${timeoutRaw}". Must be an integer between 100 and 120000 ms.`,
+      redactionTokens,
     );
   }
 
@@ -264,9 +347,10 @@ export function validateStagingLoadTestConfig(
     maxAutosavesPerAttempt < 1 ||
     maxAutosavesPerAttempt > 10
   ) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_MAX_AUTOSAVES',
       `Invalid LOAD_TEST_MAX_AUTOSAVES="${maxAutosavesRaw}". Must be an integer between 1 and 10.`,
+      redactionTokens,
     );
   }
 
@@ -274,16 +358,18 @@ export function validateStagingLoadTestConfig(
   try {
     parsedTokens = JSON.parse(tokensRaw);
   } catch {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_TOKENS_JSON',
       'LOAD_TEST_TOKENS_JSON must be a valid JSON array of non-empty staging ID token strings.',
+      redactionTokens,
     );
   }
 
   if (!Array.isArray(parsedTokens) || parsedTokens.length === 0) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INVALID_TOKENS_JSON',
       'LOAD_TEST_TOKENS_JSON must be a non-empty JSON array of staging test account tokens.',
+      redactionTokens,
     );
   }
 
@@ -291,9 +377,10 @@ export function validateStagingLoadTestConfig(
   for (let i = 0; i < parsedTokens.length; i += 1) {
     const item = parsedTokens[i];
     if (typeof item !== 'string' || item.trim().length === 0) {
-      throw new StagingGuardError(
+      throw createGuardError(
         'INVALID_TOKEN_ELEMENT',
         `LOAD_TEST_TOKENS_JSON contains an invalid or empty token at index ${i}. Every entry must be a non-empty string.`,
+        redactionTokens,
       );
     }
     normalizedTokens.push(item.trim());
@@ -301,9 +388,10 @@ export function validateStagingLoadTestConfig(
 
   const distinctTokens = Array.from(new Set(normalizedTokens));
   if (distinctTokens.length < ccu) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'INSUFFICIENT_DISTINCT_TOKENS',
       `Insufficient distinct staging test accounts: LOAD_TEST_CCU=${ccu} requires at least ${ccu} distinct test tokens, received ${distinctTokens.length}.`,
+      distinctTokens,
       `Provision at least ${ccu} dedicated staging student accounts in Firebase Staging + D1 staging email_allowlist and pass their distinct tokens in LOAD_TEST_TOKENS_JSON.`,
     );
   }
@@ -344,14 +432,23 @@ export function summarizeLatencies(samples: number[]): LatencySummary {
   };
 }
 
-function sanitizeErrorMessage(raw: string, tokens: readonly string[]): string {
-  let clean = raw;
-  for (const tok of tokens) {
-    if (tok && clean.includes(tok)) {
-      clean = clean.split(tok).join('[REDACTED_TOKEN]');
-    }
+function extractApiErrorSummary(
+  json: Record<string, unknown> | null,
+  tokens: readonly string[],
+): string {
+  if (!json) return 'empty error response';
+  const errField = json.error;
+  let summary = 'unknown error payload';
+  if (typeof errField === 'string') {
+    summary = errField;
+  } else if (errField && typeof errField === 'object') {
+    const obj = errField as Record<string, unknown>;
+    const code = typeof obj.code === 'string' ? obj.code : 'UNKNOWN';
+    const message = typeof obj.message === 'string' ? obj.message : '';
+    summary = `${code}${message ? ` (${message})` : ''}`;
   }
-  return clean.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED_TOKEN]');
+  const sanitized = sanitizeErrorMessage(summary, tokens);
+  return sanitized.length > 240 ? `${sanitized.slice(0, 237)}...` : sanitized;
 }
 
 interface HttpCallOutcome {
@@ -373,6 +470,9 @@ async function guardedFetchJson(params: {
   body?: unknown;
 }): Promise<HttpCallOutcome> {
   const { config, fetchImpl, nowMs, pathname, method = 'GET', token, body } = params;
+  const tokensForRedaction = token
+    ? Array.from(new Set([...config.tokens, token]))
+    : config.tokens;
   const targetUrl = `${config.baseUrl}${pathname}`;
   const controller = new AbortController();
   let timedOut = false;
@@ -422,7 +522,10 @@ async function guardedFetchJson(params: {
         json: null,
         elapsedMs,
         errorType: 'redirect',
-        errorMessage: `REFUSED redirect HTTP ${res.status} on ${method} ${pathname} toward ${redirectHost}. Redirects are disallowed in staging load tests.`,
+        errorMessage: sanitizeErrorMessage(
+          `REFUSED redirect HTTP ${res.status} on ${method} ${pathname} toward ${redirectHost}. Redirects are disallowed in staging load tests.`,
+          tokensForRedaction,
+        ),
       };
     }
 
@@ -443,7 +546,10 @@ async function guardedFetchJson(params: {
             json: null,
             elapsedMs,
             errorType: 'redirect',
-            errorMessage: `REFUSED unexpected response origin "${finalUrl.protocol}//${finalHost}" on ${method} ${pathname} (expected https://${config.hostname}).`,
+            errorMessage: sanitizeErrorMessage(
+              `REFUSED unexpected response origin "${finalUrl.protocol}//${finalHost}" on ${method} ${pathname} (expected https://${config.hostname}).`,
+              tokensForRedaction,
+            ),
           };
         }
       } catch {
@@ -466,7 +572,10 @@ async function guardedFetchJson(params: {
           json: null,
           elapsedMs,
           errorType: 'parse',
-          errorMessage: `Non-JSON response on ${method} ${pathname} (HTTP ${res.status}).`,
+          errorMessage: sanitizeErrorMessage(
+            `Non-JSON response on ${method} ${pathname} (HTTP ${res.status}).`,
+            tokensForRedaction,
+          ),
         };
       }
     }
@@ -480,7 +589,10 @@ async function guardedFetchJson(params: {
       ...(!isHttpSuccess
         ? {
             errorType: 'http' as const,
-            errorMessage: `HTTP ${res.status} on ${method} ${pathname}: ${extractApiErrorSummary(parsed)}`,
+            errorMessage: sanitizeErrorMessage(
+              `HTTP ${res.status} on ${method} ${pathname}: ${extractApiErrorSummary(parsed, tokensForRedaction)}`,
+              tokensForRedaction,
+            ),
           }
         : {}),
     };
@@ -499,7 +611,7 @@ async function guardedFetchJson(params: {
       errorType: isAbort ? 'timeout' : 'network',
       errorMessage: sanitizeErrorMessage(
         `${isAbort ? 'Timeout' : 'Network error'} on ${method} ${pathname}: ${msg}`,
-        config.tokens,
+        tokensForRedaction,
       ),
     };
   } finally {
@@ -507,21 +619,57 @@ async function guardedFetchJson(params: {
   }
 }
 
-function extractApiErrorSummary(json: Record<string, unknown> | null): string {
-  if (!json) return 'empty error response';
-  const errField = json.error;
-  if (typeof errField === 'string') return errField;
-  if (errField && typeof errField === 'object') {
-    const obj = errField as Record<string, unknown>;
-    const code = typeof obj.code === 'string' ? obj.code : 'UNKNOWN';
-    const message = typeof obj.message === 'string' ? obj.message : '';
-    return `${code}${message ? ` (${message})` : ''}`;
-  }
-  return 'unknown error payload';
-}
-
 function looksLikeForeignKeyOrConstraintError(msg: string): boolean {
   return /FOREIGN KEY|SQLITE_CONSTRAINT|foreign_key|constraint failed/i.test(msg);
+}
+
+async function mapWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const current = nextIndex;
+        nextIndex += 1;
+        if (current >= items.length) return;
+        results[current] = await worker(items[current], current);
+      }
+    }),
+  );
+
+  return results;
+}
+
+interface StagingTopicSummary {
+  id?: string;
+  questionCounts?: { total?: number; easy?: number; medium?: number; hard?: number };
+  defaultQuestionCount?: number;
+}
+
+function extractInitializedUserIdentity(json: Record<string, unknown> | null): {
+  status: string;
+  userId: string | null;
+  accessStatus: string | null;
+} {
+  const status = typeof json?.status === 'string' ? json.status.trim() : '';
+  const userObj =
+    json?.user && typeof json.user === 'object' && !Array.isArray(json.user)
+      ? (json.user as Record<string, unknown>)
+      : null;
+  const rawUserId = typeof userObj?.id === 'string' ? userObj.id.trim() : '';
+  const rawAccessStatus =
+    typeof userObj?.accessStatus === 'string' ? userObj.accessStatus.trim() : null;
+  return {
+    status,
+    userId: rawUserId.length > 0 ? rawUserId : null,
+    accessStatus: rawAccessStatus,
+  };
 }
 
 export async function runStagingLoadTest(
@@ -532,6 +680,7 @@ export async function runStagingLoadTest(
   const nowMs = deps.nowMs ?? (() => performance.now());
 
   const config = validateStagingLoadTestConfig(env);
+  const PREFLIGHT_CONCURRENCY = 20;
 
   // ------------------------------------------------------------------
   // Preflight 1: GET /api/health
@@ -544,12 +693,17 @@ export async function runStagingLoadTest(
     method: 'GET',
   });
   if (healthRes.errorType === 'redirect') {
-    throw new StagingGuardError('REDIRECT_BLOCKED', healthRes.errorMessage ?? 'Redirect blocked on /api/health.');
+    throw createGuardError(
+      'REDIRECT_BLOCKED',
+      healthRes.errorMessage ?? 'Redirect blocked on /api/health.',
+      config.tokens,
+    );
   }
   if (!healthRes.ok || healthRes.status !== 200 || healthRes.json?.ok !== true) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'PREFLIGHT_HEALTH_FAILED',
       `Staging preflight GET /api/health failed (${healthRes.errorMessage ?? `HTTP ${String(healthRes.status)}`}).`,
+      config.tokens,
       'Verify staging Worker is deployed and reachable at LOAD_TEST_BASE_URL before running load tests.',
     );
   }
@@ -565,93 +719,213 @@ export async function runStagingLoadTest(
     method: 'GET',
   });
   if (readyRes.errorType === 'redirect') {
-    throw new StagingGuardError('REDIRECT_BLOCKED', readyRes.errorMessage ?? 'Redirect blocked on /api/ready.');
+    throw createGuardError(
+      'REDIRECT_BLOCKED',
+      readyRes.errorMessage ?? 'Redirect blocked on /api/ready.',
+      config.tokens,
+    );
   }
   if (!readyRes.ok || readyRes.status !== 200 || readyRes.json?.ready !== true) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'PREFLIGHT_READY_FAILED',
       `Staging preflight GET /api/ready failed: ready is not true (${readyRes.errorMessage ?? `HTTP ${String(readyRes.status)}`}).`,
+      config.tokens,
       'Apply all D1 migrations (0001..0004), verify FIREBASE_PROJECT_ID & Owner bootstrap on staging, and confirm GET /api/ready returns ready=true.',
     );
   }
 
   // ------------------------------------------------------------------
-  // Preflight 3: Verify pre-provisioned student account & topic exist
-  // (NEVER bootstrap Owner or seed administrative data from load runner)
+  // Preflight 3: Verify EVERY single token via POST /api/auth/initialize
+  //   - All accounts must be status === 'active' (never pending/blocked/bootstrap)
+  //   - Response contract must provide a non-empty user.id
+  //   - All CCU tokens MUST resolve to DISTINCT real user IDs
+  //   (NEVER create accounts, grant roles, or bootstrap Owner!)
   // ------------------------------------------------------------------
-  const probeInit = await guardedFetchJson({
-    config,
-    fetchImpl,
-    nowMs,
-    pathname: '/api/auth/initialize',
-    method: 'POST',
-    token: config.tokens[0],
-    body: {},
-  });
-  if (probeInit.errorType === 'redirect') {
-    throw new StagingGuardError('REDIRECT_BLOCKED', probeInit.errorMessage ?? 'Redirect blocked on /api/auth/initialize.');
+  const preflightInitResults = await mapWithBoundedConcurrency(
+    config.tokens,
+    PREFLIGHT_CONCURRENCY,
+    async (token, idx) => {
+      const outcome = await guardedFetchJson({
+        config,
+        fetchImpl,
+        nowMs,
+        pathname: '/api/auth/initialize',
+        method: 'POST',
+        token,
+        body: {},
+      });
+      return { idx, outcome };
+    },
+  );
+
+  const verifiedUserIdByIndex = new Map<number, string>();
+  const firstAccountByUserId = new Map<string, number>();
+  const duplicatePairs: Array<{ firstAccount: number; duplicateAccount: number }> = [];
+
+  for (const { idx, outcome } of preflightInitResults) {
+    const accountNumber = idx + 1;
+    if (outcome.errorType === 'redirect') {
+      throw createGuardError(
+        'REDIRECT_BLOCKED',
+        outcome.errorMessage ?? `Redirect blocked on /api/auth/initialize for account #${accountNumber}.`,
+        config.tokens,
+      );
+    }
+    if (!outcome.ok) {
+      throw createGuardError(
+        'STAGING_ACCOUNT_NOT_READY',
+        `Staging preflight /api/auth/initialize failed for test account #${accountNumber} (${outcome.errorMessage ?? `HTTP ${String(outcome.status)}`}).`,
+        config.tokens,
+        `Prepare staging beforehand: bootstrap staging Owner manually, create a staging class + course + topic, add all ${config.ccu} dedicated test student emails to staging email_allowlist, and ensure their Firebase staging ID tokens are valid and active.`,
+      );
+    }
+
+    const identity = extractInitializedUserIdentity(outcome.json);
+    if (
+      identity.status !== 'active' ||
+      (identity.accessStatus !== null && identity.accessStatus !== 'active')
+    ) {
+      const safeStatus = sanitizeErrorMessage(
+        identity.status || identity.accessStatus || 'unknown',
+        config.tokens,
+      );
+      throw createGuardError(
+        'STAGING_ACCOUNT_NOT_READY',
+        `Staging preflight account check failed for test account #${accountNumber} (status=${safeStatus}). All ${config.ccu} test accounts must be active before starting load tests.`,
+        config.tokens,
+        `Ensure test account #${accountNumber} is allowlisted/active in staging D1 (not pending, blocked, or awaiting owner bootstrap).`,
+      );
+    }
+
+    if (!identity.userId) {
+      throw createGuardError(
+        'STAGING_USER_ID_MISSING',
+        `Staging preflight /api/auth/initialize response for test account #${accountNumber} is missing a valid user.id.`,
+        config.tokens,
+        'Verify staging Worker returns the standard /api/auth/initialize contract with non-empty user.id for active accounts.',
+      );
+    }
+
+    const existingOwnerIdx = firstAccountByUserId.get(identity.userId);
+    if (existingOwnerIdx !== undefined) {
+      duplicatePairs.push({
+        firstAccount: existingOwnerIdx + 1,
+        duplicateAccount: accountNumber,
+      });
+    } else {
+      firstAccountByUserId.set(identity.userId, idx);
+      verifiedUserIdByIndex.set(idx, identity.userId);
+    }
   }
-  if (!probeInit.ok || probeInit.json?.status !== 'active') {
-    const accountStatus = String(probeInit.json?.status ?? probeInit.errorMessage ?? 'unknown');
-    throw new StagingGuardError(
-      'STAGING_ACCOUNT_NOT_READY',
-      `Staging preflight account check failed for test account #1 (status=${accountStatus}).`,
-      `Prepare staging beforehand: bootstrap staging Owner manually, create a staging class + course + topic, add all ${config.ccu} test student emails to staging email_allowlist, and ensure their Firebase staging ID tokens are valid and active.`,
+
+  if (firstAccountByUserId.size < config.ccu || duplicatePairs.length > 0) {
+    const sampleDup = duplicatePairs
+      .slice(0, 5)
+      .map((p) => `#${p.firstAccount}=#${p.duplicateAccount}`)
+      .join(', ');
+    throw createGuardError(
+      'DUPLICATE_STAGING_USER_ID',
+      `REFUSED: LOAD_TEST_CCU=${config.ccu} requires ${config.ccu} distinct real user IDs, but only ${firstAccountByUserId.size} unique user ID(s) were returned by /api/auth/initialize (duplicate token mappings: ${sampleDup}).`,
+      config.tokens,
+      `Distinct token strings for the same Firebase account are not valid concurrent users. Provision ${config.ccu} separate staging student accounts with distinct Firebase UIDs / D1 user IDs.`,
     );
   }
 
-  const probeTopics = await guardedFetchJson({
-    config,
-    fetchImpl,
-    nowMs,
-    pathname: '/api/topics',
-    method: 'GET',
-    token: config.tokens[0],
-  });
-  if (probeTopics.errorType === 'redirect') {
-    throw new StagingGuardError('REDIRECT_BLOCKED', probeTopics.errorMessage ?? 'Redirect blocked on /api/topics.');
-  }
-  if (!probeTopics.ok || !Array.isArray(probeTopics.json?.topics)) {
-    throw new StagingGuardError(
-      'STAGING_TOPICS_FETCH_FAILED',
-      `Staging preflight GET /api/topics failed (${probeTopics.errorMessage ?? `HTTP ${String(probeTopics.status)}`}).`,
-      'Confirm staging class-course mappings and published topics are prepared before running load tests.',
-    );
+  // ------------------------------------------------------------------
+  // Preflight 4: Verify EVERY user can access targetTopicId via GET /api/topics
+  //   (Must complete BEFORE creating any practice attempt)
+  // ------------------------------------------------------------------
+  const preflightTopicsResults = await mapWithBoundedConcurrency(
+    config.tokens,
+    PREFLIGHT_CONCURRENCY,
+    async (token, idx) => {
+      const outcome = await guardedFetchJson({
+        config,
+        fetchImpl,
+        nowMs,
+        pathname: '/api/topics',
+        method: 'GET',
+        token,
+      });
+      return { idx, outcome };
+    },
+  );
+
+  for (const { idx, outcome } of preflightTopicsResults) {
+    const accountNumber = idx + 1;
+    if (outcome.errorType === 'redirect') {
+      throw createGuardError(
+        'REDIRECT_BLOCKED',
+        outcome.errorMessage ?? `Redirect blocked on /api/topics for account #${accountNumber}.`,
+        config.tokens,
+      );
+    }
+    if (!outcome.ok || !Array.isArray(outcome.json?.topics)) {
+      throw createGuardError(
+        'STAGING_TOPICS_FETCH_FAILED',
+        `Staging preflight GET /api/topics failed for test account #${accountNumber} (${outcome.errorMessage ?? `HTTP ${String(outcome.status)}`}).`,
+        config.tokens,
+        'Confirm staging class-course mappings and published topics are prepared for every test account before running load tests.',
+      );
+    }
   }
 
-  const topics = probeTopics.json.topics as Array<{
-    id?: string;
-    questionCounts?: { total?: number; easy?: number; medium?: number; hard?: number };
-    defaultQuestionCount?: number;
-  }>;
-
+  const firstAccountTopics = (preflightTopicsResults[0].outcome.json?.topics ??
+    []) as StagingTopicSummary[];
   const selectedTopic = config.topicId
-    ? topics.find((t) => t.id === config.topicId)
-    : topics.find((t) => Number(t.questionCounts?.total ?? 0) > 0) ?? topics[0];
+    ? firstAccountTopics.find((t) => t.id === config.topicId)
+    : firstAccountTopics.find((t) => Number(t.questionCounts?.total ?? 0) > 0) ??
+      firstAccountTopics[0];
 
   if (!selectedTopic?.id) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'STAGING_TOPIC_NOT_READY',
       config.topicId
-        ? `Configured LOAD_TEST_TOPIC_ID="${config.topicId}" is not accessible to staging test accounts.`
-        : 'No accessible staging topic found for test accounts.',
+        ? `Configured LOAD_TEST_TOPIC_ID="${config.topicId}" is not accessible to staging test account #1.`
+        : 'No accessible staging topic found for staging test account #1.',
+      config.tokens,
       'Pre-create at least one published course/chapter/lesson/topic mapped to the staging test class with published questions, and optionally set LOAD_TEST_TOPIC_ID.',
     );
   }
 
   const availableQuestions = Number(selectedTopic.questionCounts?.total ?? 0);
   if (selectedTopic.questionCounts && availableQuestions <= 0) {
-    throw new StagingGuardError(
+    throw createGuardError(
       'STAGING_QUESTIONS_NOT_READY',
       `Staging topic "${selectedTopic.id}" has 0 published questions.`,
+      config.tokens,
       'Import and publish questions for the staging test topic before running the load test.',
     );
   }
 
   const targetTopicId = selectedTopic.id;
 
+  // Verify accounts #2..#ccu also have access to targetTopicId
+  for (let i = 1; i < preflightTopicsResults.length; i += 1) {
+    const accountNumber = i + 1;
+    const topicsForUser = (preflightTopicsResults[i].outcome.json?.topics ??
+      []) as StagingTopicSummary[];
+    const matchedTopic = topicsForUser.find((t) => t.id === targetTopicId);
+    if (!matchedTopic) {
+      throw createGuardError(
+        'STAGING_TOPIC_ACCESS_DENIED',
+        `Staging preflight refused: test account #${accountNumber} does not have access to target topic "${targetTopicId}".`,
+        config.tokens,
+        `Ensure all ${config.ccu} staging test accounts belong to an active class mapped to the course containing topic "${targetTopicId}".`,
+      );
+    }
+    if (matchedTopic.questionCounts && Number(matchedTopic.questionCounts.total ?? 0) <= 0) {
+      throw createGuardError(
+        'STAGING_QUESTIONS_NOT_READY',
+        `Staging topic "${targetTopicId}" reports 0 published questions for test account #${accountNumber}.`,
+        config.tokens,
+        'Import and publish questions for the staging test topic before running the load test.',
+      );
+    }
+  }
+
   // ------------------------------------------------------------------
-  // Concurrent Workload Execution across `config.ccu` distinct accounts
+  // Concurrent Workload Execution across `config.ccu` distinct verified users
   // ------------------------------------------------------------------
   const httpStatusDistribution: Record<string, number> = {};
   const allLatencies: number[] = [];
@@ -720,7 +994,9 @@ export async function runStagingLoadTest(
 
   await Promise.all(
     config.tokens.map(async (token, userIdx) => {
-      // 1. Initialize authenticated session
+      const expectedUserId = verifiedUserIdByIndex.get(userIdx);
+
+      // 1. Initialize authenticated session under load
       const initOutcome = trackCall(
         'initialize',
         await guardedFetchJson({
@@ -733,11 +1009,17 @@ export async function runStagingLoadTest(
           body: {},
         }),
       );
-      if (!initOutcome.ok || initOutcome.json?.status !== 'active') {
+      const workloadIdentity = extractInitializedUserIdentity(initOutcome.json);
+      if (
+        !initOutcome.ok ||
+        workloadIdentity.status !== 'active' ||
+        !workloadIdentity.userId ||
+        (expectedUserId && workloadIdentity.userId !== expectedUserId)
+      ) {
         if (initOutcome.ok) {
           dataIntegrityErrors += 1;
           recordError(
-            `User #${userIdx + 1} initialize returned non-active status=${String(initOutcome.json?.status)}`,
+            `User #${userIdx + 1} initialize returned unexpected status=${workloadIdentity.status || 'unknown'} or mismatched user.id`,
           );
         }
         return;
@@ -896,6 +1178,7 @@ export async function runStagingLoadTest(
     redirectErrors === 0 &&
     dataIntegrityErrors === 0 &&
     foreignKeyErrorCount === 0 &&
+    firstAccountByUserId.size === config.ccu &&
     attemptsCreated === config.ccu &&
     attemptsSubmitted === config.ccu &&
     validResultsCount === config.ccu;
@@ -910,6 +1193,7 @@ export async function runStagingLoadTest(
     },
     targetHostname: config.hostname,
     ccu: config.ccu,
+    distinctUserIdsVerified: firstAccountByUserId.size,
     topicId: targetTopicId,
     elapsedMs,
     totalRequests,
@@ -936,33 +1220,41 @@ export async function runStagingLoadTest(
   };
 }
 
+export function formatStagingCliError(
+  err: unknown,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const tokens = extractTokensFromEnvForRedaction(env);
+  if (err instanceof StagingGuardError) {
+    const payload = JSON.stringify(
+      {
+        status: 'REFUSED',
+        code: err.code,
+        message: sanitizeErrorMessage(err.message, tokens),
+        ...(err.guidance ? { guidance: sanitizeErrorMessage(err.guidance, tokens) } : {}),
+      },
+      null,
+      2,
+    );
+    return sanitizeErrorMessage(payload, tokens);
+  }
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  return sanitizeErrorMessage(
+    `Staging load test runner aborted unexpectedly: ${rawMessage}`,
+    tokens,
+  );
+}
+
 async function main(): Promise<void> {
   try {
     const report = await runStagingLoadTest();
-    console.log(JSON.stringify(report, null, 2));
+    const tokens = extractTokensFromEnvForRedaction(process.env);
+    console.log(sanitizeErrorMessage(JSON.stringify(report, null, 2), tokens));
     if (report.status !== 'PASS') {
       process.exit(1);
     }
   } catch (err) {
-    if (err instanceof StagingGuardError) {
-      console.error(
-        JSON.stringify(
-          {
-            status: 'REFUSED',
-            code: err.code,
-            message: err.message,
-            ...(err.guidance ? { guidance: err.guidance } : {}),
-          },
-          null,
-          2,
-        ),
-      );
-      process.exit(1);
-    }
-    console.error(
-      'Staging load test runner aborted unexpectedly:',
-      err instanceof Error ? err.message : String(err),
-    );
+    console.error(formatStagingCliError(err, process.env));
     process.exit(1);
   }
 }
