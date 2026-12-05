@@ -45,6 +45,8 @@ function getStatusAccent(
   }
 }
 
+const IS_PRODUCTION_BUILD = import.meta.env.VITE_APP_MODE === 'production';
+
 export function LoginPage() {
   const {
     isDemoMode,
@@ -55,6 +57,7 @@ export function LoginPage() {
     signOut,
     resetDemoData,
   } = useAppServices();
+  const showDemoUi = !IS_PRODUCTION_BUILD && isDemoMode;
   const navigate = useNavigate();
 
   const [customEmail, setCustomEmail] = useState('');
@@ -206,7 +209,7 @@ export function LoginPage() {
                   1. Xác thực (Authentication)
                 </h3>
                 <p className="mt-1 text-sm text-[#5A6B68]">
-                  {isDemoMode
+                  {showDemoUi
                     ? 'Định danh người dùng qua địa chỉ email Google. Ở bản Demo, bước này được mô phỏng bằng chọn tài khoản hoặc nhập email.'
                     : 'Xác thực an toàn bằng tài khoản Google thông qua Firebase Authentication.'}
                 </p>
@@ -227,14 +230,14 @@ export function LoginPage() {
                   aria-hidden="true"
                 />
                 <span>
-                  {isDemoMode
+                  {showDemoUi
                     ? 'Không lưu mật khẩu, không dùng Google OAuth thật. Dữ liệu làm bài, autosave và danh sách duyệt được lưu cục bộ để kiểm thử nghiệp vụ.'
                     : 'Không lưu mật khẩu trên máy chủ. Điểm số, đáp án và nhật ký làm bài được chấm và lưu trữ bảo mật trên Cloudflare D1.'}
                 </span>
               </div>
             </div>
 
-            {isDemoMode ? (
+            {showDemoUi ? (
               <div className="mt-6">
                 <button
                   type="button"
@@ -258,7 +261,7 @@ export function LoginPage() {
 
           {/* Right Column */}
           <section className="lg:col-span-7">
-            {!isDemoMode ? (
+            {!showDemoUi ? (
               <div className="rounded-xl border border-[#DFE6E3] bg-white p-6 sm:p-8">
                 {session?.status === 'owner_bootstrap_required' ? (
                   <div>
@@ -470,7 +473,7 @@ export function LoginPage() {
         </div>
       </div>
 
-      {isDemoMode ? (
+      {showDemoUi ? (
         <ConfirmDialog
           open={resetOpen}
           title="Khôi phục dữ liệu Demo?"

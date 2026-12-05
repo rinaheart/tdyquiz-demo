@@ -272,6 +272,10 @@ async function run(): Promise<void> {
       expectedTablesCount?: number;
       presentTablesCount?: number;
       missingTables?: string[];
+      expectedTriggersCount?: number;
+      presentTriggersCount?: number;
+      missingTriggers?: string[];
+      checks?: Record<string, boolean>;
       ready?: boolean;
     };
     assert.equal(
@@ -280,7 +284,10 @@ async function run(): Promise<void> {
       `Expected 200 or 503 for GET /api/ready, got ${readyRes.status}`,
     );
     assert.match(readyCt, /^application\/json\b/i);
-    assert.equal(readyJson.expectedTablesCount, 20);
+    assert.equal(readyJson.expectedTablesCount, 21);
+    assert.equal(readyJson.expectedTriggersCount, 7);
+    assert.equal(typeof readyJson.checks?.schema0003, 'boolean');
+    assert.equal(typeof readyJson.checks?.ownerConfigured, 'boolean');
 
     const authInitUnauthRes = await fetchWithTimeout(`${baseUrl}/api/auth/initialize`, {
       method: 'POST',

@@ -10,6 +10,7 @@
     "build:demo": "vite build --mode demo-app",
     "build:production": "vite build --mode production-app",
     "verify:bundle:production": "tsx scripts/verifyProductionBundle.ts",
+    "verify:config": "tsx scripts/verifyDeploymentConfig.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
@@ -17,7 +18,8 @@
     "d1:migrate:local": "wrangler d1 migrations apply tdyquiz-local-dev --local",
     "d1:migrate:remote": "wrangler d1 migrations apply tdyquiz-prod --remote --config wrangler.production.jsonc",
     "restore:drill:local": "tsx scripts/restoreDrillLocal.ts",
-    "load:test": "tsx scripts/loadTestHarness.ts",
+    "load:test:local": "tsx scripts/loadTestHarness.ts",
+    "load:test:staging": "tsx scripts/loadTestStaging.ts",
     "smoke:worker": "tsx tests/smoke/workerSmoke.ts"
   },
   "dependencies": {

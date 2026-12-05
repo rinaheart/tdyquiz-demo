@@ -10,7 +10,11 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useAppServices } from '../app/providers';
 import { ErrorState, LoadingState } from '../components/common/StateViews';
 import { AppShell } from '../components/layout/AppShell';
-import type { Difficulty, QuizConfig, TopicWithStats } from '../types/domain';
+import type {
+  Difficulty,
+  StartAttemptConfigInput,
+  TopicWithStats,
+} from '../types/domain';
 import {
   DEFAULT_QUIZ_CONFIG,
   DIFFICULTY_LABELS,
@@ -48,6 +52,17 @@ export function TopicPage() {
           setError('Không tìm thấy chủ đề này trong danh mục.');
         } else {
           setTopic(found);
+          setQuestionCount(
+            found.defaultQuestionCount ?? DEFAULT_QUIZ_CONFIG.questionCount,
+          );
+          setRatios({
+            easy:
+              found.defaultRatios?.easy ?? DEFAULT_QUIZ_CONFIG.ratios.easy,
+            medium:
+              found.defaultRatios?.medium ?? DEFAULT_QUIZ_CONFIG.ratios.medium,
+            hard:
+              found.defaultRatios?.hard ?? DEFAULT_QUIZ_CONFIG.ratios.hard,
+          });
         }
       })
       .catch((err) => {
@@ -112,10 +127,9 @@ export function TopicPage() {
     setStartError(null);
     try {
       setStarting(true);
-      const config: QuizConfig = {
+      const config: StartAttemptConfigInput = {
         questionCount,
         ratios,
-        passThresholdPercent: DEFAULT_QUIZ_CONFIG.passThresholdPercent,
       };
       const payload = await dataService.startAttempt({
         topicId: topic.id,
@@ -229,9 +243,12 @@ export function TopicPage() {
                     Cấu hình bài luyện tập (Chế độ Practice)
                   </h2>
                   <p className="mt-0.5 text-xs text-[#5A6B68]">
-                    Mặc định {DEFAULT_QUIZ_CONFIG.questionCount} câu · Trắc
-                    nghiệm 4 lựa chọn · Ngưỡng đạt{' '}
-                    {DEFAULT_QUIZ_CONFIG.passThresholdPercent}%
+                    Mặc định{' '}
+                    {topic.defaultQuestionCount ?? DEFAULT_QUIZ_CONFIG.questionCount}{' '}
+                    câu · Trắc nghiệm 4 lựa chọn · Ngưỡng đạt chuẩn hệ thống{' '}
+                    {topic.defaultPassThresholdPercent ??
+                      DEFAULT_QUIZ_CONFIG.passThresholdPercent}
+                    %
                   </p>
                 </div>
                 <button

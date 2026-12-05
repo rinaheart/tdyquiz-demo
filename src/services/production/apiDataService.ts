@@ -15,6 +15,7 @@ import type {
   LessonSetupInput,
   ManagedClass,
   ManagedQuestion,
+  QuestionImportCommitInput,
   QuestionImportCommitResult,
   QuestionImportPreview,
   QuestionInput,
@@ -34,6 +35,89 @@ import type {
   QuestionListFilter,
 } from '../interfaces/dataService';
 import { ApiClient, ApiClientError } from './apiClient';
+
+export const CLIENT_MAX_IMPORT_ROWS_PER_CHUNK = 40;
+
+export function splitCsvLogicalLines(rawContent: string): string[] {
+  const cleaned = rawContent.replace(/^\uFEFF/, '');
+  const records: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === '"') {
+      if (inQuotes && cleaned[i + 1] === '"') {
+        current += '""';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+        current += ch;
+      }
+    } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
+      if (ch === '\r' && cleaned[i + 1] === '\n') {
+        i += 1;
+      }
+      if (current.trim().length > 0) {
+        records.push(current);
+      }
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim().length > 0) {
+    records.push(current);
+  }
+  return records;
+}
+
+export function splitImportContentIntoChunks(
+  format: 'csv' | 'json',
+  content: string,
+  maxRowsPerChunk = CLIENT_MAX_IMPORT_ROWS_PER_CHUNK,
+): { chunks: string[]; totalRows: number } {
+  const chunkLimit = Math.max(1, Math.floor(maxRowsPerChunk));
+  if (format === 'json') {
+    try {
+      const parsed = JSON.parse(content) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { questions?: unknown[] }).questions)
+          ? (parsed as { questions: unknown[] }).questions
+          : null;
+      if (!list) {
+        return { chunks: [content], totalRows: 0 };
+      }
+      if (list.length <= chunkLimit) {
+        return { chunks: [content], totalRows: list.length };
+      }
+      const chunks: string[] = [];
+      for (let i = 0; i < list.length; i += chunkLimit) {
+        chunks.push(JSON.stringify({ questions: list.slice(i, i + chunkLimit) }));
+      }
+      return { chunks, totalRows: list.length };
+    } catch {
+      return { chunks: [content], totalRows: 0 };
+    }
+  }
+
+  const lines = splitCsvLogicalLines(content);
+  if (lines.length <= 1) {
+    return { chunks: [content], totalRows: 0 };
+  }
+  const header = lines[0];
+  const dataLines = lines.slice(1);
+  if (dataLines.length <= chunkLimit) {
+    return { chunks: [content], totalRows: dataLines.length };
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < dataLines.length; i += chunkLimit) {
+    chunks.push([header, ...dataLines.slice(i, i + chunkLimit)].join('\n'));
+  }
+  return { chunks, totalRows: dataLines.length };
+}
 
 export class ApiDataService implements IDataService {
   private readonly client: ApiClient;
@@ -287,6 +371,7 @@ export class ApiDataService implements IDataService {
   public previewQuestionImport(input: {
     format: 'csv' | 'json';
     content: string;
+    defaultTopicId?: string;
   }): Promise<QuestionImportPreview> {
     return this.client.post<QuestionImportPreview>(
       '/api/teacher/questions/import/preview',
@@ -294,14 +379,107 @@ export class ApiDataService implements IDataService {
     );
   }
 
-  public commitQuestionImport(input: {
-    format: 'csv' | 'json';
-    content: string;
-  }): Promise<QuestionImportCommitResult> {
-    return this.client.post<QuestionImportCommitResult>(
-      '/api/teacher/questions/import/commit',
-      input,
-    );
+  public async commitQuestionImport(
+    input: QuestionImportCommitInput,
+    options?: {
+      onProgress?: (progress: {
+        chunkIndex: number;
+        totalChunks: number;
+        importedSoFar: number;
+        totalRows: number;
+      }) => void;
+    },
+  ): Promise<QuestionImportCommitResult> {
+    const idempotencyKey = input.idempotencyKey ?? crypto.randomUUID();
+    const hasExplicitChunk = input.chunkIndex !== undefined;
+    const { chunks, totalRows } = hasExplicitChunk
+      ? {
+          chunks: [input.content],
+          totalRows: input.totalRows ?? 0,
+        }
+      : splitImportContentIntoChunks(input.format, input.content);
+
+    const totalChunks = input.totalChunks ?? chunks.length;
+    let totalImported = 0;
+    let totalSkipped = 0;
+    let totalBatches = 0;
+    let importJobId: string | undefined;
+    let allDeduplicated = chunks.length > 0;
+
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      const effectiveChunkIndex = hasExplicitChunk ? (input.chunkIndex ?? 0) : idx;
+      let chunkResult: QuestionImportCommitResult | null = null;
+      let lastError: unknown = null;
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          chunkResult = await this.client.post<QuestionImportCommitResult>(
+            '/api/teacher/questions/import/commit',
+            {
+              format: input.format,
+              content: chunks[idx],
+              defaultTopicId: input.defaultTopicId,
+              idempotencyKey,
+              chunkIndex: effectiveChunkIndex,
+              totalChunks,
+              ...(totalRows > 0 ? { totalRows } : {}),
+            },
+          );
+          break;
+        } catch (err) {
+          lastError = err;
+          const retryable =
+            !(err instanceof ApiClientError) ||
+            err.status >= 500 ||
+            err.status === 409;
+          if (!retryable || attempt === 2) {
+            break;
+          }
+        }
+      }
+
+      if (!chunkResult) {
+        const message =
+          lastError instanceof Error
+            ? lastError.message
+            : 'Lỗi kết nối khi nhập dữ liệu.';
+        throw new Error(
+          totalImported > 0
+            ? `Import bị gián đoạn tại phần ${effectiveChunkIndex + 1}/${totalChunks} (${message}). Đã lưu ${totalImported} câu ở các phần trước với idempotencyKey=${idempotencyKey}; thử lại sẽ tự bỏ qua phần đã lưu.`
+            : message,
+        );
+      }
+
+      importJobId = chunkResult.importJobId ?? importJobId;
+      totalImported += chunkResult.chunkImportedCount ?? chunkResult.importedCount;
+      totalSkipped += chunkResult.skippedInvalidCount;
+      totalBatches += chunkResult.chunksCommitted;
+      if (!chunkResult.deduplicated) {
+        allDeduplicated = false;
+      }
+
+      options?.onProgress?.({
+        chunkIndex: effectiveChunkIndex + 1,
+        totalChunks,
+        importedSoFar: totalImported,
+        totalRows: chunkResult.totalRows || totalRows,
+      });
+    }
+
+    return {
+      format: input.format,
+      totalRows: totalRows || totalImported + totalSkipped,
+      importedCount: totalImported,
+      skippedInvalidCount: totalSkipped,
+      chunksCommitted: totalBatches,
+      importJobId,
+      idempotencyKey,
+      chunkIndex: chunks.length > 1 ? chunks.length - 1 : (input.chunkIndex ?? 0),
+      totalChunks,
+      chunkImportedCount: totalImported,
+      deduplicated: allDeduplicated,
+      partial: false,
+    };
   }
 
   public async createClass(input: ClassInput): Promise<ManagedClass> {

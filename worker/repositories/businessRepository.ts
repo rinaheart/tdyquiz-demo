@@ -22,6 +22,7 @@ import type {
   ManagedClass,
   ManagedQuestion,
   Question,
+  QuestionImportCommitInput,
   QuestionImportCommitResult,
   QuestionImportPreview,
   QuestionInput,
@@ -88,7 +89,20 @@ export const EXPECTED_SCHEMA_TABLES: readonly string[] = [
   'attempt_items',
   'attempt_responses',
   'attempt_results',
+  'question_import_jobs',
 ];
+
+export const EXPECTED_SCHEMA_TRIGGERS: readonly string[] = [
+  'trg_system_settings_owner_bootstrap_guard',
+  'trg_system_settings_no_delete_bootstrap_marker',
+  'trg_system_settings_no_update_bootstrap_marker',
+  'trg_audit_logs_no_update',
+  'trg_audit_logs_no_delete',
+  'trg_attempt_results_no_update',
+  'trg_attempt_results_no_delete',
+];
+
+export const MAX_QUESTIONS_PER_COMMIT_REQUEST = 40;
 
 export interface FrozenQuestionSnapshot {
   id: string;
@@ -138,27 +152,97 @@ export async function checkDatabaseReadiness(db: D1DatabaseLike): Promise<{
   tableCount: number;
   expectedTableCount: number;
   missingTables: string[];
+  triggerCount: number;
+  expectedTriggerCount: number;
+  missingTriggers: string[];
+  schema0003Ready: boolean;
+  ownerBootstrapped: boolean;
 }> {
-  const res = await db
-    .prepare(
-      `SELECT name
-       FROM sqlite_master
-       WHERE type = 'table'
-         AND name NOT LIKE 'sqlite_%'
-         AND name NOT LIKE '_cf_%'
-         AND name != 'd1_migrations'`,
-    )
-    .all<{ name: string }>();
+  try {
+    const [tablesRes, triggersRes, attemptsInfo, reqInfo, usersInfo, bootstrapRow] =
+      await Promise.all([
+        db
+          .prepare(
+            `SELECT name
+             FROM sqlite_master
+             WHERE type = 'table'
+               AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE '_cf_%'
+               AND name != 'd1_migrations'`,
+          )
+          .all<{ name: string }>(),
+        db
+          .prepare(
+            `SELECT name
+             FROM sqlite_master
+             WHERE type = 'trigger'`,
+          )
+          .all<{ name: string }>(),
+        db.prepare(`PRAGMA table_info(attempts)`).all<{ name: string }>(),
+        db.prepare(`PRAGMA table_info(access_requests)`).all<{ name: string }>(),
+        db.prepare(`PRAGMA table_info(app_users)`).all<{ name: string }>(),
+        db
+          .prepare(
+            `SELECT
+               EXISTS (SELECT 1 FROM system_settings WHERE key = 'owner_bootstrapped') AS has_marker,
+               EXISTS (SELECT 1 FROM app_users WHERE system_role = 'owner' AND account_status = 'active') AS has_owner`,
+          )
+          .first<{ has_marker: number; has_owner: number }>(),
+      ]);
 
-  const presentSet = new Set((res.results ?? []).map((r) => r.name));
-  const missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !presentSet.has(t));
+    const presentSet = new Set((tablesRes.results ?? []).map((r) => r.name));
+    const missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !presentSet.has(t));
 
-  return {
-    ready: missingTables.length === 0,
-    tableCount: EXPECTED_SCHEMA_TABLES.length - missingTables.length,
-    expectedTableCount: EXPECTED_SCHEMA_TABLES.length,
-    missingTables,
-  };
+    const presentTriggers = new Set((triggersRes.results ?? []).map((r) => r.name));
+    const missingTriggers = EXPECTED_SCHEMA_TRIGGERS.filter(
+      (trg) => !presentTriggers.has(trg),
+    );
+
+    const attemptCols = new Set((attemptsInfo.results ?? []).map((r) => r.name));
+    const reqCols = new Set((reqInfo.results ?? []).map((r) => r.name));
+    const userCols = new Set((usersInfo.results ?? []).map((r) => r.name));
+
+    const schema0003Ready =
+      presentSet.has('question_import_jobs') &&
+      attemptCols.has('submission_started_at') &&
+      attemptCols.has('submission_lease_token') &&
+      attemptCols.has('submission_lease_expires_at') &&
+      reqCols.has('decision_nonce') &&
+      userCols.has('block_scope');
+
+    const ownerBootstrapped =
+      Number(bootstrapRow?.has_marker ?? 0) === 1 ||
+      Number(bootstrapRow?.has_owner ?? 0) === 1;
+
+    const ready =
+      missingTables.length === 0 &&
+      missingTriggers.length === 0 &&
+      schema0003Ready;
+
+    return {
+      ready,
+      tableCount: EXPECTED_SCHEMA_TABLES.length - missingTables.length,
+      expectedTableCount: EXPECTED_SCHEMA_TABLES.length,
+      missingTables,
+      triggerCount: EXPECTED_SCHEMA_TRIGGERS.length - missingTriggers.length,
+      expectedTriggerCount: EXPECTED_SCHEMA_TRIGGERS.length,
+      missingTriggers,
+      schema0003Ready,
+      ownerBootstrapped,
+    };
+  } catch {
+    return {
+      ready: false,
+      tableCount: 0,
+      expectedTableCount: EXPECTED_SCHEMA_TABLES.length,
+      missingTables: [...EXPECTED_SCHEMA_TABLES],
+      triggerCount: 0,
+      expectedTriggerCount: EXPECTED_SCHEMA_TRIGGERS.length,
+      missingTriggers: [...EXPECTED_SCHEMA_TRIGGERS],
+      schema0003Ready: false,
+      ownerBootstrapped: false,
+    };
+  }
 }
 
 function assertTeacherOrOwner(principal: VerifiedPrincipal): void {
@@ -747,6 +831,98 @@ export async function listAllowlistEntries(
     }));
 }
 
+async function hasOtherActiveClassMembership(
+  db: D1DatabaseLike,
+  userId: string,
+  excludedClassIds: string[],
+): Promise<boolean> {
+  const activeRows = await db
+    .prepare(
+      `SELECT cm.class_id
+       FROM class_memberships cm
+       INNER JOIN classes c ON c.id = cm.class_id
+       WHERE cm.user_id = ?1
+         AND cm.membership_status = 'active'
+         AND c.is_archived = 0`,
+    )
+    .bind(userId)
+    .all<{ class_id: string }>();
+
+  const excluded = new Set(excludedClassIds);
+  return (activeRows.results ?? []).some((r) => !excluded.has(r.class_id));
+}
+
+async function reconcileOldAllowlistMembership(
+  db: D1DatabaseLike,
+  params: {
+    oldEmail: string;
+    oldClassId: string;
+    willActivateAnotherClassForSameUser: boolean;
+    willBlockAccountDirectly: boolean;
+    excludedClassIdsForActiveCheck: string[];
+    nowIso: string;
+  },
+): Promise<D1PreparedStatement[]> {
+  const userRow = await db
+    .prepare(
+      `SELECT id, account_status, block_scope, system_role
+       FROM app_users
+       WHERE email = ?1
+       LIMIT 1`,
+    )
+    .bind(params.oldEmail)
+    .first<{
+      id: string;
+      account_status: AccessStatus;
+      block_scope: string | null;
+      system_role: UserRole;
+    }>();
+
+  if (!userRow) {
+    return [];
+  }
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE class_memberships
+         SET membership_status = 'suspended',
+             updated_at = ?3
+         WHERE user_id = ?1 AND class_id = ?2`,
+      )
+      .bind(userRow.id, params.oldClassId, params.nowIso),
+  ];
+
+  if (
+    userRow.system_role === 'student' &&
+    userRow.account_status !== 'blocked' &&
+    !params.willActivateAnotherClassForSameUser &&
+    !params.willBlockAccountDirectly
+  ) {
+    const stillHasActive = await hasOtherActiveClassMembership(
+      db,
+      userRow.id,
+      params.excludedClassIdsForActiveCheck,
+    );
+    if (!stillHasActive) {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE app_users
+             SET account_status = 'pending',
+                 updated_at = ?2
+             WHERE id = ?1
+               AND system_role = 'student'
+               AND account_status = 'active'`,
+          )
+          .bind(userRow.id, params.nowIso),
+      );
+    }
+  }
+
+  return stmts;
+}
+
 async function syncUserMembershipFromAllowlistChange(
   db: D1DatabaseLike,
   params: {
@@ -758,19 +934,32 @@ async function syncUserMembershipFromAllowlistChange(
     actorUserId: string;
     nowIso: string;
     allowReactivateBlocked?: boolean;
+    additionalExcludedClassIds?: string[];
   },
 ): Promise<D1PreparedStatement[]> {
   const userRow = await db
     .prepare(
-      `SELECT id, account_status, system_role
+      `SELECT id, account_status, block_scope, system_role
        FROM app_users
        WHERE email = ?1
        LIMIT 1`,
     )
     .bind(params.email)
-    .first<{ id: string; account_status: AccessStatus; system_role: UserRole }>();
+    .first<{
+      id: string;
+      account_status: AccessStatus;
+      block_scope: string | null;
+      system_role: UserRole;
+    }>();
 
   if (!userRow) {
+    return [];
+  }
+
+  // Global blocks (block_scope === 'global' or legacy NULL when blocked) CANNOT be bypassed by allowlist actions
+  const isGloballyBlocked =
+    userRow.account_status === 'blocked' && userRow.block_scope !== 'allowlist';
+  if (isGloballyBlocked) {
     return [];
   }
 
@@ -797,16 +986,22 @@ async function syncUserMembershipFromAllowlistChange(
     );
     if (
       userRow.account_status === 'pending' ||
-      (userRow.account_status === 'blocked' && params.allowReactivateBlocked && userRow.system_role === 'student')
+      (userRow.account_status === 'blocked' &&
+        userRow.block_scope === 'allowlist' &&
+        params.allowReactivateBlocked &&
+        userRow.system_role === 'student')
     ) {
       stmts.push(
         db
           .prepare(
             `UPDATE app_users
              SET account_status = 'active',
+                 block_scope = NULL,
                  student_code = COALESCE(student_code, ?2),
                  updated_at = ?3
-             WHERE id = ?1 AND system_role = 'student'`,
+             WHERE id = ?1
+               AND system_role = 'student'
+               AND (account_status = 'pending' OR (account_status = 'blocked' AND block_scope = 'allowlist'))`,
           )
           .bind(userRow.id, params.studentCode ?? null, params.nowIso),
       );
@@ -824,21 +1019,12 @@ async function syncUserMembershipFromAllowlistChange(
         .bind(userRow.id, params.classId, params.nowIso),
     );
 
-    // If a student has no remaining active memberships in other classes, enforce blocked at app_users level
+    // If a student has no remaining active memberships in other classes, enforce allowlist-scoped block
     if (userRow.system_role === 'student') {
-      const otherActive = await db
-        .prepare(
-          `SELECT 1 AS has_other
-           FROM class_memberships cm
-           INNER JOIN classes c ON c.id = cm.class_id
-           WHERE cm.user_id = ?1
-             AND cm.class_id != ?2
-             AND cm.membership_status = 'active'
-             AND c.is_archived = 0
-           LIMIT 1`,
-        )
-        .bind(userRow.id, params.classId)
-        .first<{ has_other: number }>();
+      const otherActive = await hasOtherActiveClassMembership(db, userRow.id, [
+        params.classId,
+        ...(params.additionalExcludedClassIds ?? []),
+      ]);
 
       if (!otherActive) {
         stmts.push(
@@ -846,6 +1032,10 @@ async function syncUserMembershipFromAllowlistChange(
             .prepare(
               `UPDATE app_users
                SET account_status = 'blocked',
+                   block_scope = CASE
+                     WHEN block_scope = 'global' THEN 'global'
+                     ELSE 'allowlist'
+                   END,
                    updated_at = ?2
                WHERE id = ?1 AND system_role = 'student'`,
             )
@@ -856,6 +1046,90 @@ async function syncUserMembershipFromAllowlistChange(
   }
 
   return stmts;
+}
+
+export async function setUserGlobalBlockStatus(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+  targetUserId: string,
+  blocked: boolean,
+): Promise<void> {
+  assertOwnerOnly(principal);
+  if (targetUserId === principal.userId) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Owner không thể tự khóa tài khoản của chính mình.',
+    );
+  }
+
+  const target = await db
+    .prepare(
+      `SELECT id, email, system_role, account_status, block_scope
+       FROM app_users
+       WHERE id = ?1
+       LIMIT 1`,
+    )
+    .bind(targetUserId)
+    .first<{
+      id: string;
+      email: string;
+      system_role: UserRole;
+      account_status: AccessStatus;
+      block_scope: string | null;
+    }>();
+
+  if (!target) {
+    throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy tài khoản người dùng.');
+  }
+  if (target.system_role === 'owner') {
+    throw new ApiHttpError(403, 'FORBIDDEN', 'Không thể khóa tài khoản Owner.');
+  }
+
+  const nowIso = new Date().toISOString();
+  if (blocked) {
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE app_users
+           SET account_status = 'blocked',
+               block_scope = 'global',
+               updated_at = ?2
+           WHERE id = ?1`,
+        )
+        .bind(targetUserId, nowIso),
+      buildAuditLogStatement(db, {
+        actorUserId: principal.userId,
+        actorEmail: principal.email,
+        action: 'USER_GLOBALLY_BLOCKED',
+        targetType: 'user',
+        targetId: targetUserId,
+        metadata: { email: target.email, blockScope: 'global' },
+        createdAt: nowIso,
+      }),
+    ]);
+  } else {
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE app_users
+           SET account_status = 'active',
+               block_scope = NULL,
+               updated_at = ?2
+           WHERE id = ?1`,
+        )
+        .bind(targetUserId, nowIso),
+      buildAuditLogStatement(db, {
+        actorUserId: principal.userId,
+        actorEmail: principal.email,
+        action: 'USER_GLOBALLY_UNBLOCKED',
+        targetType: 'user',
+        targetId: targetUserId,
+        metadata: { email: target.email },
+        createdAt: nowIso,
+      }),
+    ]);
+  }
 }
 
 export async function addAllowlistEntryRecord(
@@ -1145,6 +1419,21 @@ export async function updateAllowlistEntryRecord(
   const nextApprovedAt =
     nextStatus === 'active' ? current.approved_at ?? nowIso : current.approved_at;
 
+  const emailChanged = nextEmail !== current.email;
+  const classChanged = nextClassId !== current.class_id;
+
+  const oldReconcileStmts =
+    emailChanged || classChanged
+      ? await reconcileOldAllowlistMembership(db, {
+          oldEmail: current.email,
+          oldClassId: current.class_id,
+          willActivateAnotherClassForSameUser: !emailChanged && nextStatus === 'active',
+          willBlockAccountDirectly: !emailChanged && nextStatus === 'blocked',
+          excludedClassIdsForActiveCheck: [current.class_id, nextClassId],
+          nowIso,
+        })
+      : [];
+
   const syncStmts = await syncUserMembershipFromAllowlistChange(db, {
     email: nextEmail,
     classId: nextClassId,
@@ -1153,7 +1442,10 @@ export async function updateAllowlistEntryRecord(
     studentCode: nextStudentCode ?? undefined,
     actorUserId: principal.userId,
     nowIso,
-    allowReactivateBlocked: current.status === 'blocked' && nextStatus === 'active',
+    allowReactivateBlocked:
+      nextStatus === 'active' &&
+      (current.status === 'blocked' || emailChanged || classChanged),
+    additionalExcludedClassIds: classChanged && !emailChanged ? [current.class_id] : [],
   });
 
   const auditAction =
@@ -1184,6 +1476,7 @@ export async function updateAllowlistEntryRecord(
         nextApprovedAt,
         nowIso,
       ),
+    ...oldReconcileStmts,
     ...syncStmts,
     buildAuditLogStatement(db, {
       actorUserId: principal.userId,
@@ -1192,7 +1485,9 @@ export async function updateAllowlistEntryRecord(
       targetType: 'allowlist',
       targetId: id,
       metadata: {
+        previousEmail: current.email,
         email: nextEmail,
+        previousClassId: current.class_id,
         classId: nextClassId,
         previousStatus: current.status,
         nextStatus,
@@ -1242,15 +1537,29 @@ export async function removeAllowlistEntryRecord(
   }
 
   const nowIso = new Date().toISOString();
+  const reconcileStmts = await reconcileOldAllowlistMembership(db, {
+    oldEmail: current.email,
+    oldClassId: current.class_id,
+    willActivateAnotherClassForSameUser: false,
+    willBlockAccountDirectly: false,
+    excludedClassIdsForActiveCheck: [current.class_id],
+    nowIso,
+  });
+
   await db.batch([
     db.prepare(`DELETE FROM email_allowlist WHERE id = ?1`).bind(id),
+    ...reconcileStmts,
     buildAuditLogStatement(db, {
       actorUserId: principal.userId,
       actorEmail: principal.email,
       action: 'ALLOWLIST_REMOVED',
       targetType: 'allowlist',
       targetId: id,
-      metadata: { email: current.email, classId: current.class_id },
+      metadata: {
+        email: current.email,
+        classId: current.class_id,
+        membershipSuspended: reconcileStmts.length > 0,
+      },
       createdAt: nowIso,
     }),
   ]);
@@ -1550,8 +1859,13 @@ export async function approveAccessRequestRecord(
     throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy yêu cầu truy cập.');
   }
 
+  // Must authorize BOTH the original requested class AND any override target class
+  await assertClassManagePermission(db, principal, reqRow.requested_class_id);
+
   const targetClassId = overrideClassId?.trim() || reqRow.requested_class_id;
-  await assertClassManagePermission(db, principal, targetClassId);
+  if (targetClassId !== reqRow.requested_class_id) {
+    await assertClassManagePermission(db, principal, targetClassId);
+  }
 
   if (reqRow.status !== 'pending') {
     throw new ApiHttpError(
@@ -1576,8 +1890,16 @@ export async function approveAccessRequestRecord(
 
   const nowIso = new Date().toISOString();
   const allowlistId = crypto.randomUUID();
+  const decisionNonce = crypto.randomUUID();
+  const auditMetadataJson = JSON.stringify({
+    userId: reqRow.user_id,
+    email: reqRow.email,
+    requestedClassId: reqRow.requested_class_id,
+    classId: targetClassId,
+    transferred: targetClassId !== reqRow.requested_class_id,
+  });
 
-  // Conditional atomic batch: only succeeds if access_requests.status is still 'pending'
+  // Single-winner decision_nonce claim: EVERY dependent statement checks ar.decision_nonce
   const [updateReqRes] = await db.batch([
     db
       .prepare(
@@ -1586,39 +1908,74 @@ export async function approveAccessRequestRecord(
              requested_class_id = ?2,
              review_note = ?3,
              reviewed_by_user_id = ?4,
-             reviewed_at = ?5
+             reviewed_at = ?5,
+             decision_nonce = ?6
          WHERE id = ?1
            AND status = 'pending'
          RETURNING id`,
       )
-      .bind(requestId, targetClassId, reviewNote?.trim() ?? null, principal.userId, nowIso),
+      .bind(
+        requestId,
+        targetClassId,
+        reviewNote?.trim() ?? null,
+        principal.userId,
+        nowIso,
+        decisionNonce,
+      ),
     db
       .prepare(
         `INSERT INTO class_memberships (
            id, user_id, class_id, membership_role, membership_status, source, joined_at, updated_at, approved_by_user_id
          )
          SELECT ?1, ?2, ?3, 'student', 'active', 'request_approved', ?4, ?4, ?5
-         WHERE changes() = 1
+         FROM access_requests ar
+         WHERE ar.id = ?6
+           AND ar.status = 'approved'
+           AND ar.decision_nonce = ?7
          ON CONFLICT (user_id, class_id) DO UPDATE SET
            membership_status = 'active',
            source = 'request_approved',
            updated_at = excluded.updated_at,
-           approved_by_user_id = excluded.approved_by_user_id`,
+           approved_by_user_id = excluded.approved_by_user_id
+         WHERE EXISTS (
+           SELECT 1 FROM access_requests ar2
+           WHERE ar2.id = ?6
+             AND ar2.status = 'approved'
+             AND ar2.decision_nonce = ?7
+         )`,
       )
-      .bind(crypto.randomUUID(), reqRow.user_id, targetClassId, nowIso, principal.userId),
+      .bind(
+        crypto.randomUUID(),
+        reqRow.user_id,
+        targetClassId,
+        nowIso,
+        principal.userId,
+        requestId,
+        decisionNonce,
+      ),
     db
       .prepare(
         `INSERT INTO email_allowlist (
            id, email, display_name, student_code, class_id, status, created_at, updated_at, approved_at, added_by_user_id
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, ?6, ?7)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, ?6, ?7
+         FROM access_requests ar
+         WHERE ar.id = ?8
+           AND ar.status = 'approved'
+           AND ar.decision_nonce = ?9
          ON CONFLICT (email, class_id) DO UPDATE SET
            display_name = excluded.display_name,
            student_code = COALESCE(excluded.student_code, email_allowlist.student_code),
            status = 'active',
            updated_at = excluded.updated_at,
            approved_at = excluded.approved_at,
-           added_by_user_id = excluded.added_by_user_id`,
+           added_by_user_id = excluded.added_by_user_id
+         WHERE EXISTS (
+           SELECT 1 FROM access_requests ar2
+           WHERE ar2.id = ?8
+             AND ar2.status = 'approved'
+             AND ar2.decision_nonce = ?9
+         )`,
       )
       .bind(
         allowlistId,
@@ -1628,31 +1985,54 @@ export async function approveAccessRequestRecord(
         targetClassId,
         nowIso,
         principal.userId,
+        requestId,
+        decisionNonce,
       ),
     db
       .prepare(
         `UPDATE app_users
          SET account_status = 'active',
+             block_scope = NULL,
              display_name = ?2,
              student_code = COALESCE(?3, student_code),
              updated_at = ?4
          WHERE id = ?1
-           AND account_status = 'pending'`,
+           AND account_status = 'pending'
+           AND EXISTS (
+             SELECT 1 FROM access_requests ar
+             WHERE ar.id = ?5
+               AND ar.status = 'approved'
+               AND ar.decision_nonce = ?6
+           )`,
       )
-      .bind(reqRow.user_id, reqRow.display_name, reqRow.student_code, nowIso),
-    buildAuditLogStatement(db, {
-      actorUserId: principal.userId,
-      actorEmail: principal.email,
-      action: 'ACCESS_REQUEST_APPROVED',
-      targetType: 'access_request',
-      targetId: requestId,
-      metadata: {
-        userId: reqRow.user_id,
-        email: reqRow.email,
-        classId: targetClassId,
-      },
-      createdAt: nowIso,
-    }),
+      .bind(
+        reqRow.user_id,
+        reqRow.display_name,
+        reqRow.student_code,
+        nowIso,
+        requestId,
+        decisionNonce,
+      ),
+    db
+      .prepare(
+        `INSERT INTO audit_logs (
+           id, actor_user_id, actor_email, action, target_type, target_id, metadata_json, created_at
+         )
+         SELECT ?1, ?2, ?3, 'ACCESS_REQUEST_APPROVED', 'access_request', ?4, ?5, ?6
+         FROM access_requests ar
+         WHERE ar.id = ?4
+           AND ar.status = 'approved'
+           AND ar.decision_nonce = ?7`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        principal.userId,
+        principal.email,
+        requestId,
+        auditMetadataJson,
+        nowIso,
+        decisionNonce,
+      ),
   ]);
 
   if (!updateReqRes.results || updateReqRes.results.length === 0) {
@@ -1733,12 +2113,19 @@ export async function rejectAccessRequestRecord(
   if (reqRow.status !== 'pending') {
     throw new ApiHttpError(
       409,
-      'CONFLICT',
+      'REQUEST_ALREADY_REVIEWED',
       'Yêu cầu truy cập này đã được xử lý trước đó, không thể từ chối lại.',
     );
   }
 
   const nowIso = new Date().toISOString();
+  const decisionNonce = crypto.randomUUID();
+  const auditMetadataJson = JSON.stringify({
+    userId: reqRow.user_id,
+    email: reqRow.email,
+    classId: reqRow.requested_class_id,
+  });
+
   const [updateRes] = await db.batch([
     db
       .prepare(
@@ -1746,31 +2133,39 @@ export async function rejectAccessRequestRecord(
          SET status = 'rejected',
              review_note = ?2,
              reviewed_by_user_id = ?3,
-             reviewed_at = ?4
+             reviewed_at = ?4,
+             decision_nonce = ?5
          WHERE id = ?1
            AND status = 'pending'
          RETURNING id`,
       )
-      .bind(requestId, reviewNote?.trim() ?? null, principal.userId, nowIso),
-    buildAuditLogStatement(db, {
-      actorUserId: principal.userId,
-      actorEmail: principal.email,
-      action: 'ACCESS_REQUEST_REJECTED',
-      targetType: 'access_request',
-      targetId: requestId,
-      metadata: {
-        userId: reqRow.user_id,
-        email: reqRow.email,
-        classId: reqRow.requested_class_id,
-      },
-      createdAt: nowIso,
-    }),
+      .bind(requestId, reviewNote?.trim() ?? null, principal.userId, nowIso, decisionNonce),
+    db
+      .prepare(
+        `INSERT INTO audit_logs (
+           id, actor_user_id, actor_email, action, target_type, target_id, metadata_json, created_at
+         )
+         SELECT ?1, ?2, ?3, 'ACCESS_REQUEST_REJECTED', 'access_request', ?4, ?5, ?6
+         FROM access_requests ar
+         WHERE ar.id = ?4
+           AND ar.status = 'rejected'
+           AND ar.decision_nonce = ?7`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        principal.userId,
+        principal.email,
+        requestId,
+        auditMetadataJson,
+        nowIso,
+        decisionNonce,
+      ),
   ]);
 
   if (!updateRes.results || updateRes.results.length === 0) {
     throw new ApiHttpError(
       409,
-      'CONFLICT',
+      'REQUEST_ALREADY_REVIEWED',
       'Yêu cầu truy cập này vừa được xử lý bởi một thao tác đồng thời khác.',
     );
   }
@@ -1793,15 +2188,125 @@ export async function rejectAccessRequestRecord(
 // SLICE 3: COURSE / CHAPTER / LESSON / TOPIC CATALOG & OWNER CONTENT SETUP
 // ============================================================================
 
+async function resolveTeacherManagedCourseIds(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+): Promise<Set<string> | null> {
+  if (principal.role === 'owner') {
+    return null;
+  }
+  if (principal.role !== 'teacher') {
+    return new Set();
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT DISTINCT cc.course_id
+       FROM course_classes cc
+       INNER JOIN classes c ON c.id = cc.class_id
+       INNER JOIN courses co ON co.id = cc.course_id
+       WHERE c.owner_teacher_id = ?1
+         AND c.is_archived = 0
+         AND co.is_archived = 0`,
+    )
+    .bind(principal.userId)
+    .all<{ course_id: string }>();
+
+  return new Set((res.results ?? []).map((r) => r.course_id));
+}
+
+async function assertTeacherCourseManagePermission(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+  courseId: string,
+): Promise<void> {
+  assertTeacherOrOwner(principal);
+  const courseRow = await db
+    .prepare(`SELECT id, is_archived FROM courses WHERE id = ?1 LIMIT 1`)
+    .bind(courseId)
+    .first<{ id: string; is_archived: number }>();
+
+  if (!courseRow || courseRow.is_archived === 1) {
+    throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy môn học.');
+  }
+
+  if (principal.role === 'owner') {
+    return;
+  }
+
+  const managedCourseIds = await resolveTeacherManagedCourseIds(db, principal);
+  if (!managedCourseIds || !managedCourseIds.has(courseId)) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Bạn chỉ có quyền quản lý khóa học gắn với các lớp bạn phụ trách.',
+    );
+  }
+}
+
+async function assertTeacherTopicManagePermission(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+  topicId: string,
+): Promise<void> {
+  assertTeacherOrOwner(principal);
+  const topicRow = await db
+    .prepare(`SELECT id, course_id, is_archived FROM topics WHERE id = ?1 LIMIT 1`)
+    .bind(topicId)
+    .first<{ id: string; course_id: string; is_archived: number }>();
+
+  if (!topicRow || topicRow.is_archived === 1) {
+    throw new ApiHttpError(404, 'NOT_FOUND', 'Chủ đề được chọn không tồn tại.');
+  }
+
+  if (principal.role === 'owner') {
+    return;
+  }
+
+  const managedCourseIds = await resolveTeacherManagedCourseIds(db, principal);
+  if (!managedCourseIds || !managedCourseIds.has(topicRow.course_id)) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Bạn không có quyền quản lý ngân hàng câu hỏi cho chủ đề thuộc lớp khác.',
+    );
+  }
+}
+
 async function resolveAccessibleCourseIds(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
 ): Promise<Set<string>> {
-  if (principal.role === 'owner' || principal.role === 'teacher') {
+  if (principal.role === 'owner') {
     const res = await db
       .prepare(`SELECT id FROM courses WHERE is_archived = 0`)
       .all<{ id: string }>();
     return new Set((res.results ?? []).map((r) => r.id));
+  }
+
+  if (principal.role === 'teacher') {
+    const managed = (await resolveTeacherManagedCourseIds(db, principal)) ?? new Set<string>();
+    if (principal.activeClassIds.length > 0) {
+      const enrolledRes = await db
+        .prepare(
+          `SELECT DISTINCT cc.course_id
+           FROM course_classes cc
+           INNER JOIN courses c ON c.id = cc.course_id
+           INNER JOIN class_memberships cm ON cm.class_id = cc.class_id
+           INNER JOIN classes cl ON cl.id = cm.class_id
+           WHERE cm.user_id = ?1
+             AND cm.membership_status = 'active'
+             AND cl.is_archived = 0
+             AND c.is_published = 1
+             AND c.is_archived = 0`,
+        )
+        .bind(principal.userId)
+        .all<{ course_id: string }>();
+      for (const row of enrolledRes.results ?? []) {
+        managed.add(row.course_id);
+      }
+    }
+    return managed;
   }
 
   if (principal.activeClassIds.length === 0) {
@@ -1870,7 +2375,10 @@ export async function getCatalogForPrincipal(
       .all<{ id: string; chapter_id: string; title: string; summary: string; sort_order: number }>(),
     db
       .prepare(
-        `SELECT id, course_id, chapter_id, lesson_id, title, description, estimated_minutes, sort_order
+        `SELECT
+           id, course_id, chapter_id, lesson_id, title, description, estimated_minutes,
+           default_question_count, default_easy_ratio, default_medium_ratio, default_hard_ratio,
+           default_pass_threshold_percent, sort_order
          FROM topics
          WHERE is_archived = 0 AND is_published = 1
          ORDER BY sort_order ASC, created_at ASC`,
@@ -1883,6 +2391,11 @@ export async function getCatalogForPrincipal(
         title: string;
         description: string;
         estimated_minutes: number;
+        default_question_count: number;
+        default_easy_ratio: number;
+        default_medium_ratio: number;
+        default_hard_ratio: number;
+        default_pass_threshold_percent: number;
         sort_order: number;
       }>(),
   ]);
@@ -1905,6 +2418,13 @@ export async function getCatalogForPrincipal(
       title: t.title,
       description: t.description,
       estimatedMinutes: t.estimated_minutes,
+      defaultQuestionCount: t.default_question_count,
+      defaultRatios: {
+        easy: t.default_easy_ratio,
+        medium: t.default_medium_ratio,
+        hard: t.default_hard_ratio,
+      },
+      defaultPassThresholdPercent: t.default_pass_threshold_percent,
     });
     topicsByLesson.set(t.lesson_id, arr);
   }
@@ -1967,6 +2487,11 @@ export async function listTopicsWithStatsForPrincipal(
            t.title,
            t.description,
            t.estimated_minutes,
+           t.default_question_count,
+           t.default_easy_ratio,
+           t.default_medium_ratio,
+           t.default_hard_ratio,
+           t.default_pass_threshold_percent,
            c.title AS course_title,
            ch.title AS chapter_title,
            l.title AS lesson_title
@@ -1987,6 +2512,11 @@ export async function listTopicsWithStatsForPrincipal(
         title: string;
         description: string;
         estimated_minutes: number;
+        default_question_count: number;
+        default_easy_ratio: number;
+        default_medium_ratio: number;
+        default_hard_ratio: number;
+        default_pass_threshold_percent: number;
         course_title: string;
         chapter_title: string;
         lesson_title: string;
@@ -2063,6 +2593,13 @@ export async function listTopicsWithStatsForPrincipal(
         title: t.title,
         description: t.description,
         estimatedMinutes: t.estimated_minutes,
+        defaultQuestionCount: t.default_question_count,
+        defaultRatios: {
+          easy: t.default_easy_ratio,
+          medium: t.default_medium_ratio,
+          hard: t.default_hard_ratio,
+        },
+        defaultPassThresholdPercent: t.default_pass_threshold_percent,
         courseTitle: t.course_title,
         chapterTitle: t.chapter_title,
         lessonTitle: t.lesson_title,
@@ -2127,6 +2664,29 @@ export async function createCourseRecord(
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Mã môn học và tên môn học không được để trống.');
   }
 
+  const validClassIds = Array.isArray(input.classIds)
+    ? Array.from(
+        new Set(
+          input.classIds
+            .filter((cid): cid is string => typeof cid === 'string' && cid.trim().length > 0)
+            .map((cid) => cid.trim()),
+        ),
+      )
+    : [];
+
+  if (principal.role === 'teacher') {
+    if (validClassIds.length === 0) {
+      throw new ApiHttpError(
+        403,
+        'FORBIDDEN',
+        'Giảng viên phải gắn khóa học mới vào ít nhất một lớp mình phụ trách.',
+      );
+    }
+    for (const cid of validClassIds) {
+      await assertClassManagePermission(db, principal, cid);
+    }
+  }
+
   const existing = await db
     .prepare(`SELECT id FROM courses WHERE upper(code) = ?1 LIMIT 1`)
     .bind(code)
@@ -2149,22 +2709,16 @@ export async function createCourseRecord(
       .bind(courseId, code, title, description, instructorName, principal.userId, nowIso),
   ];
 
-  const validClassIds: string[] = [];
-  if (Array.isArray(input.classIds)) {
-    for (const cid of input.classIds) {
-      if (typeof cid === 'string' && cid.trim()) {
-        validClassIds.push(cid.trim());
-        stmts.push(
-          db
-            .prepare(
-              `INSERT INTO course_classes (course_id, class_id, created_at)
-               VALUES (?1, ?2, ?3)
-               ON CONFLICT (course_id, class_id) DO NOTHING`,
-            )
-            .bind(courseId, cid.trim(), nowIso),
-        );
-      }
-    }
+  for (const cid of validClassIds) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO course_classes (course_id, class_id, created_at)
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT (course_id, class_id) DO NOTHING`,
+        )
+        .bind(courseId, cid, nowIso),
+    );
   }
 
   stmts.push(
@@ -2198,20 +2752,18 @@ export async function setCourseClassMappings(
   courseId: string,
   classIds: string[],
 ): Promise<string[]> {
-  assertTeacherOrOwner(principal);
-
-  const course = await db
-    .prepare(`SELECT id FROM courses WHERE id = ?1 LIMIT 1`)
-    .bind(courseId)
-    .first<{ id: string }>();
-  if (!course) {
-    throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy môn học.');
-  }
+  await assertTeacherCourseManagePermission(db, principal, courseId);
 
   const nowIso = new Date().toISOString();
   const deduped = Array.from(
     new Set((classIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0)),
   );
+
+  if (principal.role === 'teacher') {
+    for (const cid of deduped) {
+      await assertClassManagePermission(db, principal, cid);
+    }
+  }
 
   const stmts: D1PreparedStatement[] = [
     db.prepare(`DELETE FROM course_classes WHERE course_id = ?1`).bind(courseId),
@@ -2257,6 +2809,8 @@ export async function createChapterRecord(
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Thiếu mã khóa học hoặc tên chương.');
   }
 
+  await assertTeacherCourseManagePermission(db, principal, input.courseId);
+
   const chapterId = `chap-${crypto.randomUUID().slice(0, 8)}`;
   const order = input.order && input.order >= 1 ? Math.floor(input.order) : 1;
   const nowIso = new Date().toISOString();
@@ -2289,6 +2843,15 @@ export async function createLessonRecord(
   if (!input.chapterId || !title) {
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Thiếu mã chương hoặc tên bài học.');
   }
+
+  const chapterRow = await db
+    .prepare(`SELECT course_id FROM chapters WHERE id = ?1 LIMIT 1`)
+    .bind(input.chapterId)
+    .first<{ course_id: string }>();
+  if (!chapterRow) {
+    throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy chương học.');
+  }
+  await assertTeacherCourseManagePermission(db, principal, chapterRow.course_id);
 
   const lessonId = `les-${crypto.randomUUID().slice(0, 8)}`;
   const order = input.order && input.order >= 1 ? Math.floor(input.order) : 1;
@@ -2333,6 +2896,60 @@ export async function createTopicRecord(
     );
   }
 
+  await assertTeacherCourseManagePermission(db, principal, input.courseId);
+
+  const defaultQuestionCount =
+    input.defaultQuestionCount !== undefined ? input.defaultQuestionCount : 10;
+  if (
+    !Number.isInteger(defaultQuestionCount) ||
+    defaultQuestionCount < 1 ||
+    defaultQuestionCount > 50
+  ) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Số câu mặc định của chủ đề phải là số nguyên từ 1 đến 50.',
+    );
+  }
+
+  const defaultEasyRatio =
+    input.defaultEasyRatio !== undefined ? input.defaultEasyRatio : 30;
+  const defaultMediumRatio =
+    input.defaultMediumRatio !== undefined ? input.defaultMediumRatio : 50;
+  const defaultHardRatio =
+    input.defaultHardRatio !== undefined ? input.defaultHardRatio : 20;
+  if (
+    !Number.isInteger(defaultEasyRatio) ||
+    !Number.isInteger(defaultMediumRatio) ||
+    !Number.isInteger(defaultHardRatio) ||
+    defaultEasyRatio < 0 ||
+    defaultMediumRatio < 0 ||
+    defaultHardRatio < 0 ||
+    defaultEasyRatio + defaultMediumRatio + defaultHardRatio !== 100
+  ) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Tỷ lệ dễ/trung bình/khó mặc định của chủ đề phải là số nguyên >= 0 và có tổng bằng 100.',
+    );
+  }
+
+  const defaultPassThresholdPercent =
+    input.defaultPassThresholdPercent !== undefined
+      ? input.defaultPassThresholdPercent
+      : 80;
+  if (
+    !Number.isInteger(defaultPassThresholdPercent) ||
+    defaultPassThresholdPercent < 1 ||
+    defaultPassThresholdPercent > 100
+  ) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Ngưỡng điểm đạt mặc định của chủ đề phải là số nguyên từ 1 đến 100.',
+    );
+  }
+
   const topicId = `topic-${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
@@ -2343,7 +2960,7 @@ export async function createTopicRecord(
          default_question_count, default_easy_ratio, default_medium_ratio, default_hard_ratio,
          default_pass_threshold_percent, sort_order, is_published, is_archived, created_at, updated_at
        )
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 10, 30, 50, 20, 80, ?8, 1, 0, ?9, ?9)`,
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, ?14, ?14)`,
     )
     .bind(
       topicId,
@@ -2353,6 +2970,11 @@ export async function createTopicRecord(
       title,
       description,
       estimatedMinutes,
+      defaultQuestionCount,
+      defaultEasyRatio,
+      defaultMediumRatio,
+      defaultHardRatio,
+      defaultPassThresholdPercent,
       order,
       nowIso,
     )
@@ -2366,6 +2988,13 @@ export async function createTopicRecord(
     title,
     description,
     estimatedMinutes,
+    defaultQuestionCount,
+    defaultRatios: {
+      easy: defaultEasyRatio,
+      medium: defaultMediumRatio,
+      hard: defaultHardRatio,
+    },
+    defaultPassThresholdPercent,
   };
 }
 
@@ -2451,28 +3080,35 @@ export async function listQuestionsForTeacher(
   filter?: QuestionListFilter,
 ): Promise<ManagedQuestion[]> {
   assertTeacherOrOwner(principal);
+  const managedCourseIds = await resolveTeacherManagedCourseIds(db, principal);
+  if (managedCourseIds && managedCourseIds.size === 0) {
+    return [];
+  }
 
   const [questionsRes, optionsRes] = await Promise.all([
     db
       .prepare(
         `SELECT
-           id,
-           topic_id,
-           difficulty,
-           stem,
-           correct_option_id,
-           explanation,
-           status,
-           version,
-           external_code,
-           created_at,
-           updated_at
-         FROM questions
-         ORDER BY created_at DESC`,
+           q.id,
+           q.topic_id,
+           t.course_id,
+           q.difficulty,
+           q.stem,
+           q.correct_option_id,
+           q.explanation,
+           q.status,
+           q.version,
+           q.external_code,
+           q.created_at,
+           q.updated_at
+         FROM questions q
+         INNER JOIN topics t ON t.id = q.topic_id
+         ORDER BY q.created_at DESC`,
       )
       .all<{
         id: string;
         topic_id: string;
+        course_id: string;
         difficulty: Difficulty;
         stem: string;
         correct_option_id: string;
@@ -2503,6 +3139,7 @@ export async function listQuestionsForTeacher(
 
   return (questionsRes.results ?? [])
     .filter((q) => {
+      if (managedCourseIds && !managedCourseIds.has(q.course_id)) return false;
       if (filter?.topicId && q.topic_id !== filter.topicId) return false;
       if (filter?.difficulty && q.difficulty !== filter.difficulty) return false;
       if (filter?.status && q.status !== filter.status) return false;
@@ -2538,16 +3175,18 @@ export async function getQuestionForTeacher(
   const q = await db
     .prepare(
       `SELECT
-         id, topic_id, difficulty, stem, correct_option_id, explanation,
-         status, version, external_code, created_at, updated_at
-       FROM questions
-       WHERE id = ?1
+         q.id, q.topic_id, t.course_id, q.difficulty, q.stem, q.correct_option_id, q.explanation,
+         q.status, q.version, q.external_code, q.created_at, q.updated_at
+       FROM questions q
+       INNER JOIN topics t ON t.id = q.topic_id
+       WHERE q.id = ?1
        LIMIT 1`,
     )
     .bind(questionId)
     .first<{
       id: string;
       topic_id: string;
+      course_id: string;
       difficulty: Difficulty;
       stem: string;
       correct_option_id: string;
@@ -2561,6 +3200,17 @@ export async function getQuestionForTeacher(
 
   if (!q) {
     throw new ApiHttpError(404, 'NOT_FOUND', 'Không tìm thấy câu hỏi.');
+  }
+
+  if (principal.role === 'teacher') {
+    const managedCourseIds = await resolveTeacherManagedCourseIds(db, principal);
+    if (!managedCourseIds || !managedCourseIds.has(q.course_id)) {
+      throw new ApiHttpError(
+        403,
+        'FORBIDDEN',
+        'Bạn không có quyền truy cập câu hỏi thuộc khóa học do giảng viên khác phụ trách.',
+      );
+    }
   }
 
   const optsRes = await db
@@ -2596,14 +3246,7 @@ export async function createQuestionRecord(
 ): Promise<ManagedQuestion> {
   assertTeacherOrOwner(principal);
   validateQuestionPayloadForPublishOrSave(input);
-
-  const topicRow = await db
-    .prepare(`SELECT id FROM topics WHERE id = ?1 LIMIT 1`)
-    .bind(input.topicId)
-    .first<{ id: string }>();
-  if (!topicRow) {
-    throw new ApiHttpError(404, 'NOT_FOUND', 'Chủ đề được chọn không tồn tại.');
-  }
+  await assertTeacherTopicManagePermission(db, principal, input.topicId.trim());
 
   const externalCode = input.externalCode?.trim() || undefined;
   if (externalCode) {
@@ -2734,6 +3377,10 @@ export async function updateQuestionRecord(
     correctOptionId: nextCorrect,
     explanation: nextExplanation,
   });
+
+  if (nextTopicId !== current.topicId) {
+    await assertTeacherTopicManagePermission(db, principal, nextTopicId);
+  }
 
   if (nextExternalCode && nextExternalCode !== current.externalCode) {
     const dup = await db
@@ -2887,22 +3534,32 @@ export async function archiveQuestionRecord(
   };
 }
 
-async function loadQuestionImportValidationContext(db: D1DatabaseLike): Promise<{
+async function loadQuestionImportValidationContext(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+): Promise<{
   topicsById: Map<string, TopicLookupInfo>;
+  unauthorizedTopicIds: Set<string>;
   existingExternalCodes: Set<string>;
 }> {
-  const [topicsRes, codesRes] = await Promise.all([
+  const [topicsRes, codesRes, managedCourseIds] = await Promise.all([
     db
-      .prepare(`SELECT id, title FROM topics WHERE is_archived = 0`)
-      .all<{ id: string; title: string }>(),
+      .prepare(`SELECT id, title, course_id FROM topics WHERE is_archived = 0`)
+      .all<{ id: string; title: string; course_id: string }>(),
     db
       .prepare(`SELECT external_code FROM questions WHERE external_code IS NOT NULL`)
       .all<{ external_code: string }>(),
+    resolveTeacherManagedCourseIds(db, principal),
   ]);
 
   const topicsById = new Map<string, TopicLookupInfo>();
+  const unauthorizedTopicIds = new Set<string>();
   for (const t of topicsRes.results ?? []) {
-    topicsById.set(t.id, { id: t.id, title: t.title });
+    if (managedCourseIds !== null && !managedCourseIds.has(t.course_id)) {
+      unauthorizedTopicIds.add(t.id);
+    } else {
+      topicsById.set(t.id, { id: t.id, title: t.title });
+    }
   }
 
   const existingExternalCodes = new Set<string>();
@@ -2912,7 +3569,7 @@ async function loadQuestionImportValidationContext(db: D1DatabaseLike): Promise<
     }
   }
 
-  return { topicsById, existingExternalCodes };
+  return { topicsById, unauthorizedTopicIds, existingExternalCodes };
 }
 
 export async function previewQuestionsImport(
@@ -2925,7 +3582,16 @@ export async function previewQuestionsImport(
   },
 ): Promise<QuestionImportPreview> {
   assertTeacherOrOwner(principal);
-  const ctx = await loadQuestionImportValidationContext(db);
+  const ctx = await loadQuestionImportValidationContext(db, principal);
+
+  if (params.defaultTopicId && ctx.unauthorizedTopicIds.has(params.defaultTopicId.trim())) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Bạn không có quyền nhập câu hỏi vào chủ đề thuộc lớp do giảng viên khác phụ trách.',
+    );
+  }
+
   const preview = validateAndBuildQuestionImportPreview({
     format: params.format,
     content: params.content,
@@ -2933,6 +3599,14 @@ export async function previewQuestionsImport(
     topicsById: ctx.topicsById,
     existingExternalCodes: ctx.existingExternalCodes,
   });
+
+  if (preview.rows.some((r) => r.topicId && ctx.unauthorizedTopicIds.has(r.topicId))) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Tệp nhập chứa câu hỏi trỏ đến chủ đề ngoài phạm vi lớp bạn phụ trách.',
+    );
+  }
 
   return {
     format: preview.format,
@@ -2954,14 +3628,87 @@ export async function previewQuestionsImport(
 export async function commitQuestionsImport(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
-  params: {
-    format: 'csv' | 'json';
-    content: string;
-    defaultTopicId?: string;
-  },
+  params: QuestionImportCommitInput,
 ): Promise<QuestionImportCommitResult> {
   assertTeacherOrOwner(principal);
-  const ctx = await loadQuestionImportValidationContext(db);
+
+  const chunkIndex = params.chunkIndex ?? 0;
+  const totalChunks = params.totalChunks ?? 1;
+  if (
+    !Number.isInteger(chunkIndex) ||
+    chunkIndex < 0 ||
+    !Number.isInteger(totalChunks) ||
+    totalChunks < 1 ||
+    chunkIndex >= totalChunks ||
+    totalChunks > 200
+  ) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Tham số phân đoạn import (chunkIndex / totalChunks) không hợp lệ.',
+    );
+  }
+
+  const trimmedIdempotencyKey = params.idempotencyKey?.trim() || undefined;
+  const effectiveIdempotencyKey = trimmedIdempotencyKey ?? `single-${crypto.randomUUID()}`;
+
+  // 1. Check durable job ledger FIRST so idempotent retries succeed even after external_codes exist in DB
+  const existingJob = trimmedIdempotencyKey
+    ? await db
+        .prepare(
+          `SELECT
+             id, format, status, total_rows, imported_count, skipped_invalid_count,
+             chunks_committed, total_chunks, last_chunk_index, committed_chunk_keys_json
+           FROM question_import_jobs
+           WHERE created_by_user_id = ?1 AND idempotency_key = ?2
+           LIMIT 1`,
+        )
+        .bind(principal.userId, trimmedIdempotencyKey)
+        .first<{
+          id: string;
+          format: 'csv' | 'json';
+          status: 'in_progress' | 'completed' | 'partial' | 'failed';
+          total_rows: number;
+          imported_count: number;
+          skipped_invalid_count: number;
+          chunks_committed: number;
+          total_chunks: number;
+          last_chunk_index: number;
+          committed_chunk_keys_json: string;
+        }>()
+    : null;
+
+  if (existingJob) {
+    const committedChunkKeys = JSON.parse(
+      existingJob.committed_chunk_keys_json || '[]',
+    ) as string[];
+    if (committedChunkKeys.includes(String(chunkIndex))) {
+      return {
+        format: existingJob.format,
+        totalRows: existingJob.total_rows,
+        importedCount: existingJob.imported_count,
+        skippedInvalidCount: existingJob.skipped_invalid_count,
+        chunksCommitted: existingJob.chunks_committed,
+        importJobId: existingJob.id,
+        idempotencyKey: trimmedIdempotencyKey,
+        chunkImportedCount: 0,
+        totalChunks: existingJob.total_chunks,
+        status: existingJob.status,
+        deduplicated: true,
+      };
+    }
+  }
+
+  const ctx = await loadQuestionImportValidationContext(db, principal);
+
+  if (params.defaultTopicId && ctx.unauthorizedTopicIds.has(params.defaultTopicId.trim())) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Bạn không có quyền nhập câu hỏi vào chủ đề thuộc lớp do giảng viên khác phụ trách.',
+    );
+  }
+
   const preview = validateAndBuildQuestionImportPreview({
     format: params.format,
     content: params.content,
@@ -2969,6 +3716,14 @@ export async function commitQuestionsImport(
     topicsById: ctx.topicsById,
     existingExternalCodes: ctx.existingExternalCodes,
   });
+
+  if (preview.rows.some((r) => r.topicId && ctx.unauthorizedTopicIds.has(r.topicId))) {
+    throw new ApiHttpError(
+      403,
+      'FORBIDDEN',
+      'Tệp nhập chứa câu hỏi trỏ đến chủ đề ngoài phạm vi lớp bạn phụ trách.',
+    );
+  }
 
   const validItems = preview.rows
     .filter((r) => r.isValid && r.normalized)
@@ -2988,77 +3743,232 @@ export async function commitQuestionsImport(
     );
   }
 
+  if (validItems.length > MAX_QUESTIONS_PER_COMMIT_REQUEST) {
+    throw new ApiHttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Mỗi lượt commit tối đa ${MAX_QUESTIONS_PER_COMMIT_REQUEST} câu hỏi để đảm bảo giới hạn D1 Worker. Vui lòng chia nhỏ thành nhiều chunk với idempotencyKey.`,
+      {
+        details: {
+          maxQuestionsPerRequest: MAX_QUESTIONS_PER_COMMIT_REQUEST,
+          receivedValidQuestions: validItems.length,
+        },
+      },
+    );
+  }
+
   const nowIso = new Date().toISOString();
+  const jobId = existingJob?.id ?? `imp-${crypto.randomUUID()}`;
+  const declaredTotalRows =
+    typeof params.totalRows === 'number' && Number.isInteger(params.totalRows) && params.totalRows >= preview.totalRows
+      ? params.totalRows
+      : preview.totalRows;
+
+  // Ensure durable job row exists BEFORE inserting chunk rows
+  if (!existingJob) {
+    await db
+      .prepare(
+        `INSERT INTO question_import_jobs (
+           id, created_by_user_id, format, status, total_rows, imported_count, skipped_invalid_count,
+           chunks_committed, total_chunks, last_chunk_index, idempotency_key, committed_chunk_keys_json,
+           errors_json, created_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, 'in_progress', ?4, 0, 0, 0, ?5, -1, ?6, '[]', '[]', ?7, ?7)`,
+      )
+      .bind(
+        jobId,
+        principal.userId,
+        params.format,
+        declaredTotalRows,
+        totalChunks,
+        effectiveIdempotencyKey,
+        nowIso,
+      )
+      .run();
+  }
+
   const QUESTIONS_PER_CHUNK = 8; // 8 questions * 5 stmts (1 question + 4 options) = 40 stmts per batch
-  let chunksCommitted = 0;
+  let subBatchesCommitted = 0;
+  let questionsCommittedInRequest = 0;
 
-  for (let offset = 0; offset < validItems.length; offset += QUESTIONS_PER_CHUNK) {
-    const chunk = validItems.slice(offset, offset + QUESTIONS_PER_CHUNK);
-    const stmts: D1PreparedStatement[] = [];
+  try {
+    for (let offset = 0; offset < validItems.length; offset += QUESTIONS_PER_CHUNK) {
+      const chunk = validItems.slice(offset, offset + QUESTIONS_PER_CHUNK);
+      const stmts: D1PreparedStatement[] = [];
 
-    for (const item of chunk) {
-      const qId = `q-${crypto.randomUUID()}`;
-      stmts.push(
-        db
-          .prepare(
-            `INSERT INTO questions (
-               id, topic_id, difficulty, stem, correct_option_id, explanation,
-               status, version, external_code, created_by_user_id, created_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?10)`,
-          )
-          .bind(
-            qId,
-            item.topicId,
-            item.difficulty,
-            item.stem,
-            item.correctOptionId,
-            item.explanation,
-            item.status,
-            item.externalCode ?? null,
-            principal.userId,
-            nowIso,
-          ),
-      );
-
-      item.options.forEach((opt, idx) => {
+      for (const item of chunk) {
+        const qId = `q-${crypto.randomUUID()}`;
         stmts.push(
           db
             .prepare(
-              `INSERT INTO question_options (question_id, option_id, option_text, sort_order)
-               VALUES (?1, ?2, ?3, ?4)`,
+              `INSERT INTO questions (
+                 id, topic_id, difficulty, stem, correct_option_id, explanation,
+                 status, version, external_code, created_by_user_id, created_at, updated_at
+               )
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?10)`,
             )
-            .bind(qId, opt.id, opt.text, idx + 1),
+            .bind(
+              qId,
+              item.topicId,
+              item.difficulty,
+              item.stem,
+              item.correctOptionId,
+              item.explanation,
+              item.status,
+              item.externalCode ?? null,
+              principal.userId,
+              nowIso,
+            ),
         );
-      });
-    }
 
-    await db.batch(stmts);
-    chunksCommitted += 1;
+        item.options.forEach((opt, idx) => {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO question_options (question_id, option_id, option_text, sort_order)
+                 VALUES (?1, ?2, ?3, ?4)`,
+              )
+              .bind(qId, opt.id, opt.text, idx + 1),
+          );
+        });
+      }
+
+      await db.batch(stmts);
+      subBatchesCommitted += 1;
+      questionsCommittedInRequest += chunk.length;
+    }
+  } catch (err) {
+    const partialImported = (existingJob?.imported_count ?? 0) + questionsCommittedInRequest;
+    const partialChunks = (existingJob?.chunks_committed ?? 0) + subBatchesCommitted;
+    const partialErrorMsg =
+      err instanceof Error ? err.message : 'Lỗi ghi lô câu hỏi vào D1.';
+    const errorRecordJson = JSON.stringify([
+      { chunkIndex, committedInChunk: questionsCommittedInRequest, message: partialErrorMsg },
+    ]);
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE question_import_jobs
+           SET status = ?2,
+               imported_count = imported_count + ?3,
+               chunks_committed = chunks_committed + ?4,
+               errors_json = ?5,
+               updated_at = ?6
+           WHERE id = ?1`,
+        )
+        .bind(
+          jobId,
+          partialImported > 0 ? 'partial' : 'failed',
+          questionsCommittedInRequest,
+          subBatchesCommitted,
+          errorRecordJson,
+          nowIso,
+        ),
+      buildAuditLogStatement(db, {
+        actorUserId: principal.userId,
+        actorEmail: principal.email,
+        action: 'QUESTION_IMPORT_PARTIAL',
+        targetType: 'question',
+        targetId: jobId,
+        metadata: {
+          importJobId: jobId,
+          idempotencyKey: effectiveIdempotencyKey,
+          chunkIndex,
+          totalChunks,
+          committedInRequest: questionsCommittedInRequest,
+          totalImportedSoFar: partialImported,
+        },
+        createdAt: nowIso,
+      }),
+    ]);
+
+    throw new ApiHttpError(
+      409,
+      'CONFLICT',
+      `Nhập dữ liệu gián đoạn ở chunk ${chunkIndex + 1}/${totalChunks}. Đã ghi nhận ${questionsCommittedInRequest} câu hợp lệ trong lượt này.`,
+      {
+        details: {
+          recoverable: true,
+          importJobId: jobId,
+          idempotencyKey: effectiveIdempotencyKey,
+          chunkIndex,
+          totalChunks,
+          committedInRequest: questionsCommittedInRequest,
+          totalImportedSoFar: partialImported,
+          chunksCommitted: partialChunks,
+        },
+      },
+    );
   }
 
-  await buildAuditLogStatement(db, {
-    actorUserId: principal.userId,
-    actorEmail: principal.email,
-    action: 'QUESTION_IMPORTED_CSV_JSON',
-    targetType: 'question',
-    targetId: params.defaultTopicId ?? 'bulk-import',
-    metadata: {
-      format: params.format,
-      totalRows: preview.totalRows,
-      importedCount: validItems.length,
-      skippedInvalidCount: preview.invalidCount,
-      chunksCommitted,
-    },
-    createdAt: nowIso,
-  }).run();
+  const prevChunkKeys = existingJob
+    ? (JSON.parse(existingJob.committed_chunk_keys_json || '[]') as string[])
+    : [];
+  const nextChunkKeys = Array.from(new Set([...prevChunkKeys, String(chunkIndex)]));
+  const nextImportedCount = (existingJob?.imported_count ?? 0) + validItems.length;
+  const nextSkippedCount = (existingJob?.skipped_invalid_count ?? 0) + preview.invalidCount;
+  const nextChunksCommitted = (existingJob?.chunks_committed ?? 0) + subBatchesCommitted;
+  const jobCompleted = nextChunkKeys.length >= (existingJob?.total_chunks ?? totalChunks);
+  const nextJobStatus: 'in_progress' | 'completed' = jobCompleted ? 'completed' : 'in_progress';
+
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE question_import_jobs
+         SET status = ?2,
+             imported_count = ?3,
+             skipped_invalid_count = ?4,
+             chunks_committed = ?5,
+             last_chunk_index = ?6,
+             committed_chunk_keys_json = ?7,
+             updated_at = ?8
+         WHERE id = ?1`,
+      )
+      .bind(
+        jobId,
+        nextJobStatus,
+        nextImportedCount,
+        nextSkippedCount,
+        nextChunksCommitted,
+        chunkIndex,
+        JSON.stringify(nextChunkKeys),
+        nowIso,
+      ),
+    buildAuditLogStatement(db, {
+      actorUserId: principal.userId,
+      actorEmail: principal.email,
+      action: 'QUESTION_IMPORTED_CSV_JSON',
+      targetType: 'question',
+      targetId: params.defaultTopicId ?? jobId,
+      metadata: {
+        importJobId: jobId,
+        idempotencyKey: trimmedIdempotencyKey,
+        format: params.format,
+        chunkIndex,
+        totalChunks,
+        chunkImportedCount: validItems.length,
+        importedCount: nextImportedCount,
+        skippedInvalidCount: nextSkippedCount,
+        chunksCommitted: nextChunksCommitted,
+        status: nextJobStatus,
+      },
+      createdAt: nowIso,
+    }),
+  ]);
 
   return {
     format: params.format,
-    totalRows: preview.totalRows,
-    importedCount: validItems.length,
-    skippedInvalidCount: preview.invalidCount,
-    chunksCommitted,
+    totalRows: existingJob?.total_rows ?? declaredTotalRows,
+    importedCount: nextImportedCount,
+    skippedInvalidCount: nextSkippedCount,
+    chunksCommitted: nextChunksCommitted,
+    importJobId: jobId,
+    ...(trimmedIdempotencyKey ? { idempotencyKey: trimmedIdempotencyKey } : {}),
+    chunkImportedCount: validItems.length,
+    totalChunks: existingJob?.total_chunks ?? totalChunks,
+    status: nextJobStatus,
+    deduplicated: false,
   };
 }
 
@@ -3353,49 +4263,86 @@ export async function startPracticeAttempt(
     }),
   );
 
-  const requestedCount = input.config?.questionCount;
-  const boundedQuestionCount =
-    typeof requestedCount === 'number' &&
-    Number.isInteger(requestedCount) &&
-    requestedCount >= 1 &&
-    requestedCount <= 50
-      ? requestedCount
-      : topicRow.default_question_count || DEFAULT_QUIZ_CONFIG.questionCount;
+  const rawConfig = input.config as Record<string, unknown> | undefined;
+  if (rawConfig !== undefined) {
+    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+      throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Cấu hình bài luyện tập (config) không hợp lệ.');
+    }
+    if (
+      'passThresholdPercent' in rawConfig &&
+      rawConfig.passThresholdPercent !== undefined
+    ) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Ngưỡng điểm đạt (passThresholdPercent) được kiểm soát bởi hệ thống và chủ đề, không cho phép ghi đè từ client.',
+      );
+    }
+  }
 
-  const reqRatios = input.config?.ratios;
-  const hasValidReqRatios =
-    reqRatios &&
-    typeof reqRatios.easy === 'number' &&
-    typeof reqRatios.medium === 'number' &&
-    typeof reqRatios.hard === 'number' &&
-    reqRatios.easy >= 0 &&
-    reqRatios.medium >= 0 &&
-    reqRatios.hard >= 0 &&
-    reqRatios.easy + reqRatios.medium + reqRatios.hard === 100;
+  let boundedQuestionCount =
+    topicRow.default_question_count || DEFAULT_QUIZ_CONFIG.questionCount;
+  if (rawConfig && rawConfig.questionCount !== undefined) {
+    const requestedCount = rawConfig.questionCount;
+    if (
+      typeof requestedCount !== 'number' ||
+      !Number.isFinite(requestedCount) ||
+      !Number.isInteger(requestedCount) ||
+      requestedCount < 1 ||
+      requestedCount > 50
+    ) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Số lượng câu hỏi (questionCount) phải là số nguyên từ 1 đến 50.',
+      );
+    }
+    boundedQuestionCount = requestedCount;
+  }
 
-  const reqThreshold = input.config?.passThresholdPercent;
-  const boundedThreshold =
-    typeof reqThreshold === 'number' &&
-    Number.isInteger(reqThreshold) &&
-    reqThreshold >= 1 &&
-    reqThreshold <= 100
-      ? reqThreshold
-      : topicRow.default_pass_threshold_percent;
+  let finalRatios = {
+    easy: topicRow.default_easy_ratio,
+    medium: topicRow.default_medium_ratio,
+    hard: topicRow.default_hard_ratio,
+  };
+  if (rawConfig && rawConfig.ratios !== undefined) {
+    const reqRatios = rawConfig.ratios as Record<string, unknown> | null;
+    if (
+      !reqRatios ||
+      typeof reqRatios !== 'object' ||
+      Array.isArray(reqRatios) ||
+      typeof reqRatios.easy !== 'number' ||
+      typeof reqRatios.medium !== 'number' ||
+      typeof reqRatios.hard !== 'number' ||
+      !Number.isFinite(reqRatios.easy) ||
+      !Number.isFinite(reqRatios.medium) ||
+      !Number.isFinite(reqRatios.hard) ||
+      !Number.isInteger(reqRatios.easy) ||
+      !Number.isInteger(reqRatios.medium) ||
+      !Number.isInteger(reqRatios.hard) ||
+      reqRatios.easy < 0 ||
+      reqRatios.medium < 0 ||
+      reqRatios.hard < 0 ||
+      reqRatios.easy + reqRatios.medium + reqRatios.hard !== 100
+    ) {
+      throw new ApiHttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Tỷ lệ phân bố độ khó (ratios) phải gồm 3 số nguyên không âm (easy, medium, hard) có tổng đúng bằng 100.',
+      );
+    }
+    finalRatios = {
+      easy: reqRatios.easy,
+      medium: reqRatios.medium,
+      hard: reqRatios.hard,
+    };
+  }
 
   const config: QuizConfig = {
     questionCount: boundedQuestionCount,
-    ratios: hasValidReqRatios
-      ? {
-          easy: reqRatios.easy,
-          medium: reqRatios.medium,
-          hard: reqRatios.hard,
-        }
-      : {
-          easy: topicRow.default_easy_ratio,
-          medium: topicRow.default_medium_ratio,
-          hard: topicRow.default_hard_ratio,
-        },
-    passThresholdPercent: boundedThreshold,
+    ratios: finalRatios,
+    // Official institutional threshold comes STRICTLY from topics.default_pass_threshold_percent
+    passThresholdPercent: topicRow.default_pass_threshold_percent,
   };
 
   let blueprint;
@@ -3547,6 +4494,9 @@ export async function saveAttemptResponseMonotonic(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
   input: SaveResponseInput,
+  options?: {
+    beforeMutationHook?: () => Promise<void>;
+  },
 ): Promise<SaveResponseResult> {
   if (
     typeof input.clientRevision !== 'number' ||
@@ -3563,13 +4513,18 @@ export async function saveAttemptResponseMonotonic(
 
   const attemptRow = await db
     .prepare(
-      `SELECT id, user_id, status
+      `SELECT id, user_id, status, submission_started_at
        FROM attempts
        WHERE id = ?1
        LIMIT 1`,
     )
     .bind(input.attemptId)
-    .first<{ id: string; user_id: string; status: 'in_progress' | 'submitted' }>();
+    .first<{
+      id: string;
+      user_id: string;
+      status: 'in_progress' | 'submitted';
+      submission_started_at: string | null;
+    }>();
 
   if (!attemptRow) {
     throw new ApiHttpError(
@@ -3587,11 +4542,11 @@ export async function saveAttemptResponseMonotonic(
     );
   }
 
-  if (attemptRow.status !== 'in_progress') {
+  if (attemptRow.status !== 'in_progress' || attemptRow.submission_started_at !== null) {
     throw new ApiHttpError(
       409,
       'ATTEMPT_NOT_IN_PROGRESS',
-      'Bài làm đã được nộp, không thể thay đổi câu trả lời.',
+      'Bài làm đang được nộp hoặc đã hoàn tất, không thể thay đổi câu trả lời.',
     );
   }
 
@@ -3630,43 +4585,36 @@ export async function saveAttemptResponseMonotonic(
     canonicalSelectedOptionId = matchedOpt.id;
   }
 
-  const nowIso = new Date().toISOString();
-
-  const existingBefore = await db
-    .prepare(
-      `SELECT selected_option_id, revision, saved_at
-       FROM attempt_responses
-       WHERE attempt_id = ?1 AND question_id = ?2
-       LIMIT 1`,
-    )
-    .bind(input.attemptId, input.questionId)
-    .first<{ selected_option_id: string | null; revision: number; saved_at: string }>();
-
-  if (existingBefore && input.clientRevision <= existingBefore.revision) {
-    return {
-      applied: false,
-      stale: true,
-      response: {
-        attemptId: input.attemptId,
-        questionId: input.questionId,
-        selectedOptionId: existingBefore.selected_option_id,
-        revision: existingBefore.revision,
-        savedAt: existingBefore.saved_at,
-      },
-    };
+  if (options?.beforeMutationHook) {
+    await options.beforeMutationHook();
   }
 
-  await db
+  const nowIso = new Date().toISOString();
+
+  // SQL-level finalization lock gate: refuses inserts AND updates if submission_started_at IS NOT NULL or status != 'in_progress'
+  const upsertRes = await db
     .prepare(
       `INSERT INTO attempt_responses (
          attempt_id, question_id, selected_option_id, revision, saved_at
        )
-       VALUES (?1, ?2, ?3, ?4, ?5)
+       SELECT ?1, ?2, ?3, ?4, ?5
+       FROM attempts a
+       WHERE a.id = ?1
+         AND a.user_id = ?6
+         AND a.status = 'in_progress'
+         AND a.submission_started_at IS NULL
        ON CONFLICT (attempt_id, question_id) DO UPDATE SET
          selected_option_id = excluded.selected_option_id,
          revision = excluded.revision,
          saved_at = excluded.saved_at
-       WHERE excluded.revision > attempt_responses.revision`,
+       WHERE excluded.revision > attempt_responses.revision
+         AND EXISTS (
+           SELECT 1 FROM attempts a2
+           WHERE a2.id = ?1
+             AND a2.user_id = ?6
+             AND a2.status = 'in_progress'
+             AND a2.submission_started_at IS NULL
+         )`,
     )
     .bind(
       input.attemptId,
@@ -3674,30 +4622,67 @@ export async function saveAttemptResponseMonotonic(
       canonicalSelectedOptionId,
       input.clientRevision,
       nowIso,
+      principal.userId,
     )
     .run();
 
-  const storedAfter = await db
-    .prepare(
-      `SELECT selected_option_id, revision, saved_at
-       FROM attempt_responses
-       WHERE attempt_id = ?1 AND question_id = ?2
-       LIMIT 1`,
-    )
-    .bind(input.attemptId, input.questionId)
-    .first<{ selected_option_id: string | null; revision: number; saved_at: string }>();
+  const changesCount = Number(upsertRes.meta?.changes ?? 0);
 
-  const applied = Boolean(storedAfter && storedAfter.revision === input.clientRevision);
+  if (changesCount === 0) {
+    const postAttempt = await db
+      .prepare(
+        `SELECT status, submission_started_at
+         FROM attempts
+         WHERE id = ?1 AND user_id = ?2
+         LIMIT 1`,
+      )
+      .bind(input.attemptId, principal.userId)
+      .first<{ status: 'in_progress' | 'submitted'; submission_started_at: string | null }>();
+
+    if (
+      !postAttempt ||
+      postAttempt.status !== 'in_progress' ||
+      postAttempt.submission_started_at !== null
+    ) {
+      throw new ApiHttpError(
+        409,
+        'ATTEMPT_NOT_IN_PROGRESS',
+        'Bài làm đã khóa để nộp hoặc đã hoàn tất, câu trả lời gửi sau không được ghi nhận.',
+      );
+    }
+
+    const storedAfter = await db
+      .prepare(
+        `SELECT selected_option_id, revision, saved_at
+         FROM attempt_responses
+         WHERE attempt_id = ?1 AND question_id = ?2
+         LIMIT 1`,
+      )
+      .bind(input.attemptId, input.questionId)
+      .first<{ selected_option_id: string | null; revision: number; saved_at: string }>();
+
+    return {
+      applied: false,
+      stale: true,
+      response: {
+        attemptId: input.attemptId,
+        questionId: input.questionId,
+        selectedOptionId: storedAfter?.selected_option_id ?? null,
+        revision: storedAfter?.revision ?? input.clientRevision,
+        savedAt: storedAfter?.saved_at ?? nowIso,
+      },
+    };
+  }
 
   return {
-    applied,
-    stale: !applied,
+    applied: true,
+    stale: false,
     response: {
       attemptId: input.attemptId,
       questionId: input.questionId,
-      selectedOptionId: storedAfter?.selected_option_id ?? canonicalSelectedOptionId,
-      revision: storedAfter?.revision ?? input.clientRevision,
-      savedAt: storedAfter?.saved_at ?? nowIso,
+      selectedOptionId: canonicalSelectedOptionId,
+      revision: input.clientRevision,
+      savedAt: nowIso,
     },
   };
 }
@@ -3707,16 +4692,24 @@ export async function toggleAttemptQuestionFlag(
   principal: VerifiedPrincipal,
   attemptId: string,
   questionId: string,
+  options?: {
+    beforeMutationHook?: () => Promise<void>;
+  },
 ): Promise<string[]> {
   const attemptRow = await db
     .prepare(
-      `SELECT id, user_id, status
+      `SELECT id, user_id, status, submission_started_at
        FROM attempts
        WHERE id = ?1
        LIMIT 1`,
     )
     .bind(attemptId)
-    .first<{ id: string; user_id: string; status: 'in_progress' | 'submitted' }>();
+    .first<{
+      id: string;
+      user_id: string;
+      status: 'in_progress' | 'submitted';
+      submission_started_at: string | null;
+    }>();
 
   if (!attemptRow) {
     throw new ApiHttpError(
@@ -3734,11 +4727,11 @@ export async function toggleAttemptQuestionFlag(
     );
   }
 
-  if (attemptRow.status !== 'in_progress') {
+  if (attemptRow.status !== 'in_progress' || attemptRow.submission_started_at !== null) {
     throw new ApiHttpError(
       409,
       'ATTEMPT_NOT_IN_PROGRESS',
-      'Bài làm đã được nộp, không thể thay đổi đánh dấu câu hỏi.',
+      'Bài làm đang được nộp hoặc đã hoàn tất, không thể thay đổi đánh dấu câu hỏi.',
     );
   }
 
@@ -3756,14 +4749,34 @@ export async function toggleAttemptQuestionFlag(
     throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Câu hỏi không thuộc bài làm hiện tại.');
   }
 
-  await db
+  if (options?.beforeMutationHook) {
+    await options.beforeMutationHook();
+  }
+
+  const updateRes = await db
     .prepare(
       `UPDATE attempt_items
        SET is_flagged = CASE WHEN is_flagged = 1 THEN 0 ELSE 1 END
-       WHERE attempt_id = ?1 AND question_id = ?2`,
+       WHERE attempt_id = ?1
+         AND question_id = ?2
+         AND EXISTS (
+           SELECT 1 FROM attempts a
+           WHERE a.id = ?1
+             AND a.user_id = ?3
+             AND a.status = 'in_progress'
+             AND a.submission_started_at IS NULL
+         )`,
     )
-    .bind(attemptId, questionId)
+    .bind(attemptId, questionId, principal.userId)
     .run();
+
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    throw new ApiHttpError(
+      409,
+      'ATTEMPT_NOT_IN_PROGRESS',
+      'Bài làm đã khóa để nộp hoặc đã hoàn tất, không thể cập nhật đánh dấu câu hỏi.',
+    );
+  }
 
   const flaggedRes = await db
     .prepare(
@@ -3852,12 +4865,26 @@ async function readStoredAttemptResultPayload(
   };
 }
 
-export async function submitPracticeAttempt(
+const DEFAULT_SUBMISSION_LEASE_TTL_MS = 15_000;
+
+export async function submitPracticeAttemptWithOptions(
   db: D1DatabaseLike,
   principal: VerifiedPrincipal,
   attemptId: string,
+  options?: {
+    leaseTtlMs?: number;
+    maxWaitPolls?: number;
+    pollIntervalMs?: number;
+    failAfterLeaseAcquire?: boolean;
+    nowMs?: () => number;
+  },
 ): Promise<AttemptResultPayload> {
-  const attemptRow = await db
+  const getNowMs = options?.nowMs ?? (() => Date.now());
+  const leaseTtlMs = options?.leaseTtlMs ?? DEFAULT_SUBMISSION_LEASE_TTL_MS;
+  const maxWaitPolls = options?.maxWaitPolls ?? 10;
+  const pollIntervalMs = options?.pollIntervalMs ?? 25;
+
+  const attemptMeta = await db
     .prepare(
       `SELECT
          a.id,
@@ -3888,7 +4915,7 @@ export async function submitPracticeAttempt(
       course_title: string;
     }>();
 
-  if (!attemptRow) {
+  if (!attemptMeta) {
     throw new ApiHttpError(
       404,
       'NOT_FOUND',
@@ -3896,7 +4923,7 @@ export async function submitPracticeAttempt(
     );
   }
 
-  if (attemptRow.user_id !== principal.userId) {
+  if (attemptMeta.user_id !== principal.userId) {
     throw new ApiHttpError(
       403,
       'FORBIDDEN',
@@ -3904,15 +4931,72 @@ export async function submitPracticeAttempt(
     );
   }
 
-  // Idempotent return if already submitted
-  if (attemptRow.status === 'submitted') {
+  if (attemptMeta.status === 'submitted') {
     const existingResult = await readStoredAttemptResultPayload(db, attemptId, principal.userId);
     if (existingResult) {
       return existingResult;
     }
   }
 
-  // Read frozen snapshots from attempt_items and saved responses
+  // Acquire exclusive finalization lease BEFORE reading attempt_items/attempt_responses
+  let acquiredLeaseToken: string | null = null;
+  for (let poll = 0; poll <= maxWaitPolls; poll += 1) {
+    const nowMs = getNowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseExpiresIso = new Date(nowMs + leaseTtlMs).toISOString();
+    const candidateToken = crypto.randomUUID();
+
+    const claimRes = await db
+      .prepare(
+        `UPDATE attempts
+         SET submission_started_at = COALESCE(submission_started_at, ?3),
+             submission_lease_token = ?4,
+             submission_lease_expires_at = ?5
+         WHERE id = ?1
+           AND user_id = ?2
+           AND status = 'in_progress'
+           AND (
+             submission_started_at IS NULL
+             OR submission_lease_expires_at IS NULL
+             OR submission_lease_expires_at <= ?3
+           )
+         RETURNING id, submission_lease_token`,
+      )
+      .bind(attemptId, principal.userId, nowIso, candidateToken, leaseExpiresIso)
+      .all<{ id: string; submission_lease_token: string }>();
+
+    if (claimRes.results && claimRes.results.length > 0) {
+      acquiredLeaseToken = candidateToken;
+      break;
+    }
+
+    const existingResult = await readStoredAttemptResultPayload(db, attemptId, principal.userId);
+    if (existingResult) {
+      return existingResult;
+    }
+
+    if (poll < maxWaitPolls && pollIntervalMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  if (!acquiredLeaseToken) {
+    const lateResult = await readStoredAttemptResultPayload(db, attemptId, principal.userId);
+    if (lateResult) {
+      return lateResult;
+    }
+    throw new ApiHttpError(
+      409,
+      'ATTEMPT_FINALIZING',
+      'Bài làm đang được hệ thống chấm và hoàn tất, vui lòng thử lại sau giây lát.',
+    );
+  }
+
+  if (options?.failAfterLeaseAcquire) {
+    throw new Error('SIMULATED_FINALIZATION_CRASH_AFTER_LEASE');
+  }
+
+  // Lease is active and submission_started_at IS NOT NULL: no new responses/flags can write now.
   const [itemsRes, responsesRes] = await Promise.all([
     db
       .prepare(
@@ -3983,32 +5067,32 @@ export async function submitPracticeAttempt(
     savedAt: r.saved_at,
   }));
 
-  const config = JSON.parse(attemptRow.config_json) as QuizConfig;
-  const submittedAt = new Date().toISOString();
+  const config = JSON.parse(attemptMeta.config_json) as QuizConfig;
+  const submittedAt = new Date(getNowMs()).toISOString();
 
   const graded = gradeAttempt({
     attempt: {
-      id: attemptRow.id,
-      userId: attemptRow.user_id,
-      topicId: attemptRow.topic_id,
+      id: attemptMeta.id,
+      userId: attemptMeta.user_id,
+      topicId: attemptMeta.topic_id,
       questionIds,
       optionOrders,
       flaggedQuestionIds,
       config,
       status: 'in_progress',
-      startedAt: attemptRow.started_at,
+      startedAt: attemptMeta.started_at,
       submittedAt: null,
     },
-    topicTitle: attemptRow.topic_title,
-    courseTitle: attemptRow.course_title,
+    topicTitle: attemptMeta.topic_title,
+    courseTitle: attemptMeta.course_title,
     // Grade strictly against the frozen question snapshots, NEVER live mutable questions table
     questionBank: frozenQuestionBank,
     responses,
     submittedAt,
   });
 
-  // Conditional atomic transition in_progress -> submitted + insert attempt_results
-  await db.batch([
+  // Conditional atomic transition guarded by submission_lease_token + status='in_progress'
+  const [finalizeRes] = await db.batch([
     db
       .prepare(
         `UPDATE attempts
@@ -4017,9 +5101,10 @@ export async function submitPracticeAttempt(
          WHERE id = ?1
            AND user_id = ?2
            AND status = 'in_progress'
+           AND submission_lease_token = ?4
          RETURNING id`,
       )
-      .bind(attemptId, principal.userId, submittedAt),
+      .bind(attemptId, principal.userId, submittedAt, acquiredLeaseToken),
     db
       .prepare(
         `INSERT INTO attempt_results (
@@ -4041,13 +5126,13 @@ export async function submitPracticeAttempt(
          WHERE a.id = ?1
            AND a.user_id = ?2
            AND a.status = 'submitted'
-           AND changes() = 1
+           AND a.submission_lease_token = ?13
          ON CONFLICT (attempt_id) DO NOTHING`,
       )
       .bind(
         attemptId,
         principal.userId,
-        attemptRow.topic_id,
+        attemptMeta.topic_id,
         graded.totalQuestions,
         graded.correctCount,
         graded.incorrectCount,
@@ -4057,15 +5142,32 @@ export async function submitPracticeAttempt(
         graded.passed ? 1 : 0,
         JSON.stringify(graded.items),
         submittedAt,
+        acquiredLeaseToken,
       ),
   ]);
 
   const storedResult = await readStoredAttemptResultPayload(db, attemptId, principal.userId);
-  if (!storedResult) {
-    throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Không thể lưu kết quả chấm điểm bài làm.');
+  if (storedResult) {
+    return storedResult;
   }
 
-  return storedResult;
+  if (!finalizeRes.results || finalizeRes.results.length === 0) {
+    throw new ApiHttpError(
+      409,
+      'ATTEMPT_FINALIZING',
+      'Phiên nộp bài vừa bị thay thế bởi yêu cầu khôi phục mới hơn, vui lòng tải lại kết quả.',
+    );
+  }
+
+  throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Không thể lưu kết quả chấm điểm bài làm.');
+}
+
+export async function submitPracticeAttempt(
+  db: D1DatabaseLike,
+  principal: VerifiedPrincipal,
+  attemptId: string,
+): Promise<AttemptResultPayload> {
+  return submitPracticeAttemptWithOptions(db, principal, attemptId);
 }
 
 export async function getAttemptResultForPrincipal(

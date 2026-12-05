@@ -91,6 +91,9 @@ export interface Topic {
   title: string;
   description: string;
   estimatedMinutes: number;
+  defaultQuestionCount?: number;
+  defaultRatios?: Record<Difficulty, number>;
+  defaultPassThresholdPercent?: number;
 }
 
 export interface TopicWithStats extends Topic {
@@ -203,9 +206,14 @@ export interface AttemptResponse {
   savedAt: string;
 }
 
+export interface StartAttemptConfigInput {
+  questionCount?: number;
+  ratios?: Record<Difficulty, number>;
+}
+
 export interface StartAttemptInput {
   topicId: string;
-  config?: Partial<QuizConfig>;
+  config?: StartAttemptConfigInput;
   forceNew?: boolean;
 }
 
@@ -362,6 +370,11 @@ export interface TopicSetupInput {
   title: string;
   description?: string;
   estimatedMinutes?: number;
+  defaultQuestionCount?: number;
+  defaultEasyRatio?: number;
+  defaultMediumRatio?: number;
+  defaultHardRatio?: number;
+  defaultPassThresholdPercent?: number;
   order?: number;
 }
 
@@ -406,10 +419,28 @@ export interface QuestionImportPreview {
   rows: QuestionImportPreviewRow[];
 }
 
+export interface QuestionImportCommitInput {
+  format: 'csv' | 'json';
+  content: string;
+  defaultTopicId?: string;
+  idempotencyKey?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  totalRows?: number;
+}
+
 export interface QuestionImportCommitResult {
   format: 'csv' | 'json';
   totalRows: number;
   importedCount: number;
   skippedInvalidCount: number;
   chunksCommitted: number;
+  importJobId?: string;
+  idempotencyKey?: string;
+  chunkIndex?: number;
+  chunkImportedCount?: number;
+  totalChunks?: number;
+  status?: 'in_progress' | 'completed' | 'partial' | 'failed';
+  deduplicated?: boolean;
+  partial?: boolean;
 }

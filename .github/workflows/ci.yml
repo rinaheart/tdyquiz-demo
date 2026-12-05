@@ -33,7 +33,10 @@ jobs:
       - name: TypeScript check
         run: bun run lint
 
-      - name: Verify local D1 migrations (0001 + 0002)
+      - name: Validate deployment config templates
+        run: bun run verify:config
+
+      - name: Verify local D1 migrations (0001 + 0002 + 0003)
         run: bun run d1:migrate:local
 
       - name: Run unit and local D1 integration tests
@@ -42,7 +45,16 @@ jobs:
       - name: Verify local D1 backup and restore drill
         run: bun run restore:drill:local
 
-      - name: Build Production bundle and verify Demo isolation
+      - name: Build Production bundle (CI dummy public Firebase config) and verify Demo isolation
+        env:
+          VITE_APP_MODE: production
+          VITE_ALLOW_CI_DUMMY_FIREBASE: "true"
+          VITE_FIREBASE_API_KEY: ci-dummy-public-web-config
+          VITE_FIREBASE_AUTH_DOMAIN: ci-dummy-tdyquiz.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: ci-dummy-tdyquiz
+          VITE_FIREBASE_STORAGE_BUCKET: ci-dummy-tdyquiz.firebasestorage.app
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "000000000000"
+          VITE_FIREBASE_APP_ID: 1:000000000000:web:0000000000000000
         run: |
           bun run build:production
           bun run verify:bundle:production

@@ -92,6 +92,7 @@ export function QuestionBankPage() {
   const [importError, setImportError] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -311,14 +312,27 @@ export function QuestionBankPage() {
 
   const handleCommitImport = async () => {
     setImportError(null);
+    setImportProgress(null);
     try {
       setCommitting(true);
-      const res = await dataService.commitQuestionImport({
-        format: importFormat,
-        content: importContent,
-      });
+      const idempotencyKey = crypto.randomUUID();
+      const res = await dataService.commitQuestionImport(
+        {
+          format: importFormat,
+          content: importContent,
+          idempotencyKey,
+        },
+        {
+          onProgress: (p) => {
+            setImportProgress(
+              `Đang nhập phần ${p.chunkIndex}/${p.totalChunks} (${p.importedSoFar} câu đã ghi)...`,
+            );
+          },
+        },
+      );
       setImportOpen(false);
       setPreviewResult(null);
+      setImportProgress(null);
       setImportContent('');
       setNotice(
         `Đã nhập thành công ${res.importedCount}/${res.totalRows} câu hỏi (${res.skippedInvalidCount} dòng lỗi bị bỏ qua).`
@@ -872,6 +886,20 @@ export function QuestionBankPage() {
               }
               className="mt-3 w-full rounded-lg border border-[#DFE6E3] bg-[#F6F8F7] p-3 font-mono text-xs text-[#172422] focus:border-[#0B5D56] focus:bg-white focus:outline-none"
             />
+
+            <p className="mt-2 text-xs text-[#5A6B68]">
+              Hệ thống tự động chia tối đa 40 câu mỗi lượt gửi (hỗ trợ tệp lớn
+              tới ~500 câu) với khóa idempotency chống trùng lặp khi thử lại.
+            </p>
+
+            {importProgress ? (
+              <div
+                className="mt-3 rounded-lg border border-[#C6E4DC] bg-[#EBF5F3] px-3 py-2 text-xs font-medium text-[#0B5D56]"
+                role="status"
+              >
+                {importProgress}
+              </div>
+            ) : null}
 
             {importError ? (
               <div

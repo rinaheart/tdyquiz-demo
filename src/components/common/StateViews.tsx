@@ -3,7 +3,7 @@ import { AlertCircle, Info, Inbox } from 'lucide-react';
 import { resolveAppRuntimeMode } from '../../services/serviceFactory';
 
 export function DemoModeBanner({ compact = false }: { compact?: boolean }) {
-  if (resolveAppRuntimeMode() !== 'demo') {
+  if (import.meta.env.VITE_APP_MODE === 'production' || resolveAppRuntimeMode() !== 'demo') {
     return null;
   }
 

@@ -2,9 +2,9 @@
 
 **Dự án:** TdyQuiz — Phase B.0.2 Migration Strategy, Vertical Slices & Performance Validation Plan  
 **Ngày cập nhật:** `2026-12-04`  
-**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 (20 bảng tổng cộng = 19 bảng nghiệp vụ + 1 bảng `system_settings`) trên `https://quiz.tdy.io.vn`.  
+**Kiến trúc mục tiêu:** Firebase Authentication (Spark) + Cloudflare Workers (Static Assets + Worker API) + Cloudflare D1 (21 bảng tổng cộng theo `0001` + `0002` + `0003_phase_c0_hardening.sql` trên `https://quiz.tdy.io.vn`).  
 **Quy mô MVP thực tế:** 1 môn học (~10 bài × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Trạng thái:** Kế hoạch triển khai và kiểm thử — **CHƯA triển khai code và CHƯA chạy load test trong Phase B.0.2**.
+**Trạng thái:** Phase C.0 Hardening hoàn thiện & xác minh D1 local; kiểm thử tải thực tế 50/100/150 CCU trên Staging/Remote giữ nguyên trạng thái **`PENDING`**.
 
 ---
 
@@ -99,7 +99,10 @@
 
 ## 3. Kế hoạch Kiểm thử Hiệu năng & Chịu tải Đồng thời (`Performance Validation Plan`)
 
-> **Nguyên tắc trung thực kỹ thuật:** Hệ thống **CHƯA được kiểm thử tải thực tế** ở giai đoạn thiết kế Phase B.0.2. Vì Cloudflare D1 xử lý tuần tự các truy vấn trên một single-threaded Durable Object và giới hạn **50 queries/Worker invocation** trên gói Free, chúng tôi **không tuyên bố trước rằng hệ thống đã chịu tải thành công 50–150 người dùng đồng thời**. Mọi đánh giá chịu tải phải dựa trên kết quả chạy kịch bản kiểm thử thực nghiệm dưới đây trong Phase B.1 (trước khi mở cho 10 lớp sinh viên sử dụng).
+> **Phân loại & Nguyên tắc trung thực kỹ thuật:**
+> - **`bun run load:test:local` (`scripts/loadTestHarness.ts`):** Là bài **kiểm thử khói đồng thời cục bộ trên Miniflare + D1 local** (mặc định 15 SV chạy các pha P1 Start / P2 Autosave / P3 Submit đồng thời trong-process) nhằm xác minh tính đúng đắn dữ liệu (không trùng result, không sai lệch snapshot). Kết quả local **không đại diện cho sức chịu tải mạng/Cloudflare edge thực tế**.
+> - **`bun run load:test:staging` (`scripts/loadTestStaging.ts`):** Harness kiểm thử tải cho **môi trường Staging thực tế**, bị khóa an toàn mặc định (yêu cầu `LOAD_TEST_TARGET=staging` và `LOAD_TEST_BASE_URL` thuộc danh sách staging allowlist rõ ràng, không chạy lên production, không lưu token trong Git).
+> - Do đó, toàn bộ bảng số liệu **50 / 100 / 150 CCU** dưới đây vẫn giữ trạng thái **`PENDING`** cho tới khi người dùng chạy kiểm thử trên môi trường Staging Worker + D1 remote thực tế.
 
 ### 3.1. Bối cảnh Quy mô Kiểm thử
 - Tổng quy mô: **~10 lớp × ~30 sinh viên = ~300 sinh viên**, **1 môn học (~10 bài × ~50 câu = ~500 câu)**.

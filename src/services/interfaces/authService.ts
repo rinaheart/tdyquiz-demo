@@ -8,5 +8,8 @@ export interface IAuthService {
   bootstrapOwner?(): Promise<AuthSession>;
   syncProfileEmail?(): Promise<AuthSession | null>;
   refreshSession(): Promise<AuthSession | null>;
+  subscribeAuthState?(
+    onChange: (session: AuthSession | null) => void,
+  ): () => void;
   signOut(): Promise<void>;
 }

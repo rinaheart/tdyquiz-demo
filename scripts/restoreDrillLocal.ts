@@ -9,12 +9,17 @@ import type { D1DatabaseLike } from '../worker/auth/d1Types';
 const MIGRATION_0001_PATH = path.resolve(
   process.cwd(),
   'migrations',
-  '0001_auth_core.sql'
+  '0001_auth_core.sql',
 );
 const MIGRATION_0002_PATH = path.resolve(
   process.cwd(),
   'migrations',
-  '0002_business_schema.sql'
+  '0002_business_schema.sql',
+);
+const MIGRATION_0003_PATH = path.resolve(
+  process.cwd(),
+  'migrations',
+  '0003_phase_c0_hardening.sql',
 );
 
 const EXPECTED_TABLES: readonly string[] = [
@@ -38,6 +43,7 @@ const EXPECTED_TABLES: readonly string[] = [
   'attempt_items',
   'attempt_responses',
   'attempt_results',
+  'question_import_jobs',
 ];
 
 const EXPECTED_TRIGGERS: readonly string[] = [
@@ -51,7 +57,7 @@ const EXPECTED_TRIGGERS: readonly string[] = [
 ];
 
 // Foreign-key topological restore order:
-// Notice app_users MUST precede system_settings so trg_system_settings_owner_bootstrap_guard succeeds!
+// app_users MUST precede system_settings and question_import_jobs
 const TABLE_RESTORE_ORDER: readonly string[] = [
   'app_users',
   'system_settings',
@@ -73,11 +79,12 @@ const TABLE_RESTORE_ORDER: readonly string[] = [
   'attempt_items',
   'attempt_responses',
   'attempt_results',
+  'question_import_jobs',
 ];
 
 async function applyMigrationFile(
   db: D1DatabaseLike,
-  filePath: string
+  filePath: string,
 ): Promise<void> {
   const rawSql = fs.readFileSync(filePath, 'utf8');
   const statements = unstable_splitSqlQuery(rawSql)
@@ -105,7 +112,10 @@ function toSqlLiteral(value: unknown): string {
   return `'${str}'`;
 }
 
-async function seedSourceDatabase(db: D1DatabaseLike): Promise<void> {
+async function seedSourceDatabase(
+  db: D1DatabaseLike,
+  include0003Data = true,
+): Promise<void> {
   const now = '2026-12-04T12:00:00.000Z';
   const ownerId = 'usr-owner-drill';
   const teacherId = 'usr-teacher-drill';
@@ -131,7 +141,8 @@ async function seedSourceDatabase(db: D1DatabaseLike): Promise<void> {
       { id: 'D', text: 'VA = FRC + VT' },
     ],
     correctOptionId: 'A',
-    explanation: 'Thông khí phế nang bằng thể tích khí lưu thông trừ khoảng chết nhân tần số thở.',
+    explanation:
+      'Thông khí phế nang bằng thể tích khí lưu thông trừ khoảng chết nhân tần số thở.',
   };
 
   const gradedItems = [
@@ -148,17 +159,17 @@ async function seedSourceDatabase(db: D1DatabaseLike): Promise<void> {
     },
   ];
 
-  await db.batch([
+  const baseStatements = [
     db
       .prepare(
         `INSERT INTO app_users (id, email, display_name, student_code, system_role, account_status, min_valid_auth_time, created_at, updated_at, last_login_at)
-         VALUES (?1, 'owner@drill.tdy.local', 'Owner Drill', NULL, 'owner', 'active', 1700000100, ?2, ?2, ?2)`
+         VALUES (?1, 'owner@drill.tdy.local', 'Owner Drill', NULL, 'owner', 'active', 1700000100, ?2, ?2, ?2)`,
       )
       .bind(ownerId, now),
     db
       .prepare(
         `INSERT INTO system_settings (key, value_json, updated_at)
-         VALUES ('owner_bootstrapped', ?1, ?2)`
+         VALUES ('owner_bootstrapped', ?1, ?2)`,
       )
       .bind(
         JSON.stringify({
@@ -166,116 +177,123 @@ async function seedSourceDatabase(db: D1DatabaseLike): Promise<void> {
           bootstrapped_user_id: ownerId,
           bootstrapped_email: 'owner@drill.tdy.local',
         }),
-        now
+        now,
       ),
     db
       .prepare(
         `INSERT INTO app_users (id, email, display_name, student_code, system_role, account_status, min_valid_auth_time, created_at, updated_at, last_login_at)
-         VALUES (?1, 'teacher@drill.tdy.local', 'Giảng viên Drill', NULL, 'teacher', 'active', NULL, ?2, ?2, ?2)`
+         VALUES (?1, 'teacher@drill.tdy.local', 'Giảng viên Drill', NULL, 'teacher', 'active', NULL, ?2, ?2, ?2)`,
       )
       .bind(teacherId, now),
     db
       .prepare(
         `INSERT INTO app_users (id, email, display_name, student_code, system_role, account_status, min_valid_auth_time, created_at, updated_at, last_login_at)
-         VALUES (?1, 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', 'student', 'active', NULL, ?2, ?2, ?2)`
+         VALUES (?1, 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', 'student', 'active', NULL, ?2, ?2, ?2)`,
       )
       .bind(studentId, now),
     db
       .prepare(
         `INSERT INTO user_identities (id, user_id, provider, firebase_uid, provider_email, email_verified, linked_at)
-         VALUES ('id-owner-1', ?1, 'google.com', 'fb-uid-owner-drill', 'owner@drill.tdy.local', 1, ?2)`
+         VALUES ('id-owner-1', ?1, 'google.com', 'fb-uid-owner-drill', 'owner@drill.tdy.local', 1, ?2)`,
       )
       .bind(ownerId, now),
     db
       .prepare(
         `INSERT INTO audit_logs (id, actor_user_id, actor_email, action, target_type, target_id, metadata_json, created_at)
-         VALUES ('aud-drill-1', ?1, 'owner@drill.tdy.local', 'OWNER_BOOTSTRAPPED', 'system', 'owner_bootstrapped', ?2, ?3)`
+         VALUES ('aud-drill-1', ?1, 'owner@drill.tdy.local', 'OWNER_BOOTSTRAPPED', 'system', 'owner_bootstrapped', ?2, ?3)`,
       )
       .bind(ownerId, JSON.stringify({ drill: true }), now),
     db
       .prepare(
         `INSERT INTO classes (id, code, name, academic_year, description, owner_teacher_id, is_archived, created_at, updated_at)
-         VALUES (?1, 'DRILL-01', 'Lớp Diễn tập Sao lưu', '2026-2027', 'Lớp phục vụ restore drill', ?2, 0, ?3, ?3)`
+         VALUES (?1, 'DRILL-01', 'Lớp Diễn tập Sao lưu', '2026-2027', 'Lớp phục vụ restore drill', ?2, 0, ?3, ?3)`,
       )
       .bind(classId, teacherId, now),
     db
       .prepare(
         `INSERT INTO email_allowlist (id, email, display_name, student_code, class_id, status, created_at, updated_at, approved_at, added_by_user_id)
-         VALUES ('al-drill-1', 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', ?1, 'active', ?2, ?2, ?2, ?3)`
+         VALUES ('al-drill-1', 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', ?1, 'active', ?2, ?2, ?2, ?3)`,
       )
       .bind(classId, now, teacherId),
     db
       .prepare(
         `INSERT INTO class_memberships (id, user_id, class_id, membership_role, membership_status, source, joined_at, updated_at, approved_by_user_id)
-         VALUES ('cm-drill-1', ?1, ?2, 'student', 'active', 'allowlist_auto', ?3, ?3, ?4)`
+         VALUES ('cm-drill-1', ?1, ?2, 'student', 'active', 'allowlist_auto', ?3, ?3, ?4)`,
       )
       .bind(studentId, classId, now, teacherId),
     db
       .prepare(
         `INSERT INTO access_requests (id, user_id, email, display_name, student_code, requested_class_id, status, student_note, review_note, reviewed_by_user_id, created_at, reviewed_at)
-         VALUES ('req-drill-1', ?1, 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', ?2, 'approved', 'Xin vào lớp', 'OK', ?3, ?4, ?4)`
+         VALUES ('req-drill-1', ?1, 'sv01@drill.tdy.local', 'Sinh viên Drill', 'YK26001', ?2, 'approved', 'Xin vào lớp', 'OK', ?3, ?4, ?4)`,
       )
       .bind(studentId, classId, teacherId, now),
     db
       .prepare(
         `INSERT INTO courses (id, code, title, description, instructor_name, is_published, is_archived, created_by_user_id, created_at, updated_at)
-         VALUES (?1, 'SLH-DRILL', 'Sinh lý học Cơ bản', 'Khóa học mẫu', 'TS. Nguyễn A', 1, 0, ?2, ?3, ?3)`
+         VALUES (?1, 'SLH-DRILL', 'Sinh lý học Cơ bản', 'Khóa học mẫu', 'TS. Nguyễn A', 1, 0, ?2, ?3, ?3)`,
       )
       .bind(courseId, ownerId, now),
     db
       .prepare(
         `INSERT INTO course_classes (course_id, class_id, created_at)
-         VALUES (?1, ?2, ?3)`
+         VALUES (?1, ?2, ?3)`,
       )
       .bind(courseId, classId, now),
     db
       .prepare(
         `INSERT INTO chapters (id, course_id, title, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, 'Chương 1: Hô hấp', 1, ?3, ?3)`
+         VALUES (?1, ?2, 'Chương 1: Hô hấp', 1, ?3, ?3)`,
       )
       .bind(chapterId, courseId, now),
     db
       .prepare(
         `INSERT INTO lessons (id, chapter_id, title, summary, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, 'Bài 1: Thông khí phổi', 'Cơ chế thông khí', 1, ?3, ?3)`
+         VALUES (?1, ?2, 'Bài 1: Thông khí phổi', 'Cơ chế thông khí', 1, ?3, ?3)`,
       )
       .bind(lessonId, chapterId, now),
     db
       .prepare(
         `INSERT INTO topics (id, course_id, chapter_id, lesson_id, title, description, estimated_minutes, default_question_count, default_easy_ratio, default_medium_ratio, default_hard_ratio, default_pass_threshold_percent, sort_order, is_published, is_archived, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'Chủ đề Thông khí phế nang', 'Ôn tập phế nang', 15, 1, 100, 0, 0, 80, 1, 1, 0, ?5, ?5)`
+         VALUES (?1, ?2, ?3, ?4, 'Chủ đề Thông khí phế nang', 'Ôn tập phế nang', 15, 1, 100, 0, 0, 80, 1, 1, 0, ?5, ?5)`,
       )
       .bind(topicId, courseId, chapterId, lessonId, now),
     db
       .prepare(
         `INSERT INTO questions (id, topic_id, difficulty, stem, correct_option_id, explanation, status, version, external_code, created_by_user_id, created_at, updated_at)
-         VALUES (?1, ?2, 'easy', ?3, 'A', ?4, 'published', 1, 'DRILL-Q-01', ?5, ?6, ?6)`
+         VALUES (?1, ?2, 'easy', ?3, 'A', ?4, 'published', 1, 'DRILL-Q-01', ?5, ?6, ?6)`,
       )
-      .bind(questionId, topicId, frozenSnapshot.stem, frozenSnapshot.explanation, teacherId, now),
+      .bind(
+        questionId,
+        topicId,
+        frozenSnapshot.stem,
+        frozenSnapshot.explanation,
+        teacherId,
+        now,
+      ),
     db
       .prepare(
-        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'A', 'VA = (VT - VD) × f', 1)`
-      )
-      .bind(questionId),
-    db
-      .prepare(
-        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'B', 'VA = VT × f', 2)`
-      )
-      .bind(questionId),
-    db
-      .prepare(
-        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'C', 'VA = TLC - RV', 3)`
+        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'A', 'VA = (VT - VD) × f', 1)`,
       )
       .bind(questionId),
     db
       .prepare(
-        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'D', 'VA = FRC + VT', 4)`
+        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'B', 'VA = VT × f', 2)`,
+      )
+      .bind(questionId),
+    db
+      .prepare(
+        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'C', 'VA = TLC - RV', 3)`,
+      )
+      .bind(questionId),
+    db
+      .prepare(
+        `INSERT INTO question_options (question_id, option_id, option_text, sort_order) VALUES (?1, 'D', 'VA = FRC + VT', 4)`,
       )
       .bind(questionId),
     db
       .prepare(
         `INSERT INTO attempts (id, user_id, topic_id, exam_session_id, mode, status, config_json, started_at, expires_at, submitted_at)
-         VALUES (?1, ?2, ?3, NULL, 'practice', 'submitted', ?4, ?5, NULL, ?5)`
+         VALUES (?1, ?2, ?3, NULL, 'practice', 'submitted', ?4, ?5, NULL, ?5)`,
       )
       .bind(
         attemptId,
@@ -286,32 +304,47 @@ async function seedSourceDatabase(db: D1DatabaseLike): Promise<void> {
           ratios: { easy: 100, medium: 0, hard: 0 },
           passThresholdPercent: 80,
         }),
-        now
+        now,
       ),
     db
       .prepare(
         `INSERT INTO attempt_items (attempt_id, question_id, display_order, question_version, option_order_json, is_flagged, question_snapshot_json)
-         VALUES (?1, ?2, 1, 1, ?3, 1, ?4)`
+         VALUES (?1, ?2, 1, 1, ?3, 1, ?4)`,
       )
       .bind(
         attemptId,
         questionId,
         JSON.stringify(['B', 'A', 'D', 'C']),
-        JSON.stringify(frozenSnapshot)
+        JSON.stringify(frozenSnapshot),
       ),
     db
       .prepare(
         `INSERT INTO attempt_responses (attempt_id, question_id, selected_option_id, revision, saved_at)
-         VALUES (?1, ?2, 'A', 2, ?3)`
+         VALUES (?1, ?2, 'A', 2, ?3)`,
       )
       .bind(attemptId, questionId, now),
     db
       .prepare(
         `INSERT INTO attempt_results (attempt_id, user_id, topic_id, total_questions, correct_count, incorrect_count, unanswered_count, score_percent, pass_threshold_percent, passed, graded_items_json, submitted_at)
-         VALUES (?1, ?2, ?3, 1, 1, 0, 0, 100, 80, 1, ?4, ?5)`
+         VALUES (?1, ?2, ?3, 1, 1, 0, 0, 100, 80, 1, ?4, ?5)`,
       )
       .bind(attemptId, studentId, topicId, JSON.stringify(gradedItems), now),
-  ]);
+  ];
+
+  if (include0003Data) {
+    baseStatements.push(
+      db
+        .prepare(
+          `INSERT INTO question_import_jobs (
+             id, created_by_user_id, format, status, total_rows, imported_count, skipped_invalid_count, chunks_committed, total_chunks, last_chunk_index, idempotency_key, committed_chunk_keys_json, errors_json, created_at, updated_at
+           )
+           VALUES ('job-drill-1', ?1, 'csv', 'completed', 1, 1, 0, 1, 1, 0, 'idem-drill-01', '["chunk-0"]', '[]', ?2, ?2)`,
+        )
+        .bind(teacherId, now),
+    );
+  }
+
+  await db.batch(baseStatements);
 }
 
 async function exportDataSqlFromDatabase(db: D1DatabaseLike): Promise<string> {
@@ -344,6 +377,54 @@ async function collectRowCounts(db: D1DatabaseLike): Promise<Record<string, numb
   return counts;
 }
 
+async function verifySchemaCompleteness(db: D1DatabaseLike): Promise<void> {
+  const [tablesRes, triggersRes, attemptsCols, reqCols, userCols] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT name FROM sqlite_master
+           WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%'
+             AND name NOT LIKE '_cf_%'
+           ORDER BY name ASC`,
+        )
+        .all<{ name: string }>(),
+      db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name ASC`)
+        .all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(attempts)`).all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(access_requests)`).all<{ name: string }>(),
+      db.prepare(`PRAGMA table_info(app_users)`).all<{ name: string }>(),
+    ]);
+
+  const tableSet = new Set((tablesRes.results ?? []).map((r) => r.name));
+  for (const expectedTable of EXPECTED_TABLES) {
+    assert.equal(
+      tableSet.has(expectedTable),
+      true,
+      `Missing restored table: ${expectedTable}`,
+    );
+  }
+
+  const triggerSet = new Set((triggersRes.results ?? []).map((r) => r.name));
+  for (const expectedTrigger of EXPECTED_TRIGGERS) {
+    assert.equal(
+      triggerSet.has(expectedTrigger),
+      true,
+      `Missing restored trigger: ${expectedTrigger}`,
+    );
+  }
+
+  const aCols = new Set((attemptsCols.results ?? []).map((r) => r.name));
+  const rCols = new Set((reqCols.results ?? []).map((r) => r.name));
+  const uCols = new Set((userCols.results ?? []).map((r) => r.name));
+  assert.equal(aCols.has('submission_started_at'), true);
+  assert.equal(aCols.has('submission_lease_token'), true);
+  assert.equal(aCols.has('submission_lease_expires_at'), true);
+  assert.equal(rCols.has('decision_nonce'), true);
+  assert.equal(uCols.has('block_scope'), true);
+}
+
 async function runRestoreDrill(): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdyquiz-restore-drill-'));
   const backupFilePath = path.join(tmpDir, 'tdyquiz-drill-backup.sql');
@@ -353,7 +434,7 @@ async function runRestoreDrill(): Promise<void> {
       modules: true,
       script: 'export default { fetch() { return new Response("source"); } }',
       d1Databases: { DB: `drill-src-${crypto.randomUUID()}` },
-    })
+    }),
   );
 
   const targetMf = new Miniflare(
@@ -361,26 +442,37 @@ async function runRestoreDrill(): Promise<void> {
       modules: true,
       script: 'export default { fetch() { return new Response("target"); } }',
       d1Databases: { DB: `drill-dst-${crypto.randomUUID()}` },
-    })
+    }),
+  );
+
+  const upgradeMf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: 'export default { fetch() { return new Response("upgrade"); } }',
+      d1Databases: { DB: `drill-upg-${crypto.randomUUID()}` },
+    }),
   );
 
   try {
     const sourceDb = (await sourceMf.getD1Database('DB')) as unknown as D1DatabaseLike;
     const targetDb = (await targetMf.getD1Database('DB')) as unknown as D1DatabaseLike;
+    const upgradeDb = (await upgradeMf.getD1Database('DB')) as unknown as D1DatabaseLike;
 
-    // 1. Migrate & seed source database
+    // ------------------------------------------------------------------
+    // Path A: Clean DB 0001 + 0002 + 0003 -> Seed -> Backup -> Restore
+    // ------------------------------------------------------------------
     await applyMigrationFile(sourceDb, MIGRATION_0001_PATH);
     await applyMigrationFile(sourceDb, MIGRATION_0002_PATH);
-    await seedSourceDatabase(sourceDb);
+    await applyMigrationFile(sourceDb, MIGRATION_0003_PATH);
+    await seedSourceDatabase(sourceDb, true);
 
-    // 2. Export backup SQL file to temp artifact
     const exportedSql = await exportDataSqlFromDatabase(sourceDb);
     fs.writeFileSync(backupFilePath, exportedSql, 'utf8');
     const sourceCounts = await collectRowCounts(sourceDb);
 
-    // 3. Migrate clean target database & restore from exported SQL file
     await applyMigrationFile(targetDb, MIGRATION_0001_PATH);
     await applyMigrationFile(targetDb, MIGRATION_0002_PATH);
+    await applyMigrationFile(targetDb, MIGRATION_0003_PATH);
 
     const backupContent = fs.readFileSync(backupFilePath, 'utf8');
     const restoreStatements = unstable_splitSqlQuery(backupContent)
@@ -389,38 +481,8 @@ async function runRestoreDrill(): Promise<void> {
     assert.ok(restoreStatements.length > 0, 'Backup SQL must contain INSERT statements');
     await targetDb.batch(restoreStatements.map((sql) => targetDb.prepare(sql)));
 
-    // 4. Verify schema completeness (20 tables + 7 triggers)
-    const tablesRes = await targetDb
-      .prepare(
-        `SELECT name FROM sqlite_master
-         WHERE type = 'table'
-           AND name NOT LIKE 'sqlite_%'
-           AND name NOT LIKE '_cf_%'
-         ORDER BY name ASC`
-      )
-      .all<{ name: string }>();
-    const targetTables = new Set((tablesRes.results ?? []).map((r) => r.name));
-    for (const expectedTable of EXPECTED_TABLES) {
-      assert.equal(
-        targetTables.has(expectedTable),
-        true,
-        `Missing restored table: ${expectedTable}`
-      );
-    }
+    await verifySchemaCompleteness(targetDb);
 
-    const triggersRes = await targetDb
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name ASC`)
-      .all<{ name: string }>();
-    const targetTriggers = new Set((triggersRes.results ?? []).map((r) => r.name));
-    for (const expectedTrigger of EXPECTED_TRIGGERS) {
-      assert.equal(
-        targetTriggers.has(expectedTrigger),
-        true,
-        `Missing restored trigger: ${expectedTrigger}`
-      );
-    }
-
-    // 5. Verify PRAGMA foreign_key_check has 0 violations
     const fkRes = await targetDb
       .prepare(`PRAGMA foreign_key_check`)
       .all<Record<string, unknown>>();
@@ -428,14 +490,12 @@ async function runRestoreDrill(): Promise<void> {
     assert.equal(
       fkViolations.length,
       0,
-      `Expected 0 FK violations, got: ${JSON.stringify(fkViolations)}`
+      `Expected 0 FK violations, got: ${JSON.stringify(fkViolations)}`,
     );
 
-    // 6. Verify exact row count parity between source and restored DB
     const targetCounts = await collectRowCounts(targetDb);
     assert.deepEqual(targetCounts, sourceCounts);
 
-    // 7. Verify frozen snapshot JSON preserved intact
     const snapshotRow = await targetDb
       .prepare(`SELECT question_snapshot_json FROM attempt_items WHERE attempt_id = 'att-drill-01'`)
       .first<{ question_snapshot_json: string }>();
@@ -447,7 +507,6 @@ async function runRestoreDrill(): Promise<void> {
     assert.equal(parsedSnapshot.correctOptionId, 'A');
     assert.ok((parsedSnapshot.stem ?? '').includes('phế nang'));
 
-    // 8. Verify immutability triggers remain active after restore
     let auditUpdateBlocked = false;
     try {
       await targetDb
@@ -469,8 +528,30 @@ async function runRestoreDrill(): Promise<void> {
     assert.equal(
       resultDeleteBlocked,
       true,
-      'attempt_results DELETE must be blocked after restore'
+      'attempt_results DELETE must be blocked after restore',
     );
+
+    // ------------------------------------------------------------------
+    // Path B: Existing DB (0001 + 0002 with live rows) -> Upgrade to 0003
+    // ------------------------------------------------------------------
+    await applyMigrationFile(upgradeDb, MIGRATION_0001_PATH);
+    await applyMigrationFile(upgradeDb, MIGRATION_0002_PATH);
+    await seedSourceDatabase(upgradeDb, false);
+    await applyMigrationFile(upgradeDb, MIGRATION_0003_PATH);
+
+    await verifySchemaCompleteness(upgradeDb);
+    const upgradeFkRes = await upgradeDb
+      .prepare(`PRAGMA foreign_key_check`)
+      .all<Record<string, unknown>>();
+    assert.equal((upgradeFkRes.results ?? []).length, 0);
+
+    const preservedAttempt = await upgradeDb
+      .prepare(
+        `SELECT id, status, submission_started_at FROM attempts WHERE id = 'att-drill-01'`,
+      )
+      .first<{ id: string; status: string; submission_started_at: string | null }>();
+    assert.equal(preservedAttempt?.status, 'submitted');
+    assert.equal(preservedAttempt?.submission_started_at, null);
 
     console.log(
       JSON.stringify(
@@ -480,16 +561,21 @@ async function runRestoreDrill(): Promise<void> {
           triggerCount: EXPECTED_TRIGGERS.length,
           foreignKeyViolations: fkViolations.length,
           restoredStatements: restoreStatements.length,
+          upgradePathVerified: true,
           snapshotVerified: true,
           immutabilityTriggersVerified: true,
           rowCounts: targetCounts,
         },
         null,
-        2
-      )
+        2,
+      ),
     );
   } finally {
-    await Promise.allSettled([sourceMf.dispose(), targetMf.dispose()]);
+    await Promise.allSettled([
+      sourceMf.dispose(),
+      targetMf.dispose(),
+      upgradeMf.dispose(),
+    ]);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

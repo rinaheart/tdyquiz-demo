@@ -16,6 +16,7 @@ import type {
   LessonSetupInput,
   ManagedClass,
   ManagedQuestion,
+  QuestionImportCommitInput,
   QuestionImportCommitResult,
   QuestionImportPreview,
   QuestionInput,
@@ -94,11 +95,19 @@ export interface IDataService {
   previewQuestionImport(input: {
     format: 'csv' | 'json';
     content: string;
+    defaultTopicId?: string;
   }): Promise<QuestionImportPreview>;
-  commitQuestionImport(input: {
-    format: 'csv' | 'json';
-    content: string;
-  }): Promise<QuestionImportCommitResult>;
+  commitQuestionImport(
+    input: QuestionImportCommitInput,
+    options?: {
+      onProgress?: (progress: {
+        chunkIndex: number;
+        totalChunks: number;
+        importedSoFar: number;
+        totalRows: number;
+      }) => void;
+    },
+  ): Promise<QuestionImportCommitResult>;
 
   // Classes & Owner Setup (Slice 2 & 4)
   createClass(input: ClassInput): Promise<ManagedClass>;

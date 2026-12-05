@@ -32,16 +32,22 @@ bun run dev
 # Kiểm tra TypeScript (strict)
 bun run lint
 
-# Áp dụng migrations (0001_auth_core.sql + 0002_business_schema.sql) lên Cloudflare D1 local
+# Áp dụng migrations (0001_auth_core.sql + 0002_business_schema.sql + 0003_phase_c0_hardening.sql) lên Cloudflare D1 local
 bun run d1:migrate:local
+
+# Kiểm tra hợp lệ các mẫu cấu hình triển khai (.env.example, wrangler.production.jsonc.example)
+bun run verify:config
 
 # Chạy toàn bộ unit, service & local D1 integration tests
 bun run test
 
-# Diễn tập Export/Restore D1 local (20 bảng + 7 triggers + FK check)
+# Diễn tập Export/Restore D1 local (21 bảng + 7 triggers + FK check)
 bun run restore:drill:local
 
-# Build Production Mode (VITE_APP_MODE=production) và quét cách ly bundle
+# Kiểm thử khói đồng thời cục bộ trên Miniflare (Local Concurrency Smoke)
+bun run load:test:local
+
+# Build Production Mode (VITE_APP_MODE=production, --mode production-app dùng .env.production-app.local) và quét cô lập bundle
 bun run build:production
 bun run verify:bundle:production
 
@@ -52,15 +58,16 @@ bun run smoke:worker
 
 > **Hai chế độ chạy song song (`VITE_APP_MODE`):**
 > - **Demo Mode (`VITE_APP_MODE=demo`, `bun run build:demo`):** Hoạt động hoàn toàn trên trình duyệt qua `MockAuthService`, `MockDataService`, `MockDemoStore` và bộ dữ liệu mẫu `src/data/seed/**`, hiển thị `DemoModeBanner` và nút `Reset Demo Data`.
-> - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production`):** Sử dụng `FirebaseAuthService` + `ApiDataService` gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**20 bảng** qua `0001_auth_core.sql` + `0002_business_schema.sql`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
+> - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production` / `--mode production-app`):** Yêu cầu cấu hình Firebase Web App công khai tại `.env.production-app.local` (hoặc biến CI tường minh khi build kiểm thử), sử dụng `FirebaseAuthService` + `ApiDataService` gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**21 bảng + 7 triggers** qua `0001_auth_core.sql` + `0002_business_schema.sql` + `0003_phase_c0_hardening.sql`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
 
 ### Tài liệu Triển khai & Vận hành Production (`https://quiz.tdy.io.vn`)
+- [`docs/PHASE_C0_FINAL_HARDENING_REPORT.md`](docs/PHASE_C0_FINAL_HARDENING_REPORT.md) — **Báo cáo Hardening Bảo mật & Nhất quán Dữ liệu Phase C.0** (tổng hợp xử lý TOCTOU finalization lease, Access Request concurrency, Allowlist reconciliation, Identity integrity, Server-controlled grading policy, Option B Scoped Question Bank, Import batch budget/chunking, Deployment config & bằng chứng kiểm thử D1 local).
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) — Đặc tả API backend `/api/*`.
 - [`docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấu hình Cloudflare D1, Firebase Auth và triển khai lên `https://quiz.tdy.io.vn`.
 - [`docs/PRODUCTION_OPERATIONS_RUNBOOK.md`](docs/PRODUCTION_OPERATIONS_RUNBOOK.md) — Quy trình vận hành, sao lưu/khôi phục và xử lý sự cố.
 - [`docs/MVP_COMPLETION_REPORT.md`](docs/MVP_COMPLETION_REPORT.md) — Báo cáo tổng hợp hoàn thiện Slices 1B & 2–8.
 
-Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run d1:migrate:local`, `bun run test`, `bun run restore:drill:local`, `bun run build:production && bun run verify:bundle:production`, và `bun run build:demo && bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
+Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run verify:config`, `bun run d1:migrate:local`, `bun run test`, `bun run restore:drill:local`, `bun run build:production && bun run verify:bundle:production` (với `VITE_ALLOW_CI_DUMMY_FIREBASE=true`), và `bun run build:demo && bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 

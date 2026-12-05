@@ -3,7 +3,7 @@
 **Dự án:** TdyQuiz — Phase B.0.2 / B.1 Slice 1A Logical Database Schema & Backup Strategy  
 **Ngày cập nhật:** `2026-12-04`  
 **Quy mô triển khai MVP thực tế:** 1 môn học (~10 bài/chủ đề × ~50 câu = ~500 câu hỏi), ~10 lớp × ~30 sinh viên = **~300 sinh viên**.  
-**Phạm vi & Tiến độ Migration:** Thiết kế tổng thể **20 bảng** (**19 bảng nghiệp vụ + 1 bảng hệ thống `system_settings`**). Trong **Phase B.1 / Slice 1A**, migration đầu tiên `migrations/0001_auth_core.sql` đã triển khai **4 bảng cốt lõi của Authentication Foundation** (`system_settings`, `app_users`, `user_identities`, `audit_logs`) cùng **5 SQLite triggers** trên D1 local; **16 bảng nghiệp vụ còn lại** sẽ được bổ sung ở các Slice tiếp theo (Slices 2 → 9).
+**Phạm vi & Tiến độ Migration:** Thiết kế ban đầu **20 bảng** (`0001_auth_core.sql` + `0002_business_schema.sql`), sau đó được mở rộng theo hướng forward-only trong **Phase C.0** (`migrations/0003_phase_c0_hardening.sql` — tuyệt đối giữ nguyên `0001` và `0002` không chỉnh sửa) lên **21 bảng + 7 SQLite triggers** trên Cloudflare D1 (`question_import_jobs` là bảng thứ 21 cùng các cột `submission_started_at`, `submission_lease_token`, `submission_lease_expires_at`, `decision_nonce`, `block_scope`).
 
 ---
 
@@ -109,6 +109,7 @@ Hồ sơ người dùng nội bộ của TdyQuiz.
   - `student_code` (`TEXT NULL`) — Mã sinh viên (ví dụ `YK24001`).
   - `system_role` (`TEXT NOT NULL`) — Enum: `'owner' | 'teacher' | 'student'` (mặc định `'student'`).
   - `account_status` (`TEXT NOT NULL`) — Enum: `'pending' | 'active' | 'blocked'` (mặc định `'pending'`).
+  - `block_scope` (`TEXT NULL` — *Migration `0003`*) — Enum: `'global' | 'allowlist' | NULL`. Phân biệt khóa toàn cục bởi Owner (`'global'`, không thể bị mở khóa gián tiếp qua Allowlist) với khóa theo lớp (`'allowlist'`).
   - `min_valid_auth_time` (`INTEGER NULL`) — UNIX timestamp giây tùy chọn để buộc vô hiệu hóa mọi JWT có `auth_time < min_valid_auth_time`.
   - `created_at` (`TIMESTAMP / TEXT NOT NULL`)
   - `updated_at` (`TIMESTAMP / TEXT NOT NULL`)
@@ -217,6 +218,7 @@ Yêu cầu xin quyền truy cập lớp học của sinh viên chưa có trong A
   - `review_note` (`TEXT NULL`)
   - `created_at` (`TIMESTAMP / TEXT NOT NULL`)
   - `reviewed_at` (`TIMESTAMP / TEXT NULL`)
+  - `decision_nonce` (`TEXT NULL` — *Migration `0003`*) — Mã nonce claim nguyên tử bảo đảm đúng 1 người thắng khi approve/reject đồng thời.
 - **Indexes:**
   - `IDX_access_requests_status_created (status, created_at DESC)`
   - `IDX_access_requests_email_class (email, requested_class_id, status)`
@@ -324,9 +326,13 @@ Phiên làm bài của sinh viên.
   - `started_at` (`TIMESTAMP / TEXT NOT NULL`)
   - `expires_at` (`TIMESTAMP / TEXT NULL`) — Dùng cho Exam Mode có giới hạn thời gian.
   - `submitted_at` (`TIMESTAMP / TEXT NULL`)
+  - `submission_started_at` (`TEXT NULL` — *Migration `0003`*) — Mốc thời gian chiếm khóa finalization.
+  - `submission_lease_token` (`TEXT NULL` — *Migration `0003`*) — Token định danh worker invocation đang chấm điểm.
+  - `submission_lease_expires_at` (`TEXT NULL` — *Migration `0003`*) — Thời điểm hết hạn lease (30 giây) để phục hồi an toàn nếu worker crash giữa chừng.
 - **Indexes & Constraints:**
   - `IDX_attempts_user_topic_status (user_id, topic_id, status)`
   - `IDX_attempts_user_started (user_id, started_at DESC)`
+  - `IDX_attempts_finalization_lease (status, submission_started_at, submission_lease_expires_at)` (*Migration `0003`*)
   - *Partial Unique Index:*
     `CREATE UNIQUE INDEX UQ_attempts_active_practice ON attempts(user_id, topic_id) WHERE status = 'in_progress' AND mode = 'practice';`
 
@@ -410,6 +416,15 @@ Kết quả chấm điểm đã chốt bất biến (1-1 với `attempts` đã n
   - **Tầng Database (SQLite Triggers):**
     - `CREATE TRIGGER trg_audit_logs_no_update BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;`
     - `CREATE TRIGGER trg_audit_logs_no_delete BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;`
+
+---
+
+### 3.6. Nhóm Theo dõi Nhập Câu hỏi Đa Chunk (`Phase C.0 — Migration 0003`)
+
+#### Bảng 20: `question_import_jobs` *(Bảng thứ 21 trong tổng 21 bảng D1)*
+Lưu trạng thái bền vững và nhật ký chống trùng (`UNIQUE (created_by_user_id, idempotency_key)`) cho các phiên nhập câu hỏi chia nhiều chunk (`<= 40` câu/request, tổng tới ~500 câu).
+- **Columns:** `id`, `created_by_user_id`, `format` (`'csv' | 'json'`), `status` (`'in_progress' | 'completed' | 'partial' | 'failed'`), `total_rows`, `imported_count`, `skipped_invalid_count`, `chunks_committed`, `total_chunks`, `last_chunk_index`, `idempotency_key`, `committed_chunk_keys_json`, `errors_json`, `created_at`, `updated_at`.
+- **Index:** `IDX_question_import_jobs_user_updated (created_by_user_id, updated_at DESC)`.
 
 ---
 

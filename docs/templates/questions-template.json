@@ -1,0 +1,34 @@
+{
+  "questions": [
+    {
+      "externalCode": "Q-TMPL-JSON-001",
+      "topicId": "top-resp-1",
+      "difficulty": "easy",
+      "stem": "Áp suất riêng phần oxy trong máu động mạch (PaO2) bình thường ở người trưởng thành khỏe mạnh là khoảng bao nhiêu?",
+      "options": [
+        { "id": "A", "text": "35–45 mmHg" },
+        { "id": "B", "text": "80–100 mmHg" },
+        { "id": "C", "text": "120–140 mmHg" },
+        { "id": "D", "text": "20–30 mmHg" }
+      ],
+      "correctOptionId": "B",
+      "explanation": "PaO2 động mạch bình thường dao động từ 80 đến 100 mmHg khi thở khí trời.",
+      "status": "published"
+    },
+    {
+      "externalCode": "Q-TMPL-JSON-002",
+      "topicId": "top-resp-1",
+      "difficulty": "medium",
+      "stem": "Yếu tố chính điều hòa thông khí phổi ở người khỏe mạnh lúc nghỉ ngơi là gì?",
+      "options": [
+        { "id": "A", "text": "Áp suất riêng phần CO2 (PaCO2)" },
+        { "id": "B", "text": "Nồng độ hemoglobin huyết tương" },
+        { "id": "C", "text": "Áp suất riêng phần nitơ" },
+        { "id": "D", "text": "Thể tích cặn chức năng" }
+      ],
+      "correctOptionId": "A",
+      "explanation": "Thụ thể hóa học trung ương rất nhạy với thay đổi PaCO2 thông qua pH dịch não tủy.",
+      "status": "published"
+    }
+  ]
+}

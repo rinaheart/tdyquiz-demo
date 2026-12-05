@@ -1,0 +1,4 @@
+external_code,topic_id,difficulty,stem,option_a,option_b,option_c,option_d,correct_option_id,explanation,status
+Q-TMPL-001,,easy,"Thành phần nào của hệ dẫn truyền tim có nhịp phát xung tự động cao nhất ở người bình thường?",Nút xoang nhĩ (SA node),Nút nhĩ thất (AV node),Bó His,Mạng Purkinje,A,"Nút xoang nhĩ phát xung nhịp 60–100 lần/phút, giữ vai trò chủ nhịp sinh lý của tim.",published
+Q-TMPL-002,,medium,"Trong điện tâm đồ bình thường, phức bộ QRS tương ứng với pha nào của chu chuyển tim?",Tái cực tâm nhĩ,Khử cực tâm thất,Tái cực tâm thất,Giãn đẳng tích,B,"Phức bộ QRS biểu thị quá trình khử cực khối cơ tâm thất.",published
+Q-TMPL-003,,hard,"Khi tăng tiền tải trong giới hạn sinh lý theo định luật Frank-Starling, thông số nào tăng trực tiếp nhất?",Sức cản mạch ngoại biên,Thể tích nhát bóp (SV),Thời gian kỳ tâm thu nhĩ,Áp lực keo huyết tương,B,"Kéo căng sợi cơ tim cuối tâm trương làm tăng lực co bóp và tăng thể tích nhát bóp.",draft

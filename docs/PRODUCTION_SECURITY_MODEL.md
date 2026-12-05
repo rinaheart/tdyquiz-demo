@@ -51,17 +51,18 @@
         | Parameterized Prepared Statements + Strict Identifier Whitelisting
         v
 =================== RANH GIỚI TIN CẬY SỐ 2 (DATA TRUST BOUNDARY) ================
-  [Database Layer (Cloudflare D1 — 20 bảng tổng cộng = 19 bảng nghiệp vụ + 1 bảng hệ thống)]
+  [Database Layer (Cloudflare D1 — 21 bảng tổng cộng = 20 bảng trong 0001+0002 + bảng question_import_jobs & các cột hardening trong 0003)]
         |
         +-- Bảng 0 (1 bảng quản lý trạng thái hệ thống):
         |     system_settings (Lưu one-time marker 'owner_bootstrapped' + Trigger Guard)
-        +-- Bảng 1–19 (19 bảng nghiệp vụ):
-              1-2.   app_users & user_identities (UUID nội bộ <-> Firebase UID)
-              3-6.   classes, email_allowlist, class_memberships, access_requests (~10 lớp)
-              7-11.  courses, course_classes, chapters, lessons, topics (1 môn, ~10 bài)
-              12-13. questions & question_options (~500 câu + correct_option_id bí mật)
-              14-18. exam_sessions, attempts, attempt_items, attempt_responses, attempt_results
+        +-- Bảng 1–20 (20 bảng nghiệp vụ & vận hành):
+              1-2.   app_users (kèm block_scope) & user_identities (UUID nội bộ <-> Firebase UID)
+              3-6.   classes, email_allowlist, class_memberships, access_requests (kèm decision_nonce)
+              7-11.  courses, course_classes, chapters, lessons, topics (passThresholdPercent server-only)
+              12-13. questions & question_options (~500 câu + correct_option_id bí mật; Option B Scoped cho Teacher)
+              14-18. exam_sessions, attempts (kèm finalization lease), attempt_items, attempt_responses, attempt_results
               19.    audit_logs (Nhật ký append-only có trigger bảo vệ chống UPDATE/DELETE)
+              20.    question_import_jobs (Theo dõi import đa chunk bền vững & idempotency)
 ================================================================================
 ```
 
@@ -370,10 +371,12 @@ RETURNING id, action, created_at;
      - `BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs table is strictly append-only'); END;`
      - `BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit_logs table is strictly append-only'); END;`
 
-### 2.10. Giới hạn Quyền hạn của Giảng viên (`Teacher Scope & Privilege Boundaries`)
+### 2.10. Giới hạn Quyền hạn của Giảng viên (`Teacher Scope & Privilege Boundaries` — Option B Scoped Question Bank)
 - **Kiểm soát:**
-  - Giảng viên (`system_role = 'teacher'`) chỉ được phép thêm/sửa/xóa các dòng trong `email_allowlist` và `class_memberships` với vai trò mục tiêu là `'student'`.
-  - Chỉ duy nhất tài khoản **`owner`** (`system_role = 'owner'`) mới có quyền bổ nhiệm một người dùng lên `'teacher'` hoặc thu hồi quyền `'teacher'`.
+  - Giảng viên (`system_role = 'teacher'`) chỉ được phép quản lý các lớp có `classes.owner_teacher_id = principal.userId` (`allowlist`, `class_memberships`, và duyệt/từ chối `access_requests` kể cả khi truyền `overrideClassId`).
+  - **Option B — Scoped Teacher Question Bank:** Giảng viên chỉ được phép xem, tạo, sửa, xuất bản, lưu trữ hoặc import câu hỏi vào các `topic_id` nằm trong khóa học có gán ít nhất một lớp mình quản lý (`course_classes` ⋈ `classes WHERE owner_teacher_id = principal.userId`). Thao tác vượt phạm vi trả ngay `403 FORBIDDEN`.
+  - Khi thao tác trên `email_allowlist`, giảng viên chỉ tác động tới vai trò `'student'` và chỉ đồng bộ `class_memberships` của lớp tương ứng; nếu tài khoản có `block_scope = 'global'`, thao tác allowlist **tuyệt đối không thể mở khóa tài khoản đó**.
+  - Chỉ duy nhất tài khoản **`owner`** (`system_role = 'owner'`) mới có quyền bổ nhiệm/thu hồi `'teacher'`, áp đặt/gỡ `block_scope = 'global'`, và truy cập toàn bộ ngân hàng câu hỏi vượt phạm vi từng lớp.
   - Không giảng viên hoặc owner nào được phép tự khóa (`blocked`) hoặc tự hạ quyền chính tài khoản đang đăng nhập của mình.
 
 ### 2.11. Không lưu Secret ở Frontend & Không lưu Private Key trong GitHub

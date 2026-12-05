@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   ClipboardCheck,
   Clock,
@@ -96,8 +97,12 @@ export function AppShell({
   hideMobileNav = false,
   pageTitle,
 }: AppShellProps) {
-  const { user, isDemoMode, signOut } = useAppServices();
+  const { user, session, isDemoMode, syncProfileEmail, signOut } =
+    useAppServices();
   const navigate = useNavigate();
+  const [syncingEmail, setSyncingEmail] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const isTeacher = user?.role === 'teacher' || user?.role === 'owner';
   const navItems = isTeacher ? TEACHER_NAV : STUDENT_NAV;
@@ -112,6 +117,24 @@ export function AppShell({
   const handleSignOut = async () => {
     await signOut();
     navigate('/login', { replace: true });
+  };
+
+  const handleSyncEmail = async () => {
+    setSyncError(null);
+    setSyncNotice(null);
+    try {
+      setSyncingEmail(true);
+      await syncProfileEmail();
+      setSyncNotice('Đã đồng bộ email tài khoản Google với hồ sơ hệ thống.');
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể đồng bộ email mới do xung đột tài khoản (EMAIL_CONFLICT).',
+      );
+    } finally {
+      setSyncingEmail(false);
+    }
   };
 
   const roleLabel =
@@ -217,6 +240,53 @@ export function AppShell({
             hideMobileNav ? 'pb-24 lg:pb-10' : 'pb-20 lg:pb-10'
           }`}
         >
+          {session?.emailMismatch && session.tokenEmail ? (
+            <div
+              className="mb-5 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-sm text-[#92400E]"
+              role="alert"
+            >
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-medium text-[#78350F]">
+                      Email trên token Google (
+                      <span className="font-mono">{session.tokenEmail}</span>)
+                      khác với email hồ sơ hệ thống (
+                      <span className="font-mono">{session.email}</span>).
+                    </p>
+                    <p className="mt-0.5 text-xs text-[#92400E]">
+                      Nhấn đồng bộ nếu bạn vừa đổi địa chỉ email Google chính và
+                      muốn cập nhật hồ sơ hiển thị.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingEmail}
+                  onClick={() => void handleSyncEmail()}
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-lg bg-[#B45309] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#92400E] disabled:opacity-60"
+                >
+                  {syncingEmail ? 'Đang đồng bộ...' : 'Đồng bộ email Google mới'}
+                </button>
+              </div>
+              {syncError ? (
+                <p className="mt-2 rounded-md border border-[#F5C6C6] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+                  {syncError}
+                </p>
+              ) : null}
+            </div>
+          ) : syncNotice ? (
+            <div
+              className="mb-5 rounded-xl border border-[#C6E4DC] bg-[#EBF5F3] px-4 py-3 text-xs font-medium text-[#0B5D56]"
+              role="status"
+            >
+              {syncNotice}
+            </div>
+          ) : null}
           {children}
         </main>
       </div>

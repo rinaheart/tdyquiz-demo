@@ -2,7 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig, type Plugin} from 'vite';
+import {defineConfig, loadEnv, type Plugin} from 'vite';
 
 const BLOCKED_MODULE_PREFIX = '\0tdyquiz-blocked-demo-module:';
 
@@ -63,14 +63,77 @@ export class MockDemoStore { constructor() { blockedDemoAccess(); } }
   };
 }
 
-export default defineConfig(({mode}) => {
+function validateProductionBuildEnv(
+  mode: string,
+  env: Record<string, string | undefined>,
+): void {
+  const requestedAppMode = (env.VITE_APP_MODE ?? '').trim().toLowerCase();
+  if (
+    (mode === 'production-app' || mode === 'production') &&
+    requestedAppMode === 'demo'
+  ) {
+    throw new Error(
+      '[TdyQuiz Build Config Error] VITE_APP_MODE=demo không thể dùng cùng build production. Hãy đặt VITE_APP_MODE=production trong .env.production-app.local.',
+    );
+  }
+
+  const requiredKeys = [
+    'VITE_FIREBASE_API_KEY',
+    'VITE_FIREBASE_AUTH_DOMAIN',
+    'VITE_FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_APP_ID',
+  ] as const;
+
+  const missing = requiredKeys.filter((k) => !(env[k] ?? '').trim());
+  if (missing.length > 0) {
+    throw new Error(
+      `[TdyQuiz Build Config Error] Thiếu cấu hình Firebase cho build production (${missing.join(', ')}). Hãy tạo .env.production-app.local (xem .env.example) trước khi chạy build:production.`,
+    );
+  }
+
+  const placeholderRegex =
+    /(your[-_]|<replace|placeholder|example\.com|changeme|firebase-web-api-key)/i;
+  const unresolvedPlaceholders = requiredKeys.filter((k) =>
+    placeholderRegex.test((env[k] ?? '').trim()),
+  );
+  if (unresolvedPlaceholders.length > 0) {
+    throw new Error(
+      `[TdyQuiz Build Config Error] Phát hiện giá trị placeholder chưa thay thế ở ${unresolvedPlaceholders.join(', ')}. Hãy điền cấu hình Firebase Web App thật trong .env.production-app.local.`,
+    );
+  }
+
+  const allowCiDummy = env.VITE_ALLOW_CI_DUMMY_FIREBASE === 'true';
+  if (!allowCiDummy) {
+    const dummyKeys = requiredKeys.filter((k) =>
+      /^(ci-dummy|dummy[-_])/i.test((env[k] ?? '').trim()),
+    );
+    if (dummyKeys.length > 0) {
+      throw new Error(
+        `[TdyQuiz Build Config Error] Giá trị CI dummy (${dummyKeys.join(', ')}) chỉ được phép trong CI khi bật VITE_ALLOW_CI_DUMMY_FIREBASE=true, không dùng cho bản deploy thật.`,
+      );
+    }
+  }
+}
+
+export default defineConfig(({command, mode}) => {
+  const loadedEnv = loadEnv(mode, __dirname, '');
+  const mergedEnv: Record<string, string | undefined> = {
+    ...loadedEnv,
+    ...process.env,
+  };
   const isProductionMode =
     mode === 'production-app' ||
-    mode === 'production' ||
-    process.env.VITE_APP_MODE === 'production';
+    (mergedEnv.VITE_APP_MODE ?? '').trim().toLowerCase() === 'production';
   const appMode = isProductionMode ? 'production' : 'demo';
 
+  if (command === 'build' && isProductionMode) {
+    validateProductionBuildEnv(mode, mergedEnv);
+  }
+
   return {
+    build: {
+      sourcemap: false,
+    },
     define: {
       'import.meta.env.VITE_APP_MODE': JSON.stringify(appMode),
     },

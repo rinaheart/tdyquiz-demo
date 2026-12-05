@@ -4,6 +4,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import type { IAuthService } from '../services/interfaces/authService';
@@ -36,28 +37,43 @@ const AppContext = createContext<AppContextValue | null>(null);
 export function AppProviders({ children }: { children: React.ReactNode }) {
   const { mode, isDemoMode, authService, dataService } = useMemo(
     () => getServices(),
-    []
+    [],
   );
   const [session, setSession] = useState<AuthSession | null>(null);
   const [isLoadingAuth, setIsLoadingAuth] = useState<boolean>(true);
+  const authEpochRef = useRef<number>(0);
 
   const refreshSession = useCallback(async () => {
-    const next = await authService.getCurrentSession();
-    setSession(next);
+    const epoch = ++authEpochRef.current;
+    const next = await authService.refreshSession();
+    if (epoch === authEpochRef.current) {
+      setSession(next);
+    }
     return next;
   }, [authService]);
 
   useEffect(() => {
     let active = true;
+    const epoch = ++authEpochRef.current;
+
+    const unsubscribe = authService.subscribeAuthState
+      ? authService.subscribeAuthState((nextSession) => {
+          if (!active) return;
+          authEpochRef.current += 1;
+          setSession(nextSession);
+          setIsLoadingAuth(false);
+        })
+      : undefined;
+
     authService
       .getCurrentSession()
       .then((current) => {
-        if (active) {
+        if (active && epoch === authEpochRef.current) {
           setSession(current);
         }
       })
       .catch(() => {
-        if (active) {
+        if (active && epoch === authEpochRef.current) {
           setSession(null);
         }
       })
@@ -66,26 +82,34 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
           setIsLoadingAuth(false);
         }
       });
+
     return () => {
       active = false;
+      unsubscribe?.();
     };
   }, [authService]);
 
   const signInDemo = useCallback(
     async (email: string) => {
+      const epoch = ++authEpochRef.current;
       const next = await authService.signInDemo(email);
-      setSession(next);
+      if (epoch === authEpochRef.current) {
+        setSession(next);
+      }
       return next;
     },
-    [authService]
+    [authService],
   );
 
   const signInWithGoogle = useCallback(async () => {
     if (!authService.signInWithGoogle) {
       throw new Error('Phương thức Google Sign-In chưa được cấu hình.');
     }
+    const epoch = ++authEpochRef.current;
     const next = await authService.signInWithGoogle();
-    setSession(next);
+    if (epoch === authEpochRef.current) {
+      setSession(next);
+    }
     return next;
   }, [authService]);
 
@@ -93,8 +117,11 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     if (!authService.bootstrapOwner) {
       throw new Error('Chức năng khởi tạo Owner chưa được hỗ trợ.');
     }
+    const epoch = ++authEpochRef.current;
     const next = await authService.bootstrapOwner();
-    setSession(next);
+    if (epoch === authEpochRef.current) {
+      setSession(next);
+    }
     return next;
   }, [authService]);
 
@@ -102,20 +129,27 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     if (!authService.syncProfileEmail) {
       return refreshSession();
     }
+    const epoch = ++authEpochRef.current;
     const next = await authService.syncProfileEmail();
-    setSession(next);
+    if (epoch === authEpochRef.current) {
+      setSession(next);
+    }
     return next;
   }, [authService, refreshSession]);
 
   const signOut = useCallback(async () => {
-    await authService.signOut();
+    authEpochRef.current += 1;
     setSession(null);
+    await authService.signOut();
   }, [authService]);
 
   const resetDemoData = useCallback(async () => {
+    const epoch = ++authEpochRef.current;
     await dataService.resetDemoData();
     const next = await authService.getCurrentSession();
-    setSession(next);
+    if (epoch === authEpochRef.current) {
+      setSession(next);
+    }
   }, [authService, dataService]);
 
   const value = useMemo<AppContextValue>(
@@ -149,7 +183,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       signOut,
       refreshSession,
       resetDemoData,
-    ]
+    ],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

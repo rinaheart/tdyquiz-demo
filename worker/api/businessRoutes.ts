@@ -39,6 +39,7 @@ import {
   createStudentAccessRequest,
   createTopicRecord,
   EXPECTED_SCHEMA_TABLES,
+  EXPECTED_SCHEMA_TRIGGERS,
   getActiveAttemptForPrincipal,
   getAttemptResultForPrincipal,
   getCatalogForPrincipal,
@@ -60,6 +61,7 @@ import {
   removeAllowlistEntryRecord,
   saveAttemptResponseMonotonic,
   setCourseClassMappings,
+  setUserGlobalBlockStatus,
   startPracticeAttempt,
   submitPracticeAttempt,
   toggleAttemptQuestionFlag,
@@ -124,7 +126,7 @@ export async function dispatchBusinessApiRoute(
 
   try {
     // ------------------------------------------------------------------
-    // 1. GET /api/ready (Readiness probe checking all 20 D1 tables)
+    // 1. GET /api/ready (Readiness probe checking all 21 D1 tables & 7 triggers)
     // ------------------------------------------------------------------
     if (pathname === '/api/ready') {
       if (method !== 'GET') {
@@ -149,10 +151,18 @@ export async function dispatchBusinessApiRoute(
             presentTablesCount: 0,
             expectedTablesCount: EXPECTED_SCHEMA_TABLES.length,
             missingTables: [...EXPECTED_SCHEMA_TABLES],
+            presentTriggersCount: 0,
+            expectedTriggersCount: EXPECTED_SCHEMA_TRIGGERS.length,
+            missingTriggers: [...EXPECTED_SCHEMA_TRIGGERS],
             checks: {
               db: false,
+              schemaTables: false,
+              schemaTriggers: false,
+              schema0003: false,
               firebaseProjectId: hasProjectId,
               initialOwnerEmail: hasOwnerEmail,
+              ownerBootstrapped: false,
+              ownerConfigured: hasOwnerEmail,
             },
           },
           503,
@@ -160,7 +170,8 @@ export async function dispatchBusinessApiRoute(
       }
 
       const readiness = await checkDatabaseReadiness(ctx.db);
-      const ready = readiness.ready && hasProjectId;
+      const ownerConfigured = readiness.ownerBootstrapped || hasOwnerEmail;
+      const ready = readiness.ready && hasProjectId && ownerConfigured;
       return jsonApiResponse(
         {
           ok: ready,
@@ -169,10 +180,18 @@ export async function dispatchBusinessApiRoute(
           presentTablesCount: readiness.tableCount,
           expectedTablesCount: readiness.expectedTableCount,
           missingTables: readiness.missingTables,
+          presentTriggersCount: readiness.triggerCount,
+          expectedTriggersCount: readiness.expectedTriggerCount,
+          missingTriggers: readiness.missingTriggers,
           checks: {
             db: readiness.ready,
+            schemaTables: readiness.missingTables.length === 0,
+            schemaTriggers: readiness.missingTriggers.length === 0,
+            schema0003: readiness.schema0003Ready,
             firebaseProjectId: hasProjectId,
             initialOwnerEmail: hasOwnerEmail,
+            ownerBootstrapped: readiness.ownerBootstrapped,
+            ownerConfigured,
           },
         },
         ready ? 200 : 503,
@@ -286,6 +305,25 @@ export async function dispatchBusinessApiRoute(
       throw new ApiHttpError(405, 'METHOD_NOT_ALLOWED', 'Method Not Allowed');
     }
 
+    const ownerUserBlockMatch = /^\/api\/owner\/users\/([^/]+)\/block$/.exec(
+      pathname,
+    );
+    if (ownerUserBlockMatch) {
+      if (method !== 'POST') {
+        throw new ApiHttpError(405, 'METHOD_NOT_ALLOWED', 'Method Not Allowed');
+      }
+      const db = requireConfiguredDb(ctx.db);
+      const principal = await authenticatePrincipal(request, db, tokenVerifier);
+      const body = await readJsonBody<{ blocked?: boolean }>(request);
+      const user = await setUserGlobalBlockStatus(
+        db,
+        principal,
+        decodeURIComponent(ownerUserBlockMatch[1]),
+        body.blocked !== false,
+      );
+      return jsonApiResponse({ user }, 200);
+    }
+
     if (pathname === '/api/owner/courses') {
       if (method !== 'POST') {
         throw new ApiHttpError(405, 'METHOD_NOT_ALLOWED', 'Method Not Allowed');
@@ -369,6 +407,11 @@ export async function dispatchBusinessApiRoute(
         description: body.description,
         estimatedMinutes: body.estimatedMinutes,
         order: body.order ?? body.sortOrder,
+        defaultQuestionCount: body.defaultQuestionCount,
+        defaultEasyRatio: body.defaultEasyRatio,
+        defaultMediumRatio: body.defaultMediumRatio,
+        defaultHardRatio: body.defaultHardRatio,
+        defaultPassThresholdPercent: body.defaultPassThresholdPercent,
       });
       return jsonApiResponse({ topic }, 201);
     }
@@ -668,11 +711,25 @@ export async function dispatchBusinessApiRoute(
         format?: 'csv' | 'json';
         content?: string;
         defaultTopicId?: string;
+        idempotencyKey?: string;
+        chunkIndex?: number;
+        totalChunks?: number;
+        totalRows?: number;
       }>(request);
       const result = await commitQuestionsImport(db, principal, {
         format: body.format === 'json' ? 'json' : 'csv',
         content: String(body.content ?? ''),
         defaultTopicId: body.defaultTopicId,
+        idempotencyKey:
+          typeof body.idempotencyKey === 'string'
+            ? body.idempotencyKey
+            : undefined,
+        chunkIndex:
+          typeof body.chunkIndex === 'number' ? body.chunkIndex : undefined,
+        totalChunks:
+          typeof body.totalChunks === 'number' ? body.totalChunks : undefined,
+        totalRows:
+          typeof body.totalRows === 'number' ? body.totalRows : undefined,
       });
       return jsonApiResponse(result, 201);
     }

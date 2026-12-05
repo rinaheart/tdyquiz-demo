@@ -23,6 +23,7 @@ import type {
   ManagedClass,
   ManagedQuestion,
   Question,
+  QuestionImportCommitInput,
   QuestionImportCommitResult,
   QuestionImportPreview,
   QuestionImportPreviewRow,
@@ -406,12 +407,50 @@ export class MockDataService implements IDataService {
       }
     }
 
+    const rawConfig = input.config as Record<string, unknown> | undefined;
+    if (rawConfig && rawConfig.passThresholdPercent !== undefined) {
+      throw new Error(
+        'Ngưỡng đạt do hệ thống quy định theo chủ đề, client không được phép ghi đè passThresholdPercent.',
+      );
+    }
+
+    const questionCount =
+      input.config?.questionCount ??
+      lookup.topic.defaultQuestionCount ??
+      DEFAULT_QUIZ_CONFIG.questionCount;
+    const ratios = input.config?.ratios ?? {
+      easy: lookup.topic.defaultRatios?.easy ?? DEFAULT_QUIZ_CONFIG.ratios.easy,
+      medium:
+        lookup.topic.defaultRatios?.medium ?? DEFAULT_QUIZ_CONFIG.ratios.medium,
+      hard: lookup.topic.defaultRatios?.hard ?? DEFAULT_QUIZ_CONFIG.ratios.hard,
+    };
+
+    if (
+      !Number.isInteger(questionCount) ||
+      questionCount < 1 ||
+      questionCount > 100
+    ) {
+      throw new Error('Số lượng câu hỏi phải là số nguyên từ 1 đến 100.');
+    }
+    if (
+      !Number.isInteger(ratios.easy) ||
+      !Number.isInteger(ratios.medium) ||
+      !Number.isInteger(ratios.hard) ||
+      ratios.easy < 0 ||
+      ratios.medium < 0 ||
+      ratios.hard < 0 ||
+      ratios.easy + ratios.medium + ratios.hard !== 100
+    ) {
+      throw new Error(
+        'Tỷ lệ độ khó Dễ / Trung bình / Khó phải là số nguyên không âm có tổng bằng 100%.',
+      );
+    }
+
     const config: QuizConfig = {
-      questionCount:
-        input.config?.questionCount ?? DEFAULT_QUIZ_CONFIG.questionCount,
-      ratios: input.config?.ratios ?? DEFAULT_QUIZ_CONFIG.ratios,
+      questionCount,
+      ratios,
       passThresholdPercent:
-        input.config?.passThresholdPercent ??
+        lookup.topic.defaultPassThresholdPercent ??
         DEFAULT_QUIZ_CONFIG.passThresholdPercent,
     };
 
@@ -1212,6 +1251,7 @@ export class MockDataService implements IDataService {
   private parseDemoImportItems(input: {
     format: 'csv' | 'json';
     content: string;
+    defaultTopicId?: string;
   }): {
     preview: QuestionImportPreview;
     validInputs: QuestionInput[];
@@ -1236,7 +1276,9 @@ export class MockDataService implements IDataService {
           : [];
       list.forEach((raw, idx) => {
         const rec = (raw ?? {}) as Record<string, unknown>;
-        const topicId = String(rec.topicId ?? rec.topic_id ?? '').trim();
+        const topicId = String(
+          rec.topicId ?? rec.topic_id ?? input.defaultTopicId ?? '',
+        ).trim();
         const difficulty = String(rec.difficulty ?? '').trim() as Difficulty;
         const stem = String(rec.stem ?? '').trim();
         const optionsRaw = Array.isArray(rec.options) ? rec.options : [];
@@ -1356,7 +1398,11 @@ export class MockDataService implements IDataService {
         headers.forEach((h, idx) => {
           rowMap[h] = cols[idx] ?? '';
         });
-        const topicId = (rowMap.topic_id ?? '').trim();
+        const topicId = (
+          rowMap.topic_id ||
+          input.defaultTopicId ||
+          ''
+        ).trim();
         const difficulty = (rowMap.difficulty ?? '').trim() as Difficulty;
         const stem = (rowMap.stem ?? '').trim();
         const options = [
@@ -1442,26 +1488,44 @@ export class MockDataService implements IDataService {
   public async previewQuestionImport(input: {
     format: 'csv' | 'json';
     content: string;
+    defaultTopicId?: string;
   }): Promise<QuestionImportPreview> {
     await this.requireTeacher();
     return this.parseDemoImportItems(input).preview;
   }
 
-  public async commitQuestionImport(input: {
-    format: 'csv' | 'json';
-    content: string;
-  }): Promise<QuestionImportCommitResult> {
+  public async commitQuestionImport(
+    input: QuestionImportCommitInput,
+    options?: {
+      onProgress?: (progress: {
+        chunkIndex: number;
+        totalChunks: number;
+        importedSoFar: number;
+        totalRows: number;
+      }) => void;
+    },
+  ): Promise<QuestionImportCommitResult> {
     await this.requireTeacher();
     const { preview, validInputs } = this.parseDemoImportItems(input);
     for (const item of validInputs) {
       await this.createQuestion(item);
     }
+    options?.onProgress?.({
+      chunkIndex: 1,
+      totalChunks: 1,
+      importedSoFar: validInputs.length,
+      totalRows: preview.totalRows,
+    });
     return {
       format: input.format,
       totalRows: preview.totalRows,
       importedCount: validInputs.length,
       skippedInvalidCount: preview.invalidCount,
       chunksCommitted: validInputs.length > 0 ? 1 : 0,
+      idempotencyKey: input.idempotencyKey,
+      totalChunks: 1,
+      chunkIndex: 0,
+      chunkImportedCount: validInputs.length,
     };
   }
 
@@ -1689,6 +1753,19 @@ export class MockDataService implements IDataService {
       title: input.title.trim(),
       description: (input.description ?? '').trim(),
       estimatedMinutes: input.estimatedMinutes ?? 15,
+      defaultQuestionCount: input.defaultQuestionCount,
+      ...(input.defaultEasyRatio !== undefined &&
+      input.defaultMediumRatio !== undefined &&
+      input.defaultHardRatio !== undefined
+        ? {
+            defaultRatios: {
+              easy: input.defaultEasyRatio,
+              medium: input.defaultMediumRatio,
+              hard: input.defaultHardRatio,
+            },
+          }
+        : {}),
+      defaultPassThresholdPercent: input.defaultPassThresholdPercent,
     };
     les.topics = [...les.topics, topic];
     return topic;

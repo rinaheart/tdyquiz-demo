@@ -99,7 +99,10 @@ export async function authenticatePrincipal(
          u.student_code AS student_code,
          u.system_role AS system_role,
          u.account_status AS account_status,
-         u.min_valid_auth_time AS min_valid_auth_time
+         u.min_valid_auth_time AS min_valid_auth_time,
+         ui.provider AS identity_provider,
+         ui.provider_email AS identity_provider_email,
+         ui.email_verified AS identity_email_verified
        FROM user_identities ui
        INNER JOIN app_users u ON u.id = ui.user_id
        WHERE ui.firebase_uid = ?1
@@ -114,6 +117,9 @@ export async function authenticatePrincipal(
       system_role: UserRole;
       account_status: AccessStatus;
       min_valid_auth_time: number | null;
+      identity_provider: string;
+      identity_provider_email: string;
+      identity_email_verified: number;
     }>();
 
   if (!row) {
@@ -140,6 +146,24 @@ export async function authenticatePrincipal(
   const storedEmail = normalizeEmail(row.user_email);
   if (!isValidEmail(storedEmail)) {
     throw new ApiHttpError(500, 'INTERNAL_ERROR', 'Dữ liệu email tài khoản không hợp lệ.');
+  }
+
+  const rawProviderEmail =
+    typeof row.identity_provider_email === 'string' ? row.identity_provider_email : '';
+  const canonicalProviderEmail = normalizeEmail(rawProviderEmail);
+  if (
+    row.identity_provider !== 'google.com' ||
+    row.identity_email_verified !== 1 ||
+    !isValidEmail(canonicalProviderEmail) ||
+    rawProviderEmail !== canonicalProviderEmail ||
+    (canonicalProviderEmail !== storedEmail &&
+      canonicalProviderEmail !== identity.normalizedEmail)
+  ) {
+    throw new ApiHttpError(
+      409,
+      'IDENTITY_CONFLICT',
+      'Bản ghi liên kết định danh Firebase không hợp lệ hoặc có xung đột dữ liệu.',
+    );
   }
 
   const emailMismatch = storedEmail !== identity.normalizedEmail;

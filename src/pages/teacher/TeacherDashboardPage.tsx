@@ -19,8 +19,11 @@ import {
 import { AppShell } from '../../components/layout/AppShell';
 import type { DemoClass, TeacherDashboardSummary } from '../../types/domain';
 
+const IS_PRODUCTION_BUILD = import.meta.env.VITE_APP_MODE === 'production';
+
 export function TeacherDashboardPage() {
   const { user, isDemoMode, dataService, resetDemoData } = useAppServices();
+  const showDemoUi = !IS_PRODUCTION_BUILD && isDemoMode;
   const [summary, setSummary] = useState<TeacherDashboardSummary | null>(null);
   const [classes, setClasses] = useState<DemoClass[]>([]);
   const [loading, setLoading] = useState(true);
@@ -85,7 +88,7 @@ export function TeacherDashboardPage() {
             </h1>
           </div>
 
-          {isDemoMode ? (
+          {showDemoUi ? (
             <button
               type="button"
               onClick={() => setResetOpen(true)}
@@ -266,7 +269,7 @@ export function TeacherDashboardPage() {
             {/* Classes List */}
             <section className="rounded-xl border border-[#DFE6E3] bg-white p-5 sm:p-6">
               <h2 className="text-base font-semibold text-[#172422]">
-                {isDemoMode
+                {showDemoUi
                   ? 'Danh sách lớp học phần (Demo)'
                   : 'Danh sách lớp học phần'}
               </h2>
@@ -299,7 +302,7 @@ export function TeacherDashboardPage() {
         ) : null}
       </div>
 
-      {isDemoMode ? (
+      {showDemoUi ? (
         <ConfirmDialog
           open={resetOpen}
           title="Xác nhận Reset Demo Data?"
