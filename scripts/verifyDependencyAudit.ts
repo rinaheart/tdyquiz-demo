@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -152,27 +160,45 @@ export function verifyGeneratedWorkerBundle(rootDir = process.cwd()): {
   let totalBytes = 0;
 
   try {
-    const res = spawnSync(
-      'bun',
-      [
-        'x',
-        'wrangler',
-        'deploy',
-        '--dry-run',
-        '--outdir',
-        tmpOutDir,
-        'worker/index.ts',
-        '--compatibility-date',
-        '2026-12-01',
-        '--name',
-        'tdyquiz-audit-check',
-      ],
-      {
-        cwd: rootDir,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
+    const tmpConfigPath = join(tmpOutDir, 'wrangler.audit.json');
+    writeFileSync(
+      tmpConfigPath,
+      JSON.stringify({
+        name: 'tdyquiz-audit-check',
+        main: resolve(rootDir, 'worker', 'index.ts'),
+        compatibility_date: '2026-12-01',
+      }),
+      'utf-8',
     );
+
+    const wranglerJsPath = resolve(rootDir, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+    const command = existsSync(wranglerJsPath) ? process.execPath : 'bun';
+    const args = existsSync(wranglerJsPath)
+      ? [
+          wranglerJsPath,
+          'deploy',
+          '--dry-run',
+          '--config',
+          tmpConfigPath,
+          '--outdir',
+          tmpOutDir,
+        ]
+      : [
+          'x',
+          'wrangler',
+          'deploy',
+          '--dry-run',
+          '--config',
+          tmpConfigPath,
+          '--outdir',
+          tmpOutDir,
+        ];
+
+    const res = spawnSync(command, args, {
+      cwd: rootDir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
     if (res.error) {
       errors.push(`Failed to invoke Wrangler dry-run Worker bundler: ${res.error.message}`);

@@ -796,6 +796,7 @@ test('GL44-04: Structured bun audit --json & text evaluator strictly fail closed
   );
 
   // 8. Wrangler dry-run Worker bundle verification confirms zero Firestore/gRPC/Mock artifacts
+  //    both when dist/ is present AND when dist/ is absent (fresh CI checkout before vite build)
   const workerBundleCheck = verifyGeneratedWorkerBundle(process.cwd());
   assert.equal(
     workerBundleCheck.passed,
@@ -804,6 +805,25 @@ test('GL44-04: Structured bun audit --json & text evaluator strictly fail closed
   );
   assert.equal(workerBundleCheck.bundleFileCount >= 1, true);
   assert.equal(workerBundleCheck.totalBytes > 0, true);
+
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const tempDistBackupPath = path.resolve(process.cwd(), 'dist.__ci_clean_checkout_test__');
+  const hadDist = fs.existsSync(distPath);
+  try {
+    if (hadDist) {
+      fs.renameSync(distPath, tempDistBackupPath);
+    }
+    const cleanCheckoutWorkerCheck = verifyGeneratedWorkerBundle(process.cwd());
+    assert.equal(
+      cleanCheckoutWorkerCheck.passed,
+      true,
+      `Expected Worker dry-run bundle check to pass on clean checkout without dist/, got: ${JSON.stringify(cleanCheckoutWorkerCheck.errors)}`,
+    );
+  } finally {
+    if (hadDist && fs.existsSync(tempDistBackupPath)) {
+      fs.renameSync(tempDistBackupPath, distPath);
+    }
+  }
 });
 
 test('GL44-06: POST /api/auth/bootstrap-owner authenticates and rate-limits BEFORE buffering request body (unauth oversize -> 401/429, auth oversize -> 413, NAT multi-UID isolation & same-UID burst 429)', async () => {

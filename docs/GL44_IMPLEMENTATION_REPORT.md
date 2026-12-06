@@ -41,16 +41,21 @@ Quá trình chạy thử `bun run test:e2e` với các kịch bản mới đã p
    - Trước GL-44, `signOut()` gọi `setSession(null)` trước và chạy `void clearUserPendingResponses(currentUserId)` bất đồng bộ không `await`. Kết quả là React điều hướng về `/login` trước khi transaction xóa `tdyquiz_autosave_queue` trên IndexedDB kịp hoàn tất.
    - **Đã sửa:** Thực hiện `await clearUserPendingResponses(currentUserId)` và `await authService.signOut()` hoàn tất **trước khi** gọi `setSession(null)`.
 
-### 2.3. Chuẩn hóa phân tích `verifyDependencyAudit.ts` (`GL44-04`)
-- Phát hiện 2 chi tiết khi kích hoạt fail-closed thật với `bun audit --json` và `dist/`:
-  1. `bun audit --json` trả về URL có suffix chữ thường (`GHSA-m9gg-hp2v-232j`), nên bổ sung `normalizeGhsaId()` chuẩn hóa về dạng `GHSA-<lowercase>` để khớp chính xác khóa allowlist `ACCEPTED_UNUSED_TRANSITIVE_ADVISORIES` mà không bỏ sót bất kỳ chữ hoa/thường nào.
-  2. `firebase/app` (`@firebase/app`) đăng ký metadata nội bộ `registerVersion("@firebase/firestore", "13.4.0")` khiến kiểm tra chuỗi thô `'firebase/firestore'` khớp nhầm vào `'@firebase/firestore'`. Đã thu hẹp kiểm tra `dist/` browser vào các token SDK/gRPC thực sự (`@grpc/grpc-js`, `grpc-js`, `initializeFirestore`, `getFirestore`, `persistentLocalCache`, `FirestoreClient`, `['"]firebase/firestore['"]`), trong khi bundle Worker (`wrangler deploy --dry-run`) vẫn cấm tuyệt đối cả `@firebase/firestore`, `MockDemoStore` và `MockAuthService`.
+### 2.3. Chuẩn hóa phân tích `verifyDependencyAudit.ts` (`GL44-04`) và khắc phục lỗi GitHub Actions Run `#22` (`ab6d977`)
+- Phát hiện và xử lý 3 điểm quan trọng trong `scripts/verifyDependencyAudit.ts` & `.github/workflows/ci.yml`:
+  1. **Nguyên nhân GitHub Actions Run `#22` (`47615266280`, commit `ab6d977`) fail ở Step 8 trên cả `ubuntu-latest` và `windows-latest` (khiến `Browser E2E` bị `skipped`):**
+     - Trên CI, Step 8 (`bun run verify:audit`) chạy ngay sau `verify:config` và **trước** các bước `vite build` (Steps 12–14), nên thư mục `./dist` **chưa tồn tại** trên một `git checkout` sạch.
+     - Khi `verifyGeneratedWorkerBundle()` gọi `wrangler deploy --dry-run` mà không truyền `--config`, Wrangler tự động nạp `wrangler.jsonc` ở thư mục gốc có khai báo `"assets": { "directory": "./dist" }` và thoát ngay với mã lỗi `1`: `The directory specified by the "assets.directory" field in your configuration file does not exist: .../dist`.
+     - **Đã sửa:** `verifyGeneratedWorkerBundle()` tạo file cấu hình tạm thời cô lập `wrangler.audit.json` trong `tmpOutDir` (chỉ gồm `name`, `main`, `compatibility_date`, không có `assets.directory`), truyền `--config <tmpConfigPath>` và gọi trực tiếp `node_modules/wrangler/bin/wrangler.js` qua `process.execPath` để tương thích tuyệt đối cả Linux lẫn Windows ngay cả khi chưa có `dist/`. Đồng thời bổ sung chạy lại `bun run verify:audit` sau `bun run build:production` trong `.github/workflows/ci.yml` và thêm regression test khi không có `dist/` vào `tests/unit/gl43Hardening.test.ts`.
+  2. **Chuẩn hóa mã GHSA (`normalizeGhsaId`):** `bun audit --json` trả về URL có suffix chữ thường (`GHSA-m9gg-hp2v-232j`), nên chuẩn hóa về dạng `GHSA-<lowercase>` để khớp chính xác khóa allowlist `ACCEPTED_UNUSED_TRANSITIVE_ADVISORIES`.
+  3. **Loại bỏ false-positive metadata trong `dist/`:** `firebase/app` (`@firebase/app`) đăng ký metadata nội bộ `registerVersion("@firebase/firestore", "13.4.0")`. Đã kiểm tra chính xác các token SDK/gRPC thực sự (`@grpc/grpc-js`, `grpc-js`, `initializeFirestore`, `getFirestore`, `persistentLocalCache`, `FirestoreClient`, `['"]firebase/firestore['"]`), trong khi bundle Worker (`wrangler deploy --dry-run`) vẫn cấm tuyệt đối cả `@firebase/firestore`, `MockDemoStore` và `MockAuthService`.
+  4. **Cô lập subshell cho bước provision Playwright trong `.github/workflows/ci.yml`:** Bọc `(cd /tmp/tdyquiz-pw && ...)` trong subshell để working directory giữ nguyên ở `$GITHUB_WORKSPACE` và dùng trực tiếp `./node_modules/.bin/tsx` thay vì `bunx tsx`.
 
 ---
 
 ## 3. Kết quả Fail-Closed Dependency Audit & Worker Bundle Scan (`GL44-04`)
 
-Đầu ra thực tế khi chạy `bun run verify:audit`:
+Đầu ra thực tế khi chạy `bun run verify:audit` (cả khi chưa có `dist/` lẫn sau khi build `dist/`):
 - **Lớp 1 — Lockfile (`bun audit --json`, fail-closed):**
   - `@grpc/grpc-js@1.9.16` (`<1.13.6`, transitive chain `firebase@13.4.0 > @firebase/firestore-compat@0.4.18 > @firebase/firestore@4.20.0 > @grpc/grpc-js@1.9.16`):
     - `GHSA-m9gg-hp2v-232j` (`high`) — risk-acceptance đến `2027-03-05`
@@ -58,7 +63,7 @@ Quá trình chạy thử `bun run test:e2e` với các kịch bản mới đã p
   - **0** advisory chưa phê duyệt, **0** advisory quá hạn.
 - **Lớp 2 — Source imports (`src/` & `worker/`):** `PASS` (`0` import Firestore/gRPC).
 - **Lớp 3 — Browser bundle (`dist/`):** `PASS` (`0` symbol Firestore SDK / gRPC runtime).
-- **Lớp 4 — Generated Cloudflare Worker bundle (`bun x wrangler deploy --dry-run`):** `PASS` (`bundleFileCount: 1`, `totalBytes: 360.385`, `firestoreOrGrpcReferences: 0`).
+- **Lớp 4 — Generated Cloudflare Worker bundle (`wrangler deploy --dry-run --config <isolated>`):** `PASS` (`bundleFileCount: 1`, `totalBytes: 360.878`, `firestoreOrGrpcReferences: 0`).
 - **Lớp 5 — Deployed Runtime:** `PENDING_OPERATOR` (xác minh sau deploy tại Staging `Gate G-14` và Production `Gate G-20`).
 
 ---
