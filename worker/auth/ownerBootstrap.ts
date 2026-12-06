@@ -1,4 +1,14 @@
 import { isValidEmail, normalizeEmail } from '../../src/utils/email';
+import { apiErrorResponse, ApiHttpError } from '../api/httpError';
+import {
+  enforceRateLimit,
+  resolveClientIpKey,
+  type RateLimitBinding,
+} from '../api/rateLimit';
+import {
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  readRequestBodyBytesWithLimit,
+} from '../api/requestBody';
 import {
   extractBearerToken,
   InvalidTokenError,
@@ -82,10 +92,16 @@ export interface ExecuteOwnerBootstrapResult {
   auditLogId: string | null;
 }
 
+export interface OwnerBootstrapRateLimitConfig {
+  binding?: RateLimitBinding;
+  requireBinding?: boolean;
+}
+
 export interface OwnerBootstrapHandlerDependencies {
   tokenVerifier: TokenVerifier;
   db: D1DatabaseLike;
   initialOwnerEmail: string | undefined | null;
+  rateLimit?: OwnerBootstrapRateLimitConfig;
   nowIso?: () => string;
   idGenerator?: () => string;
 }
@@ -929,6 +945,9 @@ export async function executeOwnerBootstrap(
 const BOOTSTRAP_HEADERS: Record<string, string> = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
 };
 
 function jsonBootstrapResponse(
@@ -950,14 +969,38 @@ function jsonBootstrapResponse(
  *
  * Security invariants:
  * - Strictly supports HTTP POST (returns 405 with `Allow: POST` for all other methods).
+ * - Enforces streaming 128 KiB body limit via `readRequestBodyBytesWithLimit` before parsing.
  * - Requires a valid Firebase ID Token (`Authorization: Bearer <token>`).
- * - Never reads `userId`, `targetUserId`, `email`, or `role` from request body, query params, or headers.
+ * - Enforces two-tier rate limiting on `RL_AUTH`: missing/invalid tokens are charged to
+ *   `auth-bootstrap-unauth:<ip>`, while verified tokens are charged to `auth-bootstrap:user:<uid>`.
+ * - Requires a valid JSON body containing `{ confirmBootstrap: true }` (returns 400 VALIDATION_ERROR otherwise).
+ * - Forwards optional `displayName` from the request body while strictly ignoring any client-supplied
+ *   `userId`, `targetUserId`, `email`, or `role`.
  * - Never leaks secrets, SQL errors, stack traces, or whether arbitrary emails exist in the database.
  * - Always sets `Cache-Control: no-store`.
  */
 export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependencies) {
   const nowIso = deps.nowIso ?? (() => new Date().toISOString());
   const generateId = deps.idGenerator ?? (() => crypto.randomUUID());
+
+  const enforceBootstrapRateLimit = async (key: string): Promise<Response | null> => {
+    if (!deps.rateLimit?.binding && !deps.rateLimit?.requireBinding) {
+      return null;
+    }
+    try {
+      await enforceRateLimit(deps.rateLimit?.binding, key, {
+        message: 'Quá nhiều yêu cầu khởi tạo Owner. Vui lòng thử lại sau ít phút.',
+        requireBinding: deps.rateLimit?.requireBinding,
+        bindingName: 'RL_AUTH',
+      });
+      return null;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        return apiErrorResponse(err);
+      }
+      throw err;
+    }
+  };
 
   return async function handlePostOwnerBootstrap(request: Request): Promise<Response> {
     if (request.method !== 'POST') {
@@ -966,8 +1009,28 @@ export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependenc
       });
     }
 
+    let rawBodyBytes: Uint8Array;
+    try {
+      rawBodyBytes = await readRequestBodyBytesWithLimit(
+        request,
+        DEFAULT_MAX_JSON_BODY_BYTES,
+      );
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        return apiErrorResponse(err);
+      }
+      return jsonBootstrapResponse({ error: 'Internal Server Error' }, 500);
+    }
+
+    const clientIpKey = resolveClientIpKey(request);
     const token = extractBearerToken(request.headers.get('authorization'));
     if (!token) {
+      const rateLimitErrorRes = await enforceBootstrapRateLimit(
+        `auth-bootstrap-unauth:${clientIpKey}`,
+      );
+      if (rateLimitErrorRes) {
+        return rateLimitErrorRes;
+      }
       return jsonBootstrapResponse({ error: 'Unauthorized' }, 401, {
         'www-authenticate': 'Bearer',
       });
@@ -978,6 +1041,12 @@ export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependenc
       rawIdentity = await deps.tokenVerifier.verifyIdToken(token);
     } catch (error) {
       if (error instanceof InvalidTokenError) {
+        const rateLimitErrorRes = await enforceBootstrapRateLimit(
+          `auth-bootstrap-unauth:${clientIpKey}`,
+        );
+        if (rateLimitErrorRes) {
+          return rateLimitErrorRes;
+        }
         return jsonBootstrapResponse({ error: 'Unauthorized' }, 401, {
           'www-authenticate': 'Bearer',
         });
@@ -987,16 +1056,64 @@ export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependenc
 
     const normalizedIdentity = normalizeVerifiedIdentity(rawIdentity);
     if (!normalizedIdentity) {
+      const rateLimitErrorRes = await enforceBootstrapRateLimit(
+        `auth-bootstrap-unauth:${clientIpKey}`,
+      );
+      if (rateLimitErrorRes) {
+        return rateLimitErrorRes;
+      }
       return jsonBootstrapResponse({ error: 'Unauthorized' }, 401, {
         'www-authenticate': 'Bearer',
       });
     }
+
+    const userRateLimitErrorRes = await enforceBootstrapRateLimit(
+      `auth-bootstrap:user:${normalizedIdentity.firebaseUid}`,
+    );
+    if (userRateLimitErrorRes) {
+      return userRateLimitErrorRes;
+    }
+
+    // Parse and validate JSON body: must contain { confirmBootstrap: true }
+    let parsedBody: Record<string, unknown> | null = null;
+    const rawText = new TextDecoder().decode(rawBodyBytes).trim();
+    if (rawText.length > 0) {
+      try {
+        const candidate = JSON.parse(rawText) as unknown;
+        if (
+          candidate &&
+          typeof candidate === 'object' &&
+          !Array.isArray(candidate)
+        ) {
+          parsedBody = candidate as Record<string, unknown>;
+        }
+      } catch {
+        parsedBody = null;
+      }
+    }
+
+    if (!parsedBody || parsedBody.confirmBootstrap !== true) {
+      return apiErrorResponse(
+        new ApiHttpError(
+          400,
+          'VALIDATION_ERROR',
+          'Yêu cầu khởi tạo Owner phải là đối tượng JSON hợp lệ có trường confirmBootstrap: true.',
+        ),
+      );
+    }
+
+    const bodyDisplayName =
+      typeof parsedBody.displayName === 'string' &&
+      parsedBody.displayName.trim().length > 0
+        ? parsedBody.displayName.trim().slice(0, 120)
+        : undefined;
 
     let result: ExecuteOwnerBootstrapResult;
     try {
       result = await executeOwnerBootstrap(deps.db, {
         identity: normalizedIdentity,
         initialOwnerEmail: deps.initialOwnerEmail,
+        displayName: bodyDisplayName,
         nowIso: nowIso(),
         userIdGenerator: generateId,
         identityIdGenerator: generateId,

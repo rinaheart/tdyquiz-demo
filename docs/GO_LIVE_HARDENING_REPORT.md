@@ -1,7 +1,7 @@
 # BÁO CÁO HARDENING SẴN SÀNG GO-LIVE (`GO_LIVE_HARDENING_REPORT`)
 
 - **Hệ thống:** TdyQuiz (`https://quiz.tdy.io.vn`)
-- **Phạm vi:** Giai đoạn Go-Live Readiness Completion (Phase G1 → G4) kế tiếp Phase C.0.2 & Pre-Go-Live Hardening
+- **Phạm vi:** Giai đoạn Go-Live Readiness Completion (Phase G1 → G4) & Phase `GL-43` (Rate-Limit Isolation, Auth Burst Safety, Fail-Closed Guards & Release Evidence Sync)
 - **Kiến trúc:** Firebase Auth (Spark) + Cloudflare Workers (`ASSETS` + Worker API) + Cloudflare D1 (`22` bảng + `7` triggers, migrations `0001`–`0004`)
 - **Ghi chú:** Không sửa đổi `migrations/0001`–`0004`; giữ `ADR-001` ở trạng thái `Proposed`; giữ nguyên độc lập Demo Mode.
 
@@ -9,24 +9,31 @@
 
 ## 1. Các Kiểm soát Bảo mật & Chịu tải Đã Bổ sung
 
-### 1.1. Rate Limiting Tích hợp Cloudflare Native (`worker/api/rateLimit.ts`, `wrangler.*.jsonc.example`)
-- Khai báo 5 Cloudflare Rate Limiting bindings (`[[ratelimits]]`, chu kỳ `period: 60` giây) trong cả `wrangler.production.jsonc.example` và `wrangler.staging.jsonc.example`:
-  - `RL_AUTH` (`namespace_id: 1001`, `limit: 30/60s`) — các endpoint `/api/auth/*`
-  - `RL_ACCESS_REQUESTS` (`namespace_id: 1002`, `limit: 10/60s`) — gửi yêu cầu truy cập
-  - `RL_TEACHER_ADMIN` (`namespace_id: 1003`, `limit: 60/60s`) — quản trị allowlist, lớp, owner, duyệt yêu cầu
-  - `RL_QUESTION_IMPORT` (`namespace_id: 1004`, `limit: 30/60s`) — preview & commit nhập câu hỏi
-  - `RL_ATTEMPTS` (`namespace_id: 1005`, `limit: 120/60s`) — tạo đề, autosave, flag, nộp bài
-- Kết hợp fallback bộ đếm in-memory theo cửa sổ trượt trên môi trường Miniflare/test local khi binding Cloudflare chưa được cấp phát, trả `429 RATE_LIMITED` kèm header `Retry-After` chuẩn HTTP và hiển thị thông báo tiếng Việt thân thiện ở `src/services/production/apiClient.ts`.
+### 1.1. Rate Limiting Cô lập Môi trường, NAT-Safe & Fail-Closed (`worker/api/rateLimit.ts`, `wrangler.*.jsonc.example`)
+- Khai báo 5 Cloudflare Rate Limiting bindings (`[[ratelimits]]`, chu kỳ `period: 60` giây) với **`namespace_id` tách biệt hoàn toàn giữa Production và Staging** (được kiểm tra tự động qua `validateCrossEnvironmentRateLimitIsolation` trong `scripts/verifyDeploymentConfig.ts`):
+  - `RL_AUTH` (Production `namespace_id: "1001"`, Staging `namespace_id: "2001"`, `limit: 30/60s`) — các endpoint `/api/auth/*`
+  - `RL_ACCESS_REQUESTS` (Production `namespace_id: "1002"`, Staging `namespace_id: "2002"`, `limit: 10/60s`) — gửi yêu cầu truy cập
+  - `RL_TEACHER_ADMIN` (Production `namespace_id: "1003"`, Staging `namespace_id: "2003"`, `limit: 60/60s`) — quản trị allowlist, lớp, owner, duyệt yêu cầu
+  - `RL_QUESTION_IMPORT` (Production `namespace_id: "1004"`, Staging `namespace_id: "2004"`, `limit: 30/60s`) — preview & commit nhập câu hỏi
+  - `RL_ATTEMPTS` (Production `namespace_id: "1005"`, Staging `namespace_id: "2005"`, `limit: 120/60s`) — tạo đề, autosave, flag, nộp bài
+- **Chống nghẽn Wi-Fi/NAT lớp học trên `/api/auth/*` (`GL43-02`):**
+  - Request thiếu Bearer token hoặc mang JWT không hợp lệ bị tính vào khóa theo IP (`auth-session-unauth:<ip>`, `auth-bootstrap-unauth:<ip>`, `auth-init-unauth:<ip>`, `auth-sync-unauth:<ip>`).
+  - Request có Firebase ID Token hợp lệ được xác thực RS256 **đúng một lần duy nhất** rồi tính vào khóa cô lập theo từng người dùng (`auth-session:user:<firebaseUid>`, `auth-bootstrap:user:<firebaseUid>`, `auth-init:<firebaseUid>`, `auth-sync:<firebaseUid>`). Nhờ đó 50–150 sinh viên đăng nhập đồng thời sau cùng một địa chỉ IP NAT không làm nghẽn lẫn nhau (`50/50` `200 OK` trong `tests/unit/gl43Hardening.test.ts`).
+- **Fail-Closed `503` khi thiếu binding ở Production/Staging (`GL43-03`, `GL43-04`):**
+  - Cả `wrangler.production.jsonc.example` và `wrangler.staging.jsonc.example` đều bắt buộc có `"REQUIRE_RATE_LIMITS": "true"` trong `vars`.
+  - Khi `REQUIRE_RATE_LIMITS="true"`, nếu bất kỳ binding `RL_*` nào bị thiếu ở runtime, Worker **không** rơi về bộ đếm bộ nhớ tạm mà dùng `createMissingRequiredRateLimitBinding` trả ngay HTTP `503 Service Unavailable` (`code: "RATE_LIMIT_UNAVAILABLE"`) và ghi log `[worker] RATE_LIMIT_BINDING_MISSING`.
+  - Bộ đếm in-memory (`createInMemoryRateLimitBinding`) **chỉ** được phép dùng trong unit test hoặc Miniflare local khi `REQUIRE_RATE_LIMITS` không bật.
+  - Hàm `resolveClientIpKey` chỉ đọc header `cf-connecting-ip` do Cloudflare Edge gắn, tuyệt đối không tin `x-forwarded-for` do client tự gửi.
 
-### 1.2. Giới hạn Kích thước Body theo Luồng (`worker/api/requestBody.ts`, `worker/index.ts`, `worker/api/businessRoutes.ts`)
+### 1.2. Giới hạn Kích thước Body theo Luồng & Chuẩn hóa Contract Owner Bootstrap (`worker/api/requestBody.ts`, `worker/auth/ownerBootstrap.ts`)
 - Bổ sung `readRequestBodyBytesWithLimit` và `enforceRequestBodyByteLimit` đọc stream từng chunk thay vì phụ thuộc đơn thuần vào `Content-Length` (chống giả mạo/thiếu header khi truyền chunked):
   - Endpoint JSON chuẩn (bao gồm `POST /api/auth/bootstrap-owner`): tối đa `128 KiB` (`131_072` bytes).
   - Endpoint import ngân hàng câu hỏi (`/api/teacher/questions/import/*`): tối đa `512 KiB` (`524_288` bytes).
 - Vượt ngưỡng trả ngay `413 PAYLOAD_TOO_LARGE` với `Cache-Control: no-store`.
-- Vẫn giữ đúng trình tự fail-closed: request không có token hợp lệ tới `POST /api/auth/bootstrap-owner` trả `401 Unauthorized` trước khi parse JSON nghiệp vụ, nhưng vẫn chặn body quá khổ ở tầng bảo vệ kích thước.
+- **`POST /api/auth/bootstrap-owner` (`GL43-07`):** Đọc raw body bytes đúng 1 lần duy nhất (`<= 128 KiB`), kiểm tra token và rate limit 2 tầng, sau đó bắt buộc JSON body có `{ "confirmBootstrap": true }` (trả `400 VALIDATION_ERROR` nếu body rỗng, thiếu `confirmBootstrap`, hoặc `confirmBootstrap !== true`), chuyển tiếp `displayName` tùy chọn và bỏ qua hoàn toàn mọi trường `userId`/`email`/`role` do client gửi lên.
 
 ### 1.3. HTTP Security Headers cho Static Assets (`public/_headers`)
-- Bổ sung `public/_headers` (tự động sao chép sang `dist/_headers` trong mọi lần build Staging/Production) áp dụng trên `/*`:
+- Bổ sung `public/_headers` (tự động sao chép sang `dist/_headers` trong mọi lần build Staging/Production và được kiểm tra bắt buộc trong `scripts/verifyProductionBundle.ts`) áp dụng trên `/*`:
   - `X-Content-Type-Options: nosniff`
   - `X-Frame-Options: DENY`
   - `Referrer-Policy: strict-origin-when-cross-origin`
@@ -34,7 +41,6 @@
   - `Strict-Transport-Security: max-age=31536000` *(không gắn `includeSubDomains`/`preload` để bảo vệ các subdomain khác của `tdy.io.vn`)*
   - `Cross-Origin-Opener-Policy: same-origin-allow-popups` *(tương thích bắt buộc với Firebase `signInWithPopup`)*
   - `Content-Security-Policy` cho phép đúng các origin cần thiết của Google/Firebase Auth (`apis.google.com`, `www.gstatic.com`, `securetoken.googleapis.com`, `identitytoolkit.googleapis.com`, `www.googleapis.com`, `*.firebaseapp.com`, `accounts.google.com`, `*.googleusercontent.com`, `fonts.googleapis.com`, `fonts.gstatic.com`), khóa `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`.
-- Đã kiểm chứng thực tế qua `wrangler dev --local` (`curl -I http://127.0.0.1:8789/login` trả đủ toàn bộ 7 security headers và `playwright-cli` ghi nhận `0` console/CSP/COOP errors).
 
 ### 1.4. Giảm Thiểu Lộ Thông tin Probe (`/api/ready`) & Thu Hồi Phiên (`revoke-sessions`)
 - `GET /api/ready` tách rõ `infrastructureReady` (22 bảng, 7 triggers, schema 0003/0004, `FIREBASE_PROJECT_ID`) và `applicationSetup` (`ownerConfigured`, `ownerBootstrapped`), giữ số đếm (`presentTablesCount`, `expectedTablesCount`, `presentTriggersCount`, `expectedTriggersCount`) và cờ boolean, **loại bỏ hoàn toàn** `missingTables` và `missingTriggers` khỏi payload công khai.
@@ -44,19 +50,20 @@
 - Nâng debounce mặc định của `AutosaveCoordinator` từ `350ms` lên **`2000ms`** nhằm giảm mạnh số lượt ghi `attempt_responses` trên D1 Free Tier (`100.000` rows written/ngày), đồng thời giữ nguyên `flushQuestion` khi chuyển câu và `flushAll` trước khi nộp bài / `beforeunload` / `visibilitychange`.
 - Bổ sung hàng đợi IndexedDB phân tách theo khóa phức hợp `userId::attemptId::questionId` (`src/utils/autosaveQueue.ts`) kèm dọn TTL 7 ngày (`AUTOSAVE_QUEUE_TTL_MS`), hòa giải revision đơn điệu (`reconcileAttemptResponsesWithQueue`), xóa tự động khi nộp bài thành công, chuyển tài khoản hoặc đăng xuất. Hàng đợi **không bao giờ** lưu `correctOptionId` hay điểm số.
 - Giới hạn phía client `MAX_BULK_ALLOWLIST_EMAILS = 500` tại `src/pages/teacher/AllowlistPage.tsx` (khớp trần xử lý an toàn của API `/api/allowlist/bulk`).
-- Chuẩn hóa thông báo lỗi tiếng Việt rõ ràng trong `apiClient.ts` và `firebaseAuthService.ts` cho các mã `429` (`Retry-After`), `413`, `401` phiên bị thu hồi, `auth/popup-blocked`, `auth/popup-closed-by-user`, và `409` khi bootstrap Owner.
 
 ---
 
-## 2. Kết quả Kiểm chứng Tự động Sau Hardening
+## 2. Kết quả Kiểm chứng Tự động Sau Hardening (Bao gồm Phase GL-43)
 
 | Hạng mục kiểm chứng | Lệnh thực thi | Kết quả |
 |---|---|---|
 | TypeScript strict check | `bun run lint` | **PASS (0 lỗi)** |
-| Unit + D1 Local Integration Tests | `bun run test` | **PASS (108/108 tests)** |
-| Deployment Config Verification | `bun run verify:config && bun run verify:staging:config` | **PASS** |
+| Deployment Config & Cross-Env Rate-Limit Isolation | `bun run verify:config && bun run verify:staging:config` | **PASS (`1001..1005` vs `2001..2005` disjoint)** |
+| Dependency Advisory & Zero Firestore/gRPC Guard | `bun run verify:audit` | **PASS (`0` unaccepted advisories, `0` Firestore/gRPC imports)** |
+| Unit + D1 Local Integration Tests | `bun run test` | **PASS (119/119 tests)** |
 | Local D1 Restore Drill | `bun run restore:drill:local` | **PASS (22 bảng, 7 triggers, 0 FK violations)** |
 | Miniflare Concurrency Load Smoke (`15 / 30 / 50` CCU) | `LOAD_TEST_STUDENTS={15,30,50} bun run load:test:local` | **PASS (0 errors, 0 duplicate results, 0 FK errors)** |
-| Production Bundle & Isolation Scan | `bun run build:production && bun run verify:bundle:production` | **PASS (0 sourcemaps, 0 sentinel violations)** |
+| Staging & Production Bundle Isolation Scan | `bun run build:staging && bun run verify:bundle:production && bun run build:production && bun run verify:bundle:production` | **PASS (0 sourcemaps, 0 sentinel violations, `dist/_headers` present)** |
 | Worker Smoke Test | `bun run build:demo && bun run smoke:worker` | **PASS** |
-| Browser E2E Demo + Production Local Assets (`playwright-cli`) | Chrome headless trên `http://localhost:3000` & `http://127.0.0.1:8789` | **PASS (0 console/page errors, 0 mobile overflow)** |
+| Reproducible Automated Browser E2E Suite | `bun run test:e2e` | **PASS (Demo + Production Local Worker/D1 + Security Invariants + Offline Queue + Mobile `390x844` `0px` overflow)** |
+

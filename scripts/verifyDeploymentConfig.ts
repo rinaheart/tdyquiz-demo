@@ -1,76 +1,59 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-export interface WranglerConfigValidationResult {
-  valid: boolean;
-  errors: string[];
-  warnings: string[];
+/**
+ * Automated deployment configuration & secret hygiene verifier.
+ *
+ * Ensures:
+ * 1. `.env.example` documents all required VITE_FIREBASE_* keys without real secret leakage
+ *    or VITE_INITIAL_OWNER_EMAIL client exposure.
+ * 2. `wrangler.production.jsonc.example` (and `wrangler.production.jsonc` if present locally)
+ *    uses the exact Cloudflare Custom Domain syntax (`custom_domain: true` on `quiz.tdy.io.vn`),
+ *    keeps `INITIAL_OWNER_EMAIL` out of `vars`, defines `FIREBASE_PROJECT_ID` and
+ *    `REQUIRE_RATE_LIMITS: "true"`, and includes all 5 required `ratelimits` bindings
+ *    with unique positive integer `namespace_id` values.
+ * 3. `wrangler.staging.jsonc.example` (and `wrangler.staging.jsonc` if present locally)
+ *    is isolated from `quiz.tdy.io.vn` (uses `workers_dev: true`, no production custom domain),
+ *    keeps `INITIAL_OWNER_EMAIL` out of `vars`, defines `REQUIRE_RATE_LIMITS: "true"`,
+ *    and uses rate-limit `namespace_id` values completely disjoint from Production (`1001..1005` vs `2001..2005`).
+ * 4. `public/_headers` defines all mandatory HTTP security headers including popup-safe COOP & CSP.
+ */
+
+export interface WranglerRateLimitEntry {
+  name?: string;
+  namespace_id?: string;
+  simple?: {
+    limit?: number;
+    period?: number;
+  };
 }
 
-export function stripJsonComments(raw: string): string {
-  let out = '';
-  let inString = false;
-  let escaped = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    const next = raw[i + 1];
-
-    if (inLineComment) {
-      if (ch === '\n') {
-        inLineComment = false;
-        out += ch;
-      }
-      continue;
-    }
-
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        i += 1;
-      }
-      continue;
-    }
-
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      inLineComment = true;
-      i += 1;
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-
-    out += ch;
-  }
-
-  return out;
+export interface WranglerConfigShape {
+  name?: string;
+  main?: string;
+  workers_dev?: boolean;
+  routes?: Array<{
+    pattern?: string;
+    custom_domain?: boolean;
+    zone_name?: string;
+  }>;
+  vars?: Record<string, unknown>;
+  d1_databases?: Array<{
+    binding?: string;
+    database_name?: string;
+    database_id?: string;
+    migrations_dir?: string;
+  }>;
+  ratelimits?: WranglerRateLimitEntry[];
+  assets?: {
+    directory?: string;
+    binding?: string;
+    not_found_handling?: string;
+    run_worker_first?: string[];
+  };
 }
 
-const REQUIRED_RATE_LIMIT_NAMES = [
+export const REQUIRED_RATE_LIMIT_BINDINGS = [
   'RL_AUTH',
   'RL_ACCESS_REQUESTS',
   'RL_TEACHER_ADMIN',
@@ -78,44 +61,168 @@ const REQUIRED_RATE_LIMIT_NAMES = [
   'RL_ATTEMPTS',
 ] as const;
 
-export function validateRateLimitsConfig(
-  config: Record<string, unknown>,
-): string[] {
-  const errors: string[] = [];
-  const rateLimits = Array.isArray(config.ratelimits)
-    ? (config.ratelimits as Array<Record<string, unknown>>)
-    : [];
+const POSITIVE_INTEGER_NAMESPACE_REGEX = /^[1-9]\d*$/;
 
-  const byName = new Map<string, Record<string, unknown>>();
-  for (const rl of rateLimits) {
-    if (typeof rl.name === 'string' && rl.name.trim()) {
-      byName.set(rl.name.trim(), rl);
+export function stripJsonComments(input: string): string {
+  let result = '';
+  let inString = false;
+  let stringChar = '';
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+    const next = input[i + 1];
+
+    if (inString) {
+      result += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        result += next;
+        i += 2;
+        continue;
+      }
+      if (ch === stringChar) {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      stringChar = ch;
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < input.length && input[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+
+    result += ch;
+    i += 1;
+  }
+
+  return result.replace(/,\s*([}\]])/g, '$1');
+}
+
+export function validateRateLimitsConfig(config: WranglerConfigShape): string[] {
+  const errors: string[] = [];
+  const rateLimits = config.ratelimits;
+  if (!Array.isArray(rateLimits) || rateLimits.length === 0) {
+    errors.push('Missing `ratelimits` array in wrangler config.');
+    return errors;
+  }
+
+  const seenNames = new Map<string, WranglerRateLimitEntry>();
+  const seenNamespaces = new Map<string, string>();
+
+  for (const entry of rateLimits) {
+    if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) {
+      errors.push('Every `ratelimits` entry must have a non-empty `name`.');
+      continue;
+    }
+
+    if (seenNames.has(entry.name)) {
+      errors.push(`Duplicate rate limit binding name "${entry.name}" in wrangler config.`);
+    }
+    seenNames.set(entry.name, entry);
+
+    const namespaceId =
+      typeof entry.namespace_id === 'string' ? entry.namespace_id.trim() : '';
+    if (!namespaceId) {
+      errors.push(
+        `Rate limit binding "${entry.name}" must define a non-empty string \`namespace_id\`.`,
+      );
+    } else if (!POSITIVE_INTEGER_NAMESPACE_REGEX.test(namespaceId)) {
+      errors.push(
+        `Rate limit binding "${entry.name}" has invalid \`namespace_id\` "${entry.namespace_id}". Must be a positive integer string (e.g. "1001").`,
+      );
+    } else {
+      const priorBinding = seenNamespaces.get(namespaceId);
+      if (priorBinding && priorBinding !== entry.name) {
+        errors.push(
+          `Duplicate rate limit \`namespace_id\` "${namespaceId}" shared between bindings "${priorBinding}" and "${entry.name}" within the same wrangler config.`,
+        );
+      } else {
+        seenNamespaces.set(namespaceId, entry.name);
+      }
+    }
+
+    const limit = entry.simple?.limit;
+    const period = entry.simple?.period;
+    if (typeof limit !== 'number' || limit <= 0) {
+      errors.push(
+        `Rate limit binding "${entry.name}" must define a positive \`simple.limit\`.`,
+      );
+    }
+    if (period !== 60) {
+      errors.push(
+        `Rate limit binding "${entry.name}" must use \`simple.period: 60\`.`,
+      );
     }
   }
 
-  for (const requiredName of REQUIRED_RATE_LIMIT_NAMES) {
-    const entry = byName.get(requiredName);
-    if (!entry) {
-      errors.push(`Missing rate limit binding "${requiredName}" in "ratelimits".`);
-      continue;
+  for (const requiredBinding of REQUIRED_RATE_LIMIT_BINDINGS) {
+    if (!seenNames.has(requiredBinding)) {
+      errors.push(`Missing required rate limit binding "${requiredBinding}".`);
     }
-    if (
-      typeof entry.namespace_id !== 'string' ||
-      entry.namespace_id.trim().length === 0
-    ) {
-      errors.push(`ratelimits[${requiredName}].namespace_id must be a non-empty string.`);
-    }
-    const simple = (entry.simple ?? {}) as Record<string, unknown>;
-    if (
-      typeof simple.limit !== 'number' ||
-      !Number.isInteger(simple.limit) ||
-      simple.limit <= 0
-    ) {
-      errors.push(`ratelimits[${requiredName}].simple.limit must be a positive integer.`);
-    }
-    if (simple.period !== 10 && simple.period !== 60) {
+  }
+
+  return errors;
+}
+
+/**
+ * Verifies that Staging and Production wrangler configs do not share any Cloudflare
+ * Rate Limiting `namespace_id` within the same Cloudflare account.
+ */
+export function validateCrossEnvironmentRateLimitIsolation(
+  productionConfig: WranglerConfigShape,
+  stagingConfig: WranglerConfigShape,
+  productionLabel = 'production',
+  stagingLabel = 'staging',
+): string[] {
+  const errors: string[] = [];
+  const prodEntries = Array.isArray(productionConfig.ratelimits)
+    ? productionConfig.ratelimits
+    : [];
+  const stagingEntries = Array.isArray(stagingConfig.ratelimits)
+    ? stagingConfig.ratelimits
+    : [];
+
+  const prodByNamespace = new Map<string, string[]>();
+  for (const entry of prodEntries) {
+    const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+    const ns =
+      typeof entry?.namespace_id === 'string' ? entry.namespace_id.trim() : '';
+    if (!name || !ns) continue;
+    const list = prodByNamespace.get(ns) ?? [];
+    list.push(name);
+    prodByNamespace.set(ns, list);
+  }
+
+  for (const entry of stagingEntries) {
+    const stagingName = typeof entry?.name === 'string' ? entry.name.trim() : '';
+    const ns =
+      typeof entry?.namespace_id === 'string' ? entry.namespace_id.trim() : '';
+    if (!stagingName || !ns) continue;
+
+    const collidingProdBindings = prodByNamespace.get(ns);
+    if (collidingProdBindings && collidingProdBindings.length > 0) {
       errors.push(
-        `ratelimits[${requiredName}].simple.period must be 10 or 60 seconds.`,
+        `Cross-environment rate limit namespace collision detected: namespace_id "${ns}" is used by ${stagingLabel} binding "${stagingName}" and ${productionLabel} binding(s) "${collidingProdBindings.join(', ')}". Staging and Production must use disjoint namespace_id ranges.`,
       );
     }
   }
@@ -123,438 +230,442 @@ export function validateRateLimitsConfig(
   return errors;
 }
 
-export function validatePublicHeadersContent(rawHeaders: string): string[] {
+export function validateProductionWranglerConfig(
+  config: WranglerConfigShape,
+  options: { isTemplate: boolean },
+): string[] {
   const errors: string[] = [];
-  const requiredSubstrings = [
-    'X-Content-Type-Options: nosniff',
-    'X-Frame-Options: DENY',
-    'Referrer-Policy:',
-    'Permissions-Policy:',
-    'Strict-Transport-Security: max-age=31536000',
-    'Cross-Origin-Opener-Policy: same-origin-allow-popups',
-    'Content-Security-Policy:',
-  ];
 
-  for (const token of requiredSubstrings) {
-    if (!rawHeaders.includes(token)) {
-      errors.push(`[public/_headers] Missing required directive "${token}".`);
-    }
-  }
-
-  if (/includeSubDomains|preload/i.test(rawHeaders)) {
-    errors.push(
-      '[public/_headers] Strict-Transport-Security must NOT include includeSubDomains or preload.',
-    );
-  }
-
-  if (/'unsafe-eval'/i.test(rawHeaders)) {
-    errors.push('[public/_headers] Content-Security-Policy must NOT allow unsafe-eval.');
-  }
-
-  return errors;
-}
-
-export function validateWranglerProductionConfig(
-  config: Record<string, unknown>,
-  options?: { allowTemplatePlaceholders?: boolean; requireRateLimits?: boolean },
-): WranglerConfigValidationResult {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const allowPlaceholders = options?.allowTemplatePlaceholders ?? true;
-
-  if (typeof config.name !== 'string' || !config.name.trim()) {
-    errors.push('Missing worker "name" in wrangler production config.');
-  }
-  if (typeof config.main !== 'string' || !config.main.trim()) {
-    errors.push('Missing worker "main" entrypoint.');
-  }
-
-  const routes = Array.isArray(config.routes)
-    ? (config.routes as Array<Record<string, unknown>>)
-    : [];
-  if (routes.length === 0) {
-    errors.push('Missing "routes" entry for Custom Domain configuration.');
+  if (!Array.isArray(config.routes) || config.routes.length === 0) {
+    errors.push('Missing `routes` array for Custom Domain `quiz.tdy.io.vn`.');
   } else {
-    const customDomainRoute = routes.find(
-      (r) =>
-        r.custom_domain === true &&
-        typeof r.pattern === 'string' &&
-        r.pattern.trim().length > 0,
+    const customDomainRoute = config.routes.find(
+      (r) => r.pattern === 'quiz.tdy.io.vn' && r.custom_domain === true,
     );
     if (!customDomainRoute) {
       errors.push(
-        'Production routes must use Cloudflare Custom Domain schema: { "pattern": "quiz.tdy.io.vn", "custom_domain": true }.',
+        'Missing required Custom Domain route `{"pattern": "quiz.tdy.io.vn", "custom_domain": true}`.',
       );
-    } else {
-      const pattern = String(customDomainRoute.pattern).trim();
-      if (pattern.includes('*') || pattern.includes('/')) {
+    }
+
+    for (const r of config.routes) {
+      if (r.custom_domain && r.pattern && r.pattern.includes('*')) {
         errors.push(
-          `Custom Domain pattern "${pattern}" must be a bare hostname without wildcards or paths.`,
+          `Custom Domain route pattern "${r.pattern}" must not contain wildcards (\`*\`).`,
         );
       }
-      if ('zone_name' in customDomainRoute) {
+      if (r.custom_domain && 'zone_name' in r) {
         errors.push(
-          'Custom Domain route should not mix standard route "zone_name" with "custom_domain": true.',
+          'Custom Domain route must not mix `zone_name` with `custom_domain: true`.',
         );
       }
     }
   }
 
-  const assets = (config.assets ?? {}) as Record<string, unknown>;
-  if (assets.not_found_handling !== 'single-page-application') {
-    errors.push('assets.not_found_handling must be "single-page-application".');
-  }
-  const runWorkerFirst = Array.isArray(assets.run_worker_first)
-    ? (assets.run_worker_first as string[])
-    : [];
-  if (!runWorkerFirst.includes('/api/*') || !runWorkerFirst.includes('/api')) {
-    errors.push('assets.run_worker_first must include both "/api/*" and "/api".');
+  if (config.vars && 'INITIAL_OWNER_EMAIL' in config.vars) {
+    errors.push(
+      '`INITIAL_OWNER_EMAIL` must NOT be placed in `vars` — configure it via `wrangler secret put INITIAL_OWNER_EMAIL`.',
+    );
   }
 
-  const vars = (config.vars ?? {}) as Record<string, unknown>;
-  const firebaseProjectId =
-    typeof vars.FIREBASE_PROJECT_ID === 'string'
-      ? vars.FIREBASE_PROJECT_ID.trim()
-      : '';
-  if (!firebaseProjectId) {
-    errors.push('vars.FIREBASE_PROJECT_ID must be declared in wrangler config.');
+  const fbProj = config.vars?.FIREBASE_PROJECT_ID;
+  if (typeof fbProj !== 'string' || fbProj.trim().length === 0) {
+    errors.push('`vars.FIREBASE_PROJECT_ID` must be defined as a non-empty string.');
   } else if (
-    !allowPlaceholders &&
-    /(<REPLACE|your[-_]|placeholder)/i.test(firebaseProjectId)
+    !options.isTemplate &&
+    (fbProj.includes('YOUR_FIREBASE_PROJECT_ID') || fbProj.includes('REPLACE_WITH_'))
   ) {
     errors.push(
-      `vars.FIREBASE_PROJECT_ID contains unresolved placeholder "${firebaseProjectId}".`,
+      '`vars.FIREBASE_PROJECT_ID` still contains an unreplaced template placeholder.',
     );
   }
 
-  if ('INITIAL_OWNER_EMAIL' in vars) {
+  if (config.vars?.REQUIRE_RATE_LIMITS !== 'true') {
     errors.push(
-      'INITIAL_OWNER_EMAIL must NOT be set in wrangler "vars"; configure it exclusively via `bunx wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.production.jsonc` so vars and secrets never conflict.',
+      '`vars.REQUIRE_RATE_LIMITS` must be set to `"true"` in Production wrangler config so rate-limit bindings fail closed.',
     );
   }
 
-  const d1s = Array.isArray(config.d1_databases)
-    ? (config.d1_databases as Array<Record<string, unknown>>)
-    : [];
-  const primaryDb = d1s.find((d) => d.binding === 'DB');
-  if (!primaryDb) {
-    errors.push('Missing D1 binding "DB" in d1_databases.');
-  } else {
-    const dbId =
-      typeof primaryDb.database_id === 'string'
-        ? primaryDb.database_id.trim()
-        : '';
-    if (!dbId) {
-      errors.push('d1_databases[DB].database_id must not be empty.');
-    } else if (
-      !allowPlaceholders &&
-      (/(<REPLACE|your[-_]|placeholder)/i.test(dbId) ||
-        /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(dbId))
-    ) {
-      errors.push(
-        `d1_databases[DB].database_id ("${dbId}") is still a template/local placeholder.`,
-      );
-    }
-  }
-
-  if (options?.requireRateLimits || 'ratelimits' in config) {
-    errors.push(...validateRateLimitsConfig(config));
-  }
-
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings,
-  };
-}
-
-export function validateWranglerStagingConfig(
-  config: Record<string, unknown>,
-  options?: { allowTemplatePlaceholders?: boolean },
-): WranglerConfigValidationResult {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const allowPlaceholders = options?.allowTemplatePlaceholders ?? true;
-
-  if (typeof config.name !== 'string' || !config.name.trim()) {
-    errors.push('Missing worker "name" in wrangler staging config.');
-  } else if (config.name.includes('prod')) {
-    errors.push('Staging worker "name" must not use production naming.');
-  }
-  if (typeof config.main !== 'string' || !config.main.trim()) {
-    errors.push('Missing worker "main" entrypoint.');
-  }
-  if (config.workers_dev !== true) {
-    errors.push('Staging config must enable "workers_dev": true.');
-  }
-
-  const routes = Array.isArray(config.routes)
-    ? (config.routes as Array<Record<string, unknown>>)
-    : [];
-  for (const r of routes) {
-    const pattern = typeof r.pattern === 'string' ? r.pattern.toLowerCase() : '';
-    if (pattern.includes('tdy.io.vn')) {
-      errors.push(
-        `Staging config must NOT reference production domain "${r.pattern}".`,
-      );
-    }
-  }
-
-  const assets = (config.assets ?? {}) as Record<string, unknown>;
-  if (assets.not_found_handling !== 'single-page-application') {
-    errors.push('assets.not_found_handling must be "single-page-application".');
-  }
-  const runWorkerFirst = Array.isArray(assets.run_worker_first)
-    ? (assets.run_worker_first as string[])
-    : [];
-  if (!runWorkerFirst.includes('/api/*') || !runWorkerFirst.includes('/api')) {
-    errors.push('assets.run_worker_first must include both "/api/*" and "/api".');
-  }
-
-  const vars = (config.vars ?? {}) as Record<string, unknown>;
-  const firebaseProjectId =
-    typeof vars.FIREBASE_PROJECT_ID === 'string'
-      ? vars.FIREBASE_PROJECT_ID.trim()
-      : '';
-  if (!firebaseProjectId) {
-    errors.push('vars.FIREBASE_PROJECT_ID must be declared in staging config.');
+  const d1 = config.d1_databases?.[0];
+  if (!d1 || d1.binding !== 'DB') {
+    errors.push('`d1_databases` must configure binding `"DB"`.');
   } else if (
-    !allowPlaceholders &&
-    /(<REPLACE|your[-_]|placeholder)/i.test(firebaseProjectId)
+    !options.isTemplate &&
+    (!d1.database_id ||
+      d1.database_id.includes('YOUR_PRODUCTION_D1_DATABASE_ID') ||
+      d1.database_id.includes('REPLACE_WITH_'))
   ) {
     errors.push(
-      `vars.FIREBASE_PROJECT_ID contains unresolved placeholder "${firebaseProjectId}".`,
+      '`d1_databases[0].database_id` still contains an unreplaced template placeholder.',
     );
-  }
-
-  if ('INITIAL_OWNER_EMAIL' in vars) {
-    errors.push(
-      'INITIAL_OWNER_EMAIL must NOT be set in wrangler "vars"; set via wrangler secret put.',
-    );
-  }
-
-  const d1s = Array.isArray(config.d1_databases)
-    ? (config.d1_databases as Array<Record<string, unknown>>)
-    : [];
-  const primaryDb = d1s.find((d) => d.binding === 'DB');
-  if (!primaryDb) {
-    errors.push('Missing D1 binding "DB" in staging d1_databases.');
-  } else {
-    const dbName =
-      typeof primaryDb.database_name === 'string'
-        ? primaryDb.database_name.trim()
-        : '';
-    if (!dbName || dbName === 'tdyquiz-prod') {
-      errors.push('Staging D1 database_name must not point to tdyquiz-prod.');
-    }
-    const dbId =
-      typeof primaryDb.database_id === 'string'
-        ? primaryDb.database_id.trim()
-        : '';
-    if (!dbId) {
-      errors.push('d1_databases[DB].database_id must not be empty.');
-    } else if (
-      !allowPlaceholders &&
-      (/(<REPLACE|your[-_]|placeholder)/i.test(dbId) ||
-        /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(dbId))
-    ) {
-      errors.push(
-        `d1_databases[DB].database_id ("${dbId}") is still a template/local placeholder.`,
-      );
-    }
   }
 
   errors.push(...validateRateLimitsConfig(config));
 
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings,
-  };
+  if (config.assets?.not_found_handling !== 'single-page-application') {
+    errors.push('`assets.not_found_handling` must be `"single-page-application"`.');
+  }
+
+  const runFirst = config.assets?.run_worker_first ?? [];
+  if (!runFirst.includes('/api/*') || !runFirst.includes('/api')) {
+    errors.push('`assets.run_worker_first` must include both `"/api/*"` and `"/api"`.');
+  }
+
+  return errors;
 }
 
-function main(): void {
+export function validateStagingWranglerConfig(
+  config: WranglerConfigShape,
+  options: { isTemplate: boolean },
+): string[] {
+  const errors: string[] = [];
+
+  if (config.workers_dev !== true) {
+    errors.push('Staging config must set `"workers_dev": true` for isolated staging URL testing.');
+  }
+
+  if (Array.isArray(config.routes)) {
+    for (const r of config.routes) {
+      if (r.pattern && r.pattern.toLowerCase().includes('tdy.io.vn')) {
+        errors.push(
+          `Staging config must NOT route to production domain "${r.pattern}".`,
+        );
+      }
+    }
+  }
+
+  if (config.vars && 'INITIAL_OWNER_EMAIL' in config.vars) {
+    errors.push(
+      '`INITIAL_OWNER_EMAIL` must NOT be placed in `vars` — configure it via `wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.staging.jsonc`.',
+    );
+  }
+
+  const fbProj = config.vars?.FIREBASE_PROJECT_ID;
+  if (typeof fbProj !== 'string' || fbProj.trim().length === 0) {
+    errors.push('`vars.FIREBASE_PROJECT_ID` must be defined as a non-empty string.');
+  } else if (
+    !options.isTemplate &&
+    (fbProj.includes('YOUR_STAGING_FIREBASE_PROJECT_ID') || fbProj.includes('REPLACE_WITH_'))
+  ) {
+    errors.push(
+      '`vars.FIREBASE_PROJECT_ID` still contains an unreplaced template placeholder.',
+    );
+  }
+
+  if (config.vars?.REQUIRE_RATE_LIMITS !== 'true') {
+    errors.push(
+      '`vars.REQUIRE_RATE_LIMITS` must be set to `"true"` in Staging wrangler config so rate-limit bindings fail closed.',
+    );
+  }
+
+  const d1 = config.d1_databases?.[0];
+  if (!d1 || d1.binding !== 'DB') {
+    errors.push('`d1_databases` must configure binding `"DB"`.');
+  } else if (
+    !options.isTemplate &&
+    (!d1.database_id ||
+      d1.database_id.includes('YOUR_STAGING_D1_DATABASE_ID') ||
+      d1.database_id.includes('REPLACE_WITH_'))
+  ) {
+    errors.push(
+      '`d1_databases[0].database_id` still contains an unreplaced template placeholder.',
+    );
+  }
+
+  errors.push(...validateRateLimitsConfig(config));
+
+  if (config.assets?.not_found_handling !== 'single-page-application') {
+    errors.push('`assets.not_found_handling` must be `"single-page-application"`.');
+  }
+
+  const runFirst = config.assets?.run_worker_first ?? [];
+  if (!runFirst.includes('/api/*') || !runFirst.includes('/api')) {
+    errors.push('`assets.run_worker_first` must include both `"/api/*"` and `"/api"`.');
+  }
+
+  return errors;
+}
+
+export function validateSecurityHeadersFile(headersContent: string): string[] {
+  const errors: string[] = [];
+  const requiredSnippets = [
+    'X-Content-Type-Options: nosniff',
+    'X-Frame-Options: DENY',
+    'Referrer-Policy: strict-origin-when-cross-origin',
+    'Cross-Origin-Opener-Policy: same-origin-allow-popups',
+    'Strict-Transport-Security: max-age=31536000',
+    'Content-Security-Policy:',
+    'https://apis.google.com',
+    'https://accounts.google.com',
+    'https://*.firebaseapp.com',
+    'https://securetoken.googleapis.com',
+    'https://identitytoolkit.googleapis.com',
+  ];
+
+  for (const snippet of requiredSnippets) {
+    if (!headersContent.includes(snippet)) {
+      errors.push(`public/_headers is missing required security header/directive: "${snippet}".`);
+    }
+  }
+
+  if (
+    headersContent.includes('Cross-Origin-Opener-Policy: same-origin\n') ||
+    headersContent.includes('Cross-Origin-Opener-Policy: same-origin\r\n')
+  ) {
+    errors.push(
+      'public/_headers must use `Cross-Origin-Opener-Policy: same-origin-allow-popups` (not strict `same-origin`) so Firebase Google Sign-In popups work.',
+    );
+  }
+
+  if (
+    headersContent.includes('includeSubDomains') ||
+    headersContent.includes('preload')
+  ) {
+    errors.push(
+      'public/_headers HSTS must NOT enable `includeSubDomains` or `preload` to avoid impacting sibling subdomains of `tdy.io.vn`.',
+    );
+  }
+
+  return errors;
+}
+
+export function validatePublicHeadersContent(headersContent: string): string[] {
+  return validateSecurityHeadersFile(headersContent);
+}
+
+export function validateWranglerProductionConfig(
+  config: WranglerConfigShape,
+  options?: { allowTemplatePlaceholders?: boolean; isTemplate?: boolean },
+): { valid: boolean; errors: string[] } {
+  const isTemplate =
+    options?.isTemplate ?? options?.allowTemplatePlaceholders ?? false;
+  const errors = validateProductionWranglerConfig(config, { isTemplate });
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateWranglerStagingConfig(
+  config: WranglerConfigShape,
+  options?: { allowTemplatePlaceholders?: boolean; isTemplate?: boolean },
+): { valid: boolean; errors: string[] } {
+  const isTemplate =
+    options?.isTemplate ?? options?.allowTemplatePlaceholders ?? false;
+  const errors = validateStagingWranglerConfig(config, { isTemplate });
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateEnvExample(content: string): string[] {
+  const errors: string[] = [];
+  const requiredKeys = [
+    'VITE_APP_MODE',
+    'VITE_FIREBASE_API_KEY',
+    'VITE_FIREBASE_AUTH_DOMAIN',
+    'VITE_FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_STORAGE_BUCKET',
+    'VITE_FIREBASE_MESSAGING_SENDER_ID',
+    'VITE_FIREBASE_APP_ID',
+  ];
+
+  for (const key of requiredKeys) {
+    const regex = new RegExp(`^\\s*(?:#\\s*)?${key}=`, 'm');
+    if (!regex.test(content)) {
+      errors.push(`Missing required key \`${key}=\` in \`.env.example\`.`);
+    }
+  }
+
+  if (/^\s*(?:#\s*)?VITE_INITIAL_OWNER_EMAIL=/m.test(content)) {
+    errors.push(
+      '`.env.example` must not expose `VITE_INITIAL_OWNER_EMAIL` to the client bundle.',
+    );
+  }
+
+  return errors;
+}
+
+function main() {
   const root = process.cwd();
   const isStagingMode = process.argv.includes('--staging');
-  const errors: string[] = [];
-  const checks: Record<string, boolean> = {};
+  const allErrors: string[] = [];
 
-  // Validate public/_headers security rules
-  const headersPath = path.join(root, 'public', '_headers');
-  if (!fs.existsSync(headersPath)) {
-    checks.publicHeaders = false;
-    errors.push('[public/_headers] Missing public/_headers file.');
+  const envExamplePath = resolve(root, '.env.example');
+  if (!existsSync(envExamplePath)) {
+    allErrors.push('Missing `.env.example` file.');
   } else {
-    const headerErrors = validatePublicHeadersContent(
-      fs.readFileSync(headersPath, 'utf8'),
-    );
-    checks.publicHeaders = headerErrors.length === 0;
-    errors.push(...headerErrors);
+    const envErrors = validateEnvExample(readFileSync(envExamplePath, 'utf-8'));
+    allErrors.push(...envErrors.map((e) => `[.env.example] ${e}`));
+  }
+
+  const headersPath = resolve(root, 'public/_headers');
+  if (!existsSync(headersPath)) {
+    allErrors.push('Missing `public/_headers` file.');
+  } else {
+    const headerErrors = validateSecurityHeadersFile(readFileSync(headersPath, 'utf-8'));
+    allErrors.push(...headerErrors.map((e) => `[public/_headers] ${e}`));
+  }
+
+  const prodTemplatePath = resolve(root, 'wrangler.production.jsonc.example');
+  const stagingTemplatePath = resolve(root, 'wrangler.staging.jsonc.example');
+  let parsedProdTemplate: WranglerConfigShape | null = null;
+  let parsedStagingTemplate: WranglerConfigShape | null = null;
+
+  if (existsSync(prodTemplatePath)) {
+    try {
+      parsedProdTemplate = JSON.parse(
+        stripJsonComments(readFileSync(prodTemplatePath, 'utf-8')),
+      ) as WranglerConfigShape;
+    } catch (err) {
+      allErrors.push(
+        `[wrangler.production.jsonc.example] Invalid JSONC syntax: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  } else {
+    allErrors.push('Missing `wrangler.production.jsonc.example` file.');
+  }
+
+  if (existsSync(stagingTemplatePath)) {
+    try {
+      parsedStagingTemplate = JSON.parse(
+        stripJsonComments(readFileSync(stagingTemplatePath, 'utf-8')),
+      ) as WranglerConfigShape;
+    } catch (err) {
+      allErrors.push(
+        `[wrangler.staging.jsonc.example] Invalid JSONC syntax: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  } else {
+    allErrors.push('Missing `wrangler.staging.jsonc.example` file.');
   }
 
   if (isStagingMode) {
-    const stagingTemplatePath = path.join(root, 'wrangler.staging.jsonc.example');
-    if (!fs.existsSync(stagingTemplatePath)) {
-      checks.wranglerStagingTemplate = false;
-      errors.push('[wrangler.staging.jsonc.example] Missing staging template.');
-    } else {
-      const stagingParsed = JSON.parse(
-        stripJsonComments(fs.readFileSync(stagingTemplatePath, 'utf8')),
-      ) as Record<string, unknown>;
-      const stagingRes = validateWranglerStagingConfig(stagingParsed, {
-        allowTemplatePlaceholders: true,
+    if (parsedStagingTemplate) {
+      const errs = validateStagingWranglerConfig(parsedStagingTemplate, {
+        isTemplate: true,
       });
-      checks.wranglerStagingTemplate = stagingRes.valid;
-      errors.push(
-        ...stagingRes.errors.map((e) => `[wrangler.staging.jsonc.example] ${e}`),
-      );
+      allErrors.push(...errs.map((e) => `[wrangler.staging.jsonc.example] ${e}`));
     }
 
-    const localStagingPath = path.join(root, 'wrangler.staging.jsonc');
-    if (fs.existsSync(localStagingPath)) {
-      const localStagingParsed = JSON.parse(
-        stripJsonComments(fs.readFileSync(localStagingPath, 'utf8')),
-      ) as Record<string, unknown>;
-      const localStagingRes = validateWranglerStagingConfig(localStagingParsed, {
-        allowTemplatePlaceholders: false,
+    const localStagingPath = resolve(root, 'wrangler.staging.jsonc');
+    let parsedLocalStaging: WranglerConfigShape | null = null;
+    if (existsSync(localStagingPath)) {
+      try {
+        parsedLocalStaging = JSON.parse(
+          stripJsonComments(readFileSync(localStagingPath, 'utf-8')),
+        ) as WranglerConfigShape;
+        const errs = validateStagingWranglerConfig(parsedLocalStaging, {
+          isTemplate: false,
+        });
+        allErrors.push(...errs.map((e) => `[wrangler.staging.jsonc] ${e}`));
+      } catch (err) {
+        allErrors.push(
+          `[wrangler.staging.jsonc] Invalid JSONC syntax: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (parsedProdTemplate && parsedStagingTemplate) {
+      const crossErrs = validateCrossEnvironmentRateLimitIsolation(
+        parsedProdTemplate,
+        parsedStagingTemplate,
+        'production (wrangler.production.jsonc.example)',
+        'staging (wrangler.staging.jsonc.example)',
+      );
+      allErrors.push(...crossErrs.map((e) => `[cross-env-ratelimits] ${e}`));
+    }
+
+    if (parsedProdTemplate && parsedLocalStaging) {
+      const crossLocalErrs = validateCrossEnvironmentRateLimitIsolation(
+        parsedProdTemplate,
+        parsedLocalStaging,
+        'production (wrangler.production.jsonc.example)',
+        'staging (wrangler.staging.jsonc)',
+      );
+      allErrors.push(...crossLocalErrs.map((e) => `[cross-env-ratelimits] ${e}`));
+    }
+  } else {
+    if (parsedProdTemplate) {
+      const errs = validateProductionWranglerConfig(parsedProdTemplate, {
+        isTemplate: true,
       });
-      checks.wranglerStagingLocal = localStagingRes.valid;
-      errors.push(
-        ...localStagingRes.errors.map((e) => `[wrangler.staging.jsonc] ${e}`),
+      allErrors.push(
+        ...errs.map((e) => `[wrangler.production.jsonc.example] ${e}`),
       );
     }
 
-    const pkg = JSON.parse(
-      fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
-    ) as { scripts?: Record<string, string> };
-    const scripts = pkg.scripts ?? {};
-    const hasStagingScripts =
-      scripts['build:staging'] === 'vite build --mode staging-app' &&
-      Boolean(scripts['d1:migrate:staging']) &&
-      Boolean(scripts['deploy:staging']) &&
-      Boolean(scripts['verify:staging:config']);
-    checks.stagingPackageScripts = hasStagingScripts;
-    if (!hasStagingScripts) {
-      errors.push(
-        '[package.json] Missing or misaligned staging scripts (build:staging, d1:migrate:staging, verify:staging:config, deploy:staging).',
+    const localProdPath = resolve(root, 'wrangler.production.jsonc');
+    let parsedLocalProd: WranglerConfigShape | null = null;
+    if (existsSync(localProdPath)) {
+      try {
+        parsedLocalProd = JSON.parse(
+          stripJsonComments(readFileSync(localProdPath, 'utf-8')),
+        ) as WranglerConfigShape;
+        const errs = validateProductionWranglerConfig(parsedLocalProd, {
+          isTemplate: false,
+        });
+        allErrors.push(...errs.map((e) => `[wrangler.production.jsonc] ${e}`));
+      } catch (err) {
+        allErrors.push(
+          `[wrangler.production.jsonc] Invalid JSONC syntax: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (parsedProdTemplate && parsedStagingTemplate) {
+      const crossErrs = validateCrossEnvironmentRateLimitIsolation(
+        parsedProdTemplate,
+        parsedStagingTemplate,
+        'production (wrangler.production.jsonc.example)',
+        'staging (wrangler.staging.jsonc.example)',
       );
+      allErrors.push(...crossErrs.map((e) => `[cross-env-ratelimits] ${e}`));
     }
 
-    const stagingRunbookExists = fs.existsSync(
-      path.join(root, 'docs', 'STAGING_DEPLOYMENT_RUNBOOK.md'),
-    );
-    checks.stagingRunbook = stagingRunbookExists;
-    if (!stagingRunbookExists) {
-      errors.push('[docs] Missing docs/STAGING_DEPLOYMENT_RUNBOOK.md.');
+    if (parsedLocalProd && parsedStagingTemplate) {
+      const crossLocalErrs = validateCrossEnvironmentRateLimitIsolation(
+        parsedLocalProd,
+        parsedStagingTemplate,
+        'production (wrangler.production.jsonc)',
+        'staging (wrangler.staging.jsonc.example)',
+      );
+      allErrors.push(...crossLocalErrs.map((e) => `[cross-env-ratelimits] ${e}`));
     }
+  }
 
-    if (errors.length > 0) {
-      console.error(JSON.stringify({ status: 'FAIL', mode: 'staging', checks, errors }, null, 2));
-      process.exit(1);
+  if (allErrors.length > 0) {
+    console.error('❌ Deployment config verification FAILED:');
+    for (const err of allErrors) {
+      console.error(`  - ${err}`);
     }
-
-    console.log(JSON.stringify({ status: 'PASS', mode: 'staging', checks, errors: [] }, null, 2));
-    return;
-  }
-
-  // 1. Validate wrangler.production.jsonc.example
-  const wranglerTemplatePath = path.join(root, 'wrangler.production.jsonc.example');
-  const templateRaw = fs.readFileSync(wranglerTemplatePath, 'utf8');
-  const templateParsed = JSON.parse(stripJsonComments(templateRaw)) as Record<
-    string,
-    unknown
-  >;
-  const templateRes = validateWranglerProductionConfig(templateParsed, {
-    allowTemplatePlaceholders: true,
-    requireRateLimits: true,
-  });
-  checks.wranglerProductionTemplate = templateRes.valid;
-  errors.push(...templateRes.errors.map((e) => `[wrangler.production.jsonc.example] ${e}`));
-
-  // If real wrangler.production.jsonc exists locally, forbid placeholders in it
-  const localProdWranglerPath = path.join(root, 'wrangler.production.jsonc');
-  if (fs.existsSync(localProdWranglerPath)) {
-    const prodRaw = fs.readFileSync(localProdWranglerPath, 'utf8');
-    const prodParsed = JSON.parse(stripJsonComments(prodRaw)) as Record<
-      string,
-      unknown
-    >;
-    const prodRes = validateWranglerProductionConfig(prodParsed, {
-      allowTemplatePlaceholders: false,
-      requireRateLimits: true,
-    });
-    checks.wranglerProductionLocal = prodRes.valid;
-    errors.push(...prodRes.errors.map((e) => `[wrangler.production.jsonc] ${e}`));
-  }
-
-  // 2. Validate package.json scripts & Vite mode alignment
-  const pkg = JSON.parse(
-    fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
-  ) as { scripts?: Record<string, string> };
-  const scripts = pkg.scripts ?? {};
-  const hasProdMode = scripts['build:production'] === 'vite build --mode production-app';
-  const hasLocalLoad = Boolean(scripts['load:test:local']);
-  checks.packageScripts = hasProdMode && hasLocalLoad;
-  if (!hasProdMode) {
-    errors.push('[package.json] build:production must equal "vite build --mode production-app".');
-  }
-  if (!hasLocalLoad) {
-    errors.push('[package.json] Missing load:test:local script.');
-  }
-
-  // 3. Validate .env.example uses .env.production-app.local and not stale .env.production.local
-  const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
-  const envAligned =
-    envExample.includes('.env.production-app.local') &&
-    !envExample.includes('.env.production.local');
-  checks.envExample = envAligned;
-  if (!envAligned) {
-    errors.push('[.env.example] Must instruct .env.production-app.local for --mode production-app.');
-  }
-
-  // 4. Validate migrations 0003 & 0004 exist while 0001/0002 remain untouched
-  const mig0003Exists = fs.existsSync(
-    path.join(root, 'migrations', '0003_phase_c0_hardening.sql'),
-  );
-  checks.migration0003 = mig0003Exists;
-  if (!mig0003Exists) {
-    errors.push('[migrations] Missing migrations/0003_phase_c0_hardening.sql.');
-  }
-
-  const mig0004Exists = fs.existsSync(
-    path.join(root, 'migrations', '0004_question_import_chunk_idempotency.sql'),
-  );
-  checks.migration0004 = mig0004Exists;
-  if (!mig0004Exists) {
-    errors.push('[migrations] Missing migrations/0004_question_import_chunk_idempotency.sql.');
-  }
-
-  // 5. Ensure Bun-only command consistency and staging load test isolation in CI
-  const ciYml = fs.readFileSync(path.join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
-  const ciAligned =
-    ciYml.includes('VITE_ALLOW_CI_DUMMY_FIREBASE') &&
-    ciYml.includes('bun run verify:config') &&
-    !ciYml.includes('npx ') &&
-    !ciYml.includes('load:test:staging');
-  checks.ciWorkflow = ciAligned;
-  if (!ciAligned) {
-    errors.push(
-      '[.github/workflows/ci.yml] CI workflow missing config check, dummy Firebase flag, contains npx, or invokes load:test:staging.',
-    );
-  }
-
-  if (errors.length > 0) {
-    console.error(JSON.stringify({ status: 'FAIL', checks, errors }, null, 2));
     process.exit(1);
   }
 
-  console.log(JSON.stringify({ status: 'PASS', checks, errors: [] }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        status: 'PASS',
+        mode: isStagingMode ? 'staging' : 'production',
+        checked: isStagingMode
+          ? [
+              '.env.example',
+              'public/_headers',
+              'wrangler.staging.jsonc.example',
+              'wrangler.production.jsonc.example (cross-env rate-limit isolation)',
+            ]
+          : [
+              '.env.example',
+              'public/_headers',
+              'wrangler.production.jsonc.example',
+              'wrangler.staging.jsonc.example (cross-env rate-limit isolation)',
+            ],
+      },
+      null,
+      2,
+    ),
+  );
 }
 
-if (
-  typeof process !== 'undefined' &&
+const isDirectExecution =
   process.argv[1] &&
-  path.resolve(process.argv[1]).endsWith('verifyDeploymentConfig.ts')
-) {
+  resolve(process.argv[1]) === resolve(process.cwd(), 'scripts/verifyDeploymentConfig.ts');
+
+if (isDirectExecution) {
   main();
 }

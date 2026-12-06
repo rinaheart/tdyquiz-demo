@@ -312,7 +312,16 @@ test('Local D1 end-to-end import of 35 epidemiology CSV rows, round-trip verific
     };
 
     // Bootstrap owner, class, course hierarchy, and allowlisted student
-    assert.equal((await callApi('/api/auth/bootstrap-owner', { method: 'POST', token: 'owner-tok' })).status, 200);
+    assert.equal(
+      (
+        await callApi('/api/auth/bootstrap-owner', {
+          method: 'POST',
+          token: 'owner-tok',
+          body: { confirmBootstrap: true },
+        })
+      ).status,
+      200,
+    );
     const clsRes = await callApi('/api/classes', {
       method: 'POST',
       token: 'owner-tok',

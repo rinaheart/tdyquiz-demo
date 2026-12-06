@@ -44,12 +44,14 @@ Tài liệu này hướng dẫn từng bước triển khai **TdyQuiz Production
    - `routes`: giữ nguyên cơ chế **Cloudflare Custom Domain** (`{"pattern": "quiz.tdy.io.vn", "custom_domain": true}`). Tuyệt đối **không** dùng wildcard `quiz.tdy.io.vn/*` hay trộn thêm `zone_name` vì Worker Route thông thường **không** tự động tạo Cloudflare Custom Domain hay bản ghi DNS.
    - `d1_databases[0].database_id`: Điền UUID trả về từ lệnh `bunx wrangler d1 create tdyquiz-prod`.
    - `vars.FIREBASE_PROJECT_ID`: Điền mã dự án Firebase thật *(là định danh công khai, không phải secret; tuyệt đối **không** đặt `INITIAL_OWNER_EMAIL` trong `vars`)*.
+   - `vars.REQUIRE_RATE_LIMITS`: Giữ nguyên `"true"` (bắt buộc để Worker fail-closed `503` nếu thiếu binding `[[ratelimits]]`).
+   - `ratelimits`: Giữ nguyên 5 binding Production với dải `namespace_id` **`"1001"`–`"1005"`** (tách biệt hoàn toàn với dải `"2001"`–`"2005"` của Staging để tải thử nghiệm trên Staging không bao giờ trừ vào bộ đếm của `quiz.tdy.io.vn`).
 4. Cấu hình **`INITIAL_OWNER_EMAIL` như Worker Secret** (không lưu trong file config):
    ```bash
    bunx wrangler secret put INITIAL_OWNER_EMAIL --config wrangler.production.jsonc
    ```
    *(Nhập địa chỉ email Google của Owner đầu tiên khi được hỏi)*.
-5. Kiểm tra hợp lệ cấu hình trước khi tiếp tục:
+5. Kiểm tra hợp lệ cấu hình và tính tách biệt `namespace_id` trước khi tiếp tục:
    ```bash
    bun run verify:config
    ```

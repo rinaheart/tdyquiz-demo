@@ -16,7 +16,8 @@
     "run_worker_first": ["/api/*", "/api"]
   },
   "vars": {
-    "FIREBASE_PROJECT_ID": "<REPLACE_WITH_YOUR_FIREBASE_PROJECT_ID>"
+    "FIREBASE_PROJECT_ID": "<REPLACE_WITH_YOUR_FIREBASE_PROJECT_ID>",
+    "REQUIRE_RATE_LIMITS": "true"
   },
   "d1_databases": [
     {

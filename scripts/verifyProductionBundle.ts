@@ -48,6 +48,8 @@ const FORBIDDEN_SENTINELS: readonly string[] = [
   'Khôi phục dữ liệu Demo mặc định',
   '-----BEGIN PRIVATE KEY-----',
   'firebase-adminsdk',
+  '@grpc/grpc-js',
+  'initializeFirestore',
 ];
 
 function collectFiles(dir: string): string[] {
@@ -69,6 +71,21 @@ function collectFiles(dir: string): string[] {
 function main(): void {
   if (!fs.existsSync(DIST_DIR)) {
     console.error(`[verify:bundle:production] Missing dist directory at ${DIST_DIR}`);
+    process.exit(1);
+  }
+
+  const distHeadersPath = path.join(DIST_DIR, '_headers');
+  if (!fs.existsSync(distHeadersPath)) {
+    console.error(
+      JSON.stringify(
+        {
+          status: 'FAIL',
+          reason: 'Production/Staging dist is missing dist/_headers security headers file.',
+        },
+        null,
+        2,
+      ),
+    );
     process.exit(1);
   }
 
@@ -117,6 +134,7 @@ function main(): void {
 
   const output = {
     status: violations.length === 0 ? 'PASS' : 'FAIL',
+    distHeadersPresent: true,
     checkedFiles: scannedFiles.length,
     totalDistFiles: allDistFiles.length,
     scannedExtensions: [...SCANNED_EXTENSIONS],
@@ -124,7 +142,7 @@ function main(): void {
     sentinelCount: FORBIDDEN_SENTINELS.length,
     sentinelsChecked: FORBIDDEN_SENTINELS,
     limitation:
-      'Static substring sentinel scan over built text assets and zero-sourcemap check; verifies exclusion of known demo/seed identifiers and mock service symbols rather than cryptographic proof.',
+      'Static substring sentinel scan over built text assets, dist/_headers presence check, and zero-sourcemap check; verifies exclusion of known demo/seed identifiers, mock service symbols, and unused Firestore/gRPC modules.',
     violations,
   };
 

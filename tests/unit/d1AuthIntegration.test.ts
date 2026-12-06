@@ -386,7 +386,11 @@ test('H1-01, H1-02, H1-03 (Local D1): First valid bootstrap from clean DB, wrong
     const wrongEmailRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${wrongEmailToken}` },
+        headers: {
+          authorization: `Bearer ${wrongEmailToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -418,6 +422,7 @@ test('H1-01, H1-02, H1-03 (Local D1): First valid bootstrap from clean DB, wrong
           'content-type': 'application/json',
         },
         body: JSON.stringify({
+          confirmBootstrap: true,
           userId: 'attacker-supplied-id',
           targetUserId: 'attacker-target-id',
           role: 'owner',
@@ -507,7 +512,11 @@ test('H1-04 & H1-05 (Local D1): Rejects bootstrap on identity conflicts (Firebas
     const uidConflictRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${uidConflictToken}` },
+        headers: {
+          authorization: `Bearer ${uidConflictToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -527,7 +536,11 @@ test('H1-04 & H1-05 (Local D1): Rejects bootstrap on identity conflicts (Firebas
     const emailConflictRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${emailConflictToken}` },
+        headers: {
+          authorization: `Bearer ${emailConflictToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -574,7 +587,11 @@ test('H1-06, H1-07, H1-16 (Local D1): Existing Owner, Existing Marker, and No Re
     const existingOwnerRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${ownerToken}` },
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -597,7 +614,11 @@ test('H1-06, H1-07, H1-16 (Local D1): Existing Owner, Existing Marker, and No Re
     const firstBootRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${ownerToken}` },
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -612,7 +633,11 @@ test('H1-06, H1-07, H1-16 (Local D1): Existing Owner, Existing Marker, and No Re
     const secondBootRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${ownerToken}` },
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -639,7 +664,11 @@ test('H1-06, H1-07, H1-16 (Local D1): Existing Owner, Existing Marker, and No Re
     const afterDemotionRes = await handleApiRequest(
       new Request('http://localhost:8787/api/auth/bootstrap-owner', {
         method: 'POST',
-        headers: { authorization: `Bearer ${ownerToken}` },
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
       }),
       env,
       { tokenVerifier: verifier },
@@ -687,7 +716,11 @@ test('H1-08, H1-09, H1-10 (Local D1): Target blocked is rejected; pre-existing p
       const res = await handleApiRequest(
         new Request('http://localhost:8787/api/auth/bootstrap-owner', {
           method: 'POST',
-          headers: { authorization: `Bearer ${token}` },
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmBootstrap: true }),
         }),
         env,
         { tokenVerifier: verifier },
@@ -734,7 +767,11 @@ test('H1-08, H1-09, H1-10 (Local D1): Target blocked is rejected; pre-existing p
       const res = await handleApiRequest(
         new Request('http://localhost:8787/api/auth/bootstrap-owner', {
           method: 'POST',
-          headers: { authorization: `Bearer ${token}` },
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmBootstrap: true }),
         }),
         env,
         { tokenVerifier: verifier },
@@ -775,7 +812,11 @@ test('H1-08, H1-09, H1-10 (Local D1): Target blocked is rejected; pre-existing p
       const res = await handleApiRequest(
         new Request('http://localhost:8787/api/auth/bootstrap-owner', {
           method: 'POST',
-          headers: { authorization: `Bearer ${token}` },
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmBootstrap: true }),
         }),
         env,
         { tokenVerifier: verifier },
@@ -811,7 +852,11 @@ test('H1-11 & H1-12 (Local D1): Concurrent bootstrap requests (same Firebase UID
         handleApiRequest(
           new Request('http://localhost:8787/api/auth/bootstrap-owner', {
             method: 'POST',
-            headers: { authorization: `Bearer ${token}` },
+            headers: {
+              authorization: `Bearer ${token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ confirmBootstrap: true }),
           }),
           env,
           { tokenVerifier: verifier },
@@ -819,7 +864,11 @@ test('H1-11 & H1-12 (Local D1): Concurrent bootstrap requests (same Firebase UID
         handleApiRequest(
           new Request('http://localhost:8787/api/auth/bootstrap-owner', {
             method: 'POST',
-            headers: { authorization: `Bearer ${token}` },
+            headers: {
+              authorization: `Bearer ${token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ confirmBootstrap: true }),
           }),
           env,
           { tokenVerifier: verifier },
@@ -863,7 +912,11 @@ test('H1-11 & H1-12 (Local D1): Concurrent bootstrap requests (same Firebase UID
         handleApiRequest(
           new Request('http://localhost:8787/api/auth/bootstrap-owner', {
             method: 'POST',
-            headers: { authorization: `Bearer ${tokenUidA}` },
+            headers: {
+              authorization: `Bearer ${tokenUidA}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ confirmBootstrap: true }),
           }),
           env,
           { tokenVerifier: verifier },
@@ -871,7 +924,11 @@ test('H1-11 & H1-12 (Local D1): Concurrent bootstrap requests (same Firebase UID
         handleApiRequest(
           new Request('http://localhost:8787/api/auth/bootstrap-owner', {
             method: 'POST',
-            headers: { authorization: `Bearer ${tokenUidB}` },
+            headers: {
+              authorization: `Bearer ${tokenUidB}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ confirmBootstrap: true }),
           }),
           env,
           { tokenVerifier: verifier },

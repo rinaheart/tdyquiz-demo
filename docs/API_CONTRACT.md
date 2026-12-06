@@ -1,10 +1,13 @@
 # HỢP ĐỒNG API HỆ THỐNG TDYQUIZ (CLOUDFLARE WORKER + D1)
 
-- **Phiên bản:** `1.2.0` (Go-Live Readiness Hardened — Phase C.0.2 + Go-Live Hardening)
+- **Phiên bản:** `1.3.0` (Phase GL-43 — Rate-Limit Isolation, Auth NAT Burst Safety, Fail-Closed Bindings & Bootstrap Contract Sync)
 - **Kiến trúc phục vụ:** Same-origin Cloudflare Worker (`/api/*`) kết hợp Static Assets (`ASSETS` kèm `public/_headers`).
 - **Xác thực:** `Authorization: Bearer <FIREBASE_ID_TOKEN>` (RS256 JWT xác thực qua Google SecureToken JWKS).
 - **Bảo vệ Kích thước Payload (Streaming `413 PAYLOAD_TOO_LARGE`):** Mọi request ghi JSON chuẩn (bao gồm `POST /api/auth/bootstrap-owner`) bị giới hạn ở `128 KiB` (`131_072` bytes); riêng endpoint nhập câu hỏi (`/api/teacher/questions/import/*`) có giới hạn `512 KiB` (`524_288` bytes). Vượt ngưỡng trả `413` với mã `PAYLOAD_TOO_LARGE`.
-- **Rate Limiting (`[[ratelimits]]` — `429 RATE_LIMITED` + `Retry-After`):** Tích hợp 5 Cloudflare Rate Limiting bindings (`RL_AUTH`, `RL_ACCESS_REQUESTS`, `RL_TEACHER_ADMIN`, `RL_QUESTION_IMPORT`, `RL_ATTEMPTS`, chu kỳ `60s`) với fallback in-memory trên local/test.
+- **Rate Limiting (`[[ratelimits]]` — `429 RATE_LIMITED` + `Retry-After` & Fail-Closed `503 RATE_LIMIT_UNAVAILABLE`):**
+  - Tích hợp 5 Cloudflare Rate Limiting bindings chu kỳ `60s` (bộ đếm xấp xỉ theo từng PoP — per-PoP approximate counters) với dải `namespace_id` **tách biệt hoàn toàn** giữa Production (`1001`–`1005`) và Staging (`2001`–`2005`): `RL_AUTH` (`30/60s`), `RL_ACCESS_REQUESTS` (`10/60s`), `RL_TEACHER_ADMIN` (`60/60s`), `RL_QUESTION_IMPORT` (`30/60s`), `RL_ATTEMPTS` (`120/60s`).
+  - **Fail-Closed trên Staging & Production (`REQUIRE_RATE_LIMITS: "true"`):** Nếu bất kỳ binding bắt buộc nào bị thiếu trong runtime khi `REQUIRE_RATE_LIMITS="true"`, Worker lập tức từ chối yêu cầu ở chế độ fail-closed với HTTP `503` (`error.code = "RATE_LIMIT_UNAVAILABLE"`) và ghi mã log an toàn `[worker] RATE_LIMIT_BINDING_MISSING`. Chỉ ở chế độ phát triển/unit test cục bộ (khi `REQUIRE_RATE_LIMITS` không bật `"true"` và không truyền mock binding), việc bỏ qua binding mới được phép để hỗ trợ chạy thử cục bộ.
+  - **An toàn NAT Lớp học trên `RL_AUTH` (`GL43-02`):** Các endpoint xác thực (`/api/auth/session`, `/api/auth/bootstrap-owner`, `/api/auth/initialize`, `/api/auth/sync-profile`) phân tách 2 tầng khóa: request thiếu hoặc sai Bearer token bị tính vào khóa IP tiền xác thực (`auth-*-unauth:<cf-connecting-ip>`), trong khi request có Firebase ID Token hợp lệ chỉ xác minh chữ ký **đúng 1 lần** và tính vào khóa riêng theo từng người dùng (`auth-*:user:<firebaseUid>`). Nhờ đó 50+ sinh viên dùng chung một IP NAT của trường không bao giờ chặn chéo (`429`) lẫn nhau.
 - **Bảo mật HTTP Headers trên mọi phản hồi `/api/*`:**
   - `Content-Type: application/json; charset=utf-8`
   - `Cache-Control: no-store`
@@ -16,11 +19,11 @@
 
 ## 1. Cấu trúc lỗi chuẩn hóa
 
-- Các endpoint nền tảng Slice 1A (`/api/auth/session`, `/api/auth/bootstrap-owner`) giữ nguyên định dạng tương thích ngược:
+- Các endpoint nền tảng Slice 1A (`/api/auth/session`, `/api/auth/bootstrap-owner`) giữ nguyên định dạng tương thích ngược cho `401`/`405`/`409`:
   ```json
   { "error": "Unauthorized" }
   ```
-- Tất cả các endpoint nghiệp vụ Slices 1B & 2–8 trả về cấu trúc lỗi có mã định danh rõ ràng:
+- Tất cả các lỗi kiểm soát payload (`400 VALIDATION_ERROR`, `413 PAYLOAD_TOO_LARGE`, `429 RATE_LIMITED`, `503 RATE_LIMIT_UNAVAILABLE`) và các endpoint nghiệp vụ Slices 1B & 2–8 trả về cấu trúc lỗi có mã định danh rõ ràng:
   ```json
   {
     "error": {
@@ -46,8 +49,8 @@
 ### 2.2. Xác thực & Vòng đời Tài khoản (Slice 1A & Slice 1B)
 | Phương thức | Đường dẫn | Quyền yêu cầu | Mô tả |
 | --- | --- | --- | --- |
-| `GET` | `/api/auth/session` | Firebase ID Token | Truy vấn trạng thái phiên hiện tại (100% read-only trên D1), bao gồm `classIds` từ `class_memberships` đang hoạt động. |
-| `POST` | `/api/auth/bootstrap-owner` | Firebase ID Token (`INITIAL_OWNER_EMAIL`) | Khởi tạo Owner đầu tiên một lần duy nhất (`confirmBootstrap: true`). |
+| `GET` | `/api/auth/session` | Firebase ID Token | Truy vấn trạng thái phiên hiện tại (100% read-only trên D1), bao gồm `classIds` từ `class_memberships` đang hoạt động. Xác minh token 1 lần và giới hạn tần suất theo `auth-session:user:<firebaseUid>` (request thiếu/sai token bị giới hạn riêng theo `auth-session-unauth:<ip>`). |
+| `POST` | `/api/auth/bootstrap-owner` | Firebase ID Token (`INITIAL_OWNER_EMAIL`) | Khởi tạo Owner đầu tiên một lần duy nhất. Đọc body stream một lần duy nhất (giới hạn `128 KiB` -> `413 PAYLOAD_TOO_LARGE`), **bắt buộc có JSON `{ "confirmBootstrap": true }`** (thiếu hoặc khác `true` trả `400 VALIDATION_ERROR`), cho phép truyền tùy chọn `displayName` và bỏ qua mọi trường định danh do client tự gửi (`userId`, `email`, `role`). |
 | `POST` | `/api/auth/initialize` | Firebase ID Token | Khởi tạo/đồng bộ tài khoản sau khi đăng nhập Google: phát hiện `owner_bootstrap_required`, liên kết `user_identities`, đồng bộ `email_allowlist` sang `class_memberships`, không bao giờ tự mở khóa tài khoản `blocked`. |
 | `POST` | `/api/auth/sync-profile` | Firebase ID Token | Đồng bộ địa chỉ email mới khi người dùng đổi email Google trên cùng `firebase_uid` (kiểm tra chống trùng email và ghi `USER_EMAIL_SYNCHRONIZED` vào `audit_logs`). |
 

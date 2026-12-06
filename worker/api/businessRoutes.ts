@@ -12,7 +12,10 @@ import type {
   TopicSetupInput,
   UserRole,
 } from '../../src/types/domain';
-import type { TokenVerifier } from '../authSession';
+import type {
+  NormalizedTokenIdentity,
+  TokenVerifier,
+} from '../authSession';
 import {
   initializeAccountSession,
   synchronizeAccountEmail,
@@ -75,7 +78,11 @@ import {
   apiErrorResponse,
   jsonApiResponse,
 } from './httpError';
-import { enforceRateLimit, type RateLimitBindings } from './rateLimit';
+import {
+  enforceRateLimit,
+  resolveClientIpKey,
+  type RateLimitBindings,
+} from './rateLimit';
 import {
   DEFAULT_MAX_JSON_BODY_BYTES,
   IMPORT_MAX_JSON_BODY_BYTES,
@@ -210,7 +217,18 @@ export async function dispatchBusinessApiRoute(
         });
       }
       const db = requireConfiguredDb(ctx.db);
-      const identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      let identity: NormalizedTokenIdentity;
+      try {
+        identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          await enforceRateLimit(
+            ctx.rateLimits?.RL_AUTH,
+            `auth-init-unauth:${resolveClientIpKey(request)}`,
+          );
+        }
+        throw err;
+      }
       await enforceRateLimit(
         ctx.rateLimits?.RL_AUTH,
         `auth-init:user:${identity.firebaseUid}`,
@@ -235,7 +253,18 @@ export async function dispatchBusinessApiRoute(
         });
       }
       const db = requireConfiguredDb(ctx.db);
-      const identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      let identity: NormalizedTokenIdentity;
+      try {
+        identity = await verifyBearerTokenIdentity(request, tokenVerifier);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          await enforceRateLimit(
+            ctx.rateLimits?.RL_AUTH,
+            `auth-sync-unauth:${resolveClientIpKey(request)}`,
+          );
+        }
+        throw err;
+      }
       await enforceRateLimit(
         ctx.rateLimits?.RL_AUTH,
         `auth-sync:user:${identity.firebaseUid}`,

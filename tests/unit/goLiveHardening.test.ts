@@ -830,7 +830,7 @@ test('Owner bootstrap negative matrix & deployment templates (production, stagin
     const mismatch = await h.callApi('/api/auth/bootstrap-owner', {
       method: 'POST',
       token: 'tok-other',
-      body: {},
+      body: { confirmBootstrap: true },
     });
     assert.equal(mismatch.status, 409);
     assert.deepEqual(mismatch.json, { ok: false, status: 'email_mismatch' });
@@ -846,6 +846,7 @@ test('Owner bootstrap negative matrix & deployment templates (production, stagin
       method: 'POST',
       token: 'tok-owner',
       initialOwnerEmail: 'not-an-email',
+      body: { confirmBootstrap: true },
     });
     assert.equal(invalidEnv.status, 500);
 

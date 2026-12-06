@@ -458,6 +458,7 @@ test('validateWranglerProductionConfig rejects wildcard routes, zone_name mixing
     },
     vars: {
       FIREBASE_PROJECT_ID: 'tdyquiz-prod-123',
+      REQUIRE_RATE_LIMITS: 'true',
     },
     d1_databases: [
       {
@@ -465,6 +466,13 @@ test('validateWranglerProductionConfig rejects wildcard routes, zone_name mixing
         database_name: 'tdyquiz-prod-db',
         database_id: 'a1b2c3d4-e5f6-4789-9012-abcdef123456',
       },
+    ],
+    ratelimits: [
+      { name: 'RL_AUTH', namespace_id: '1001', simple: { limit: 30, period: 60 } },
+      { name: 'RL_ACCESS_REQUESTS', namespace_id: '1002', simple: { limit: 10, period: 60 } },
+      { name: 'RL_TEACHER_ADMIN', namespace_id: '1003', simple: { limit: 60, period: 60 } },
+      { name: 'RL_QUESTION_IMPORT', namespace_id: '1004', simple: { limit: 30, period: 60 } },
+      { name: 'RL_ATTEMPTS', namespace_id: '1005', simple: { limit: 120, period: 60 } },
     ],
   };
 

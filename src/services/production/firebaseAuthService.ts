@@ -219,6 +219,17 @@ export class FirebaseAuthService implements IAuthService {
       return;
     }
 
+    // If initialization for this exact UID is already in flight, await it instead of bumping generation and cancelling it
+    if (this.inFlightInit && this.inFlightInit.uid === fbUser.uid) {
+      try {
+        const session = await this.inFlightInit.promise;
+        this.notifySubscribers(session);
+      } catch {
+        this.notifySubscribers(null);
+      }
+      return;
+    }
+
     // Account switched or signed in cleanly in this or another tab
     this.clearCachedSessionAndBumpGeneration();
     try {
@@ -317,8 +328,23 @@ export class FirebaseAuthService implements IAuthService {
     if (this.cachedSession) {
       return this.cachedSession;
     }
+    if (this.inFlightInit) {
+      return this.inFlightInit.promise;
+    }
     const capturedGen = this.authGeneration;
     const fbUser = await this.adapter.getCurrentUser();
+    const postAwaitCached = this.cachedSession as AuthSession | null;
+    if (postAwaitCached) {
+      return postAwaitCached;
+    }
+    const postAwaitInFlight = this.inFlightInit as {
+      generation: number;
+      uid: string;
+      promise: Promise<AuthSession | null>;
+    } | null;
+    if (postAwaitInFlight && fbUser && postAwaitInFlight.uid === fbUser.uid) {
+      return postAwaitInFlight.promise;
+    }
     if (capturedGen !== this.authGeneration) {
       return null;
     }

@@ -1,76 +1,121 @@
-name: CI
+name: TdyQuiz CI
 
 on:
   push:
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 jobs:
   verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: "22"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
-      - name: Install dependencies
+      - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: TypeScript check
+      - name: TypeScript typecheck
         run: bun run lint
 
-      - name: Validate deployment config templates (Production & Staging)
-        run: |
-          bun run verify:config
-          bun run verify:staging:config
+      - name: Verify deployment configuration & secret hygiene (Production + Staging + Cross-Env Rate-Limit Isolation)
+        run: bun run verify:config && bun run verify:staging:config
 
-      - name: Dependency vulnerability audit (high+ advisory)
-        continue-on-error: true
-        run: bun audit --audit-level=high
+      - name: Verify dependency security advisories & zero runtime Firestore/gRPC exposure
+        run: bun run verify:audit
 
-      - name: Verify local D1 migrations (0001 + 0002 + 0003 + 0004)
+      - name: Apply local D1 migrations (0001 + 0002 + 0003 + 0004)
         run: bun run d1:migrate:local
 
-      - name: Run unit and local D1 integration tests
+      - name: Run unit, service & local D1 integration tests
         run: bun run test
 
-      - name: Run local Miniflare concurrency smoke check
+      - name: Run local concurrency load test smoke
         env:
           LOAD_TEST_STUDENTS: "15"
         run: bun run load:test:local
 
-      - name: Verify local D1 backup and restore drill
+      - name: Run local D1 export/restore drill
         run: bun run restore:drill:local
 
-      - name: Build Production bundle (CI dummy public Firebase config) and verify Demo isolation
+      - name: Build Staging bundle & verify production isolation + dist/_headers
         env:
-          VITE_APP_MODE: production
           VITE_ALLOW_CI_DUMMY_FIREBASE: "true"
-          VITE_FIREBASE_API_KEY: ci-dummy-public-web-config
-          VITE_FIREBASE_AUTH_DOMAIN: ci-dummy-tdyquiz.firebaseapp.com
-          VITE_FIREBASE_PROJECT_ID: ci-dummy-tdyquiz
-          VITE_FIREBASE_STORAGE_BUCKET: ci-dummy-tdyquiz.firebasestorage.app
-          VITE_FIREBASE_MESSAGING_SENDER_ID: "000000000000"
-          VITE_FIREBASE_APP_ID: 1:000000000000:web:0000000000000000
-        run: |
-          bun run build:production
-          bun run verify:bundle:production
+          VITE_APP_MODE: "production"
+          VITE_FIREBASE_API_KEY: "CI_DUMMY_STAGING_FIREBASE_API_KEY"
+          VITE_FIREBASE_AUTH_DOMAIN: "ci-staging-dummy.firebaseapp.com"
+          VITE_FIREBASE_PROJECT_ID: "ci-staging-dummy-project"
+          VITE_FIREBASE_STORAGE_BUCKET: "ci-staging-dummy.firebasestorage.app"
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "123456789012"
+          VITE_FIREBASE_APP_ID: "1:123456789012:web:stagingdummy"
+        run: bun run build:staging && bun run verify:bundle:production
 
-      - name: Build Demo bundle and run Worker smoke test
+      - name: Build Production bundle & verify zero demo/seed leakage + dist/_headers
+        env:
+          VITE_ALLOW_CI_DUMMY_FIREBASE: "true"
+          VITE_APP_MODE: "production"
+          VITE_FIREBASE_API_KEY: "CI_DUMMY_FIREBASE_API_KEY"
+          VITE_FIREBASE_AUTH_DOMAIN: "ci-dummy.firebaseapp.com"
+          VITE_FIREBASE_PROJECT_ID: "ci-dummy-project"
+          VITE_FIREBASE_STORAGE_BUCKET: "ci-dummy.firebasestorage.app"
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "123456789012"
+          VITE_FIREBASE_APP_ID: "1:123456789012:web:cidummy"
+        run: bun run build:production && bun run verify:bundle:production
+
+      - name: Build Demo frontend assets
+        run: bun run build:demo
+
+      - name: Run local Worker smoke test
+        run: bun run smoke:worker
+
+  browser-e2e:
+    name: Browser E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+    needs: verify
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Provision isolated Playwright Chromium runner
         run: |
-          bun run build:demo
-          bun run smoke:worker
+          mkdir -p /tmp/tdyquiz-pw
+          cd /tmp/tdyquiz-pw
+          npm init -y
+          npm install --no-save playwright-core@1.51.0
+          npx playwright-core install chromium --with-deps
+
+      - name: Run Browser E2E Suite (Demo Mode + Production Local Worker + Security Invariants + Autosave + Responsive)
+        env:
+          NODE_PATH: /tmp/tdyquiz-pw/node_modules
+        run: bun run test:e2e

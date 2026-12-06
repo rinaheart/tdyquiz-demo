@@ -3,7 +3,7 @@ import { ApiHttpError } from './httpError';
 export const DEFAULT_MAX_JSON_BODY_BYTES = 128 * 1024; // 128 KiB
 export const IMPORT_MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KiB
 
-async function readRequestBodyBytesWithLimit(
+export async function readRequestBodyBytesWithLimit(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array> {

@@ -1,11 +1,13 @@
-import type {
-  AccessStatus,
-  AuthResolutionStatus,
-  UserRole,
-} from '../src/types/domain';
-import { isValidEmail, normalizeEmail } from '../src/utils/email';
+import { apiErrorResponse, ApiHttpError } from './api/httpError';
+import {
+  enforceRateLimit,
+  resolveClientIpKey,
+  type RateLimitBinding,
+} from './api/rateLimit';
 
-export type SessionSystemRole = UserRole | 'owner';
+export type AccessStatus = 'active' | 'pending' | 'blocked' | 'unregistered';
+export type UserRole = 'owner' | 'teacher' | 'student';
+export type SessionSystemRole = UserRole;
 
 export type InvalidTokenErrorReason =
   | 'malformed'
@@ -15,97 +17,61 @@ export type InvalidTokenErrorReason =
   | 'unverified-email'
   | 'invalid-provider';
 
+export interface SessionUserProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  studentCode?: string;
+  role: UserRole;
+  accessStatus: Exclude<AccessStatus, 'unregistered'>;
+  classIds: string[];
+}
+
+export interface AuthSessionPayload {
+  email: string;
+  status: AccessStatus;
+  user: SessionUserProfile | null;
+}
+
+export interface AccountStateRecord {
+  status: AccessStatus;
+  user: SessionUserProfile | null;
+}
+
+export type PersistedAccountRecord = AccountStateRecord;
+
 /**
- * Raw verified identity returned by a TokenVerifier implementation before
- * Worker-side email normalization and invariant checks.
+ * Verified identity extracted from a Firebase ID Token after signature and claim checks.
  */
 export interface VerifiedTokenIdentity {
   uid: string;
   email: string;
-  emailVerified: true;
-  authTime: number;
+  emailVerified: boolean;
+  /** UNIX timestamp in seconds when the user last authenticated (`auth_time` claim). */
+  authTime?: number;
+  displayName?: string;
 }
 
 /**
- * Canonical identity contract passed to AccountStateReader.
- *
- * Identity resolution policy (Phase B.1.1.1):
- * - `firebaseUid` (immutable Firebase `sub` mapped via `user_identities.firebase_uid -> app_users.id`)
- *   is the primary identity key.
- * - `normalizedEmail` (`trim().toLowerCase()`) is the current verified email claim from the Firebase ID Token.
- * - For already-linked `firebaseUid` rows, if `normalizedEmail` differs from `app_users.email`,
- *   read-only resolution succeeds only when `normalizedEmail` does not collide with another `app_users` record
- *   (fail-closed on conflict), and never mutates `app_users.email` or `user_identities.provider_email` during GET.
+ * Normalized, invariant-checked identity passed to D1 account state readers and bootstrap handlers.
  */
 export interface NormalizedTokenIdentity {
   firebaseUid: string;
   normalizedEmail: string;
   emailVerified: true;
   authTime: number;
-}
-
-export interface SessionUserProfile {
-  id: string;
-  email: string;
-  displayName: string;
-  studentCode?: string;
-  role: SessionSystemRole;
-  accessStatus: AccessStatus;
-  classIds: string[];
-}
-
-export type AccountStateRecord =
-  | {
-      status: 'active';
-      user: SessionUserProfile;
-    }
-  | {
-      status: 'pending' | 'blocked';
-      user: SessionUserProfile | null;
-    }
-  | {
-      status: 'unregistered';
-      user: null;
-    };
-
-/**
- * HTTP response payload for `GET /api/auth/session`.
- *
- * Privacy & security contract (Option B for blocked accounts — Phase B.1.1.1):
- * - `status: 'active'`: `user` contains the full `SessionUserProfile`.
- * - `status: 'pending'`: `user` contains the pending `SessionUserProfile` (or `null` if pre-profile).
- * - `status: 'blocked'`: `user` is always redacted to `null` in the HTTP response to avoid
- *   exposing internal profile attributes (`id`, `studentCode`, `role`, `classIds`) to a blocked session.
- * - `status: 'unregistered'`: `user` is always `null`.
- */
-export interface AuthSessionResponseBody {
-  email: string;
-  status: AuthResolutionStatus;
-  user: SessionUserProfile | null;
-}
-
-export interface TokenVerifier {
-  verifyIdToken(token: string): Promise<VerifiedTokenIdentity>;
-}
-
-export interface AccountStateReader {
-  findByIdentity(identity: NormalizedTokenIdentity): Promise<AccountStateRecord>;
-}
-
-export interface AuthSessionDependencies {
-  tokenVerifier: TokenVerifier;
-  accountStateReader: AccountStateReader;
+  displayName?: string;
 }
 
 /**
- * Thrown strictly when the caller's bearer token fails cryptographic/claim
- * validation or revocation checks. Always maps to HTTP 401 without calling AccountStateReader.
+ * Thrown by `TokenVerifier.verifyIdToken` when the caller-supplied token is invalid,
+ * expired, malformed, unverified, or from an untrusted provider (maps to HTTP 401).
  */
 export class InvalidTokenError extends Error {
   readonly reason: InvalidTokenErrorReason;
 
   constructor(
-    message = 'Invalid bearer credential',
+    message = 'Invalid or expired authentication token',
     reason: InvalidTokenErrorReason = 'invalid-claims',
   ) {
     super(message);
@@ -115,226 +81,409 @@ export class InvalidTokenError extends Error {
 }
 
 /**
- * Thrown when a verified token's `auth_time` is older than the user's
- * `app_users.min_valid_auth_time` revocation threshold in D1.
- * Maps to HTTP 401 Unauthorized.
- */
-export class StaleAuthTimeError extends InvalidTokenError {
-  constructor(message = 'Token auth_time predates min_valid_auth_time') {
-    super(message, 'revoked');
-    this.name = 'StaleAuthTimeError';
-  }
-}
-
-/**
- * Thrown when token verification cannot complete due to Firebase/JWKS network
- * failures, outages, or Worker configuration errors. Always maps to HTTP 500
- * without exposing internal details.
+ * Thrown by `TokenVerifier.verifyIdToken` when verification cannot be completed due to
+ * a server-side or upstream infrastructure problem (missing `FIREBASE_PROJECT_ID`,
+ * JWKS network outage, invalid JWKS response, or key-rotation cooldown window).
+ * Must fail closed as HTTP 500 (never disguised as a client 401).
  */
 export class TokenVerifierInfrastructureError extends Error {
-  constructor(message = 'Token verification service unavailable') {
+  constructor(message = 'Authentication verification infrastructure unavailable') {
     super(message);
     this.name = 'TokenVerifierInfrastructureError';
   }
 }
 
-const SESSION_HEADERS: Record<string, string> = {
+/**
+ * Thrown by `AccountStateReader.findByIdentity` when the token's `auth_time` is older than
+ * the user's persisted `min_valid_auth_time` (revoked session -> maps to HTTP 401).
+ */
+export class StaleAuthTimeError extends Error {
+  readonly reason: 'revoked' = 'revoked';
+
+  constructor(message = 'Token auth_time precedes user min_valid_auth_time') {
+    super(message);
+    this.name = 'StaleAuthTimeError';
+  }
+}
+
+/**
+ * Thrown by `AccountStateReader.findByIdentity` when persisted D1 account data violates
+ * schema or identity invariants (e.g., invalid enum values or conflicting identity links).
+ * Must fail closed as HTTP 500.
+ */
+export class AccountStateDataIntegrityError extends Error {
+  constructor(message = 'Persisted account state failed integrity check') {
+    super(message);
+    this.name = 'AccountStateDataIntegrityError';
+  }
+}
+
+export interface TokenVerifier {
+  /**
+   * Verifies a raw Bearer token and returns the verified identity.
+   * Must throw `InvalidTokenError` if the token is invalid/expired/unverified,
+   * or `TokenVerifierInfrastructureError` on server config / JWKS fetch failures.
+   */
+  verifyIdToken(token: string): Promise<VerifiedTokenIdentity>;
+}
+
+export interface AccountStateReader {
+  /**
+   * Read-only lookup of the user's persisted account state by verified identity.
+   * Must NEVER insert, update, delete, or bootstrap any rows during session resolution.
+   */
+  findByIdentity(identity: NormalizedTokenIdentity): Promise<AccountStateRecord>;
+}
+
+export interface AuthSessionRateLimitConfig {
+  binding?: RateLimitBinding;
+  requireBinding?: boolean;
+}
+
+export interface AuthSessionDependencies {
+  tokenVerifier: TokenVerifier;
+  accountStateReader: AccountStateReader;
+  rateLimit?: AuthSessionRateLimitConfig;
+}
+
+const VALID_ROLES: ReadonlySet<UserRole> = new Set(['owner', 'teacher', 'student']);
+const VALID_PERSISTED_STATUSES: ReadonlySet<Exclude<AccessStatus, 'unregistered'>> = new Set([
+  'active',
+  'pending',
+  'blocked',
+]);
+const VALID_SESSION_STATUSES: ReadonlySet<AccessStatus> = new Set([
+  'active',
+  'pending',
+  'blocked',
+  'unregistered',
+]);
+
+const AUTH_SESSION_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
 };
 
-function jsonSessionResponse(
-  body: unknown,
+function jsonResponse(
   status: number,
+  body: unknown,
   extraHeaders?: Record<string, string>,
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
-      ...SESSION_HEADERS,
+      ...AUTH_SESSION_SECURITY_HEADERS,
       ...extraHeaders,
     },
   });
 }
 
-function unauthorizedResponse(): Response {
-  return jsonSessionResponse({ error: 'Unauthorized' }, 401, {
-    'www-authenticate': 'Bearer',
-  });
+/**
+ * Canonical email normalization: trim leading/trailing whitespace and lowercase.
+ */
+export function normalizeEmail(rawEmail: string): string {
+  return rawEmail.trim().toLowerCase();
 }
 
-function internalErrorResponse(): Response {
-  return jsonSessionResponse({ error: 'Internal Server Error' }, 500);
+const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function isValidNormalizedEmail(email: string): boolean {
+  return email.length > 0 && email.length <= 320 && BASIC_EMAIL_REGEX.test(email);
 }
 
+/**
+ * Extracts a Bearer token from an Authorization header using RFC 7235 case-insensitive scheme matching.
+ */
 export function extractBearerToken(authorizationHeader: string | null): string | null {
   if (!authorizationHeader) {
     return null;
   }
-
   const trimmed = authorizationHeader.trim();
-  const match = /^Bearer\s+(\S+)$/i.exec(trimmed);
-  if (!match?.[1]) {
+  const match = /^bearer\s+(\S+)$/i.exec(trimmed);
+  if (!match) {
     return null;
   }
-
   return match[1];
 }
 
+/**
+ * Validates and normalizes the output of `TokenVerifier.verifyIdToken` before any D1 query.
+ * Returns `null` if any required identity invariant is missing or malformed.
+ */
 export function normalizeVerifiedIdentity(
   identity: VerifiedTokenIdentity | null | undefined,
 ): NormalizedTokenIdentity | null {
-  if (!identity) {
+  if (!identity || typeof identity !== 'object') {
     return null;
   }
 
-  if (typeof identity.uid !== 'string') {
-    return null;
-  }
-  const firebaseUid = identity.uid.trim();
-  if (firebaseUid.length === 0 || firebaseUid.length > 128) {
+  if (identity.emailVerified !== true) {
     return null;
   }
 
-  if (identity.emailVerified !== true || typeof identity.email !== 'string') {
+  if (typeof identity.uid !== 'string' || identity.uid.trim().length === 0) {
+    return null;
+  }
+
+  if (typeof identity.email !== 'string') {
     return null;
   }
 
   const normalizedEmail = normalizeEmail(identity.email);
-  if (!isValidEmail(normalizedEmail)) {
+  if (!isValidNormalizedEmail(normalizedEmail)) {
     return null;
   }
 
-  if (
-    typeof identity.authTime !== 'number' ||
-    !Number.isFinite(identity.authTime) ||
-    identity.authTime <= 0
-  ) {
-    return null;
+  let authTime = 0;
+  if (identity.authTime !== undefined) {
+    if (
+      typeof identity.authTime !== 'number' ||
+      !Number.isFinite(identity.authTime) ||
+      !Number.isInteger(identity.authTime) ||
+      identity.authTime <= 0
+    ) {
+      return null;
+    }
+    authTime = identity.authTime;
   }
 
   return {
-    firebaseUid,
+    firebaseUid: identity.uid.trim(),
     normalizedEmail,
     emailVerified: true,
-    authTime: identity.authTime,
+    authTime,
+    ...(typeof identity.displayName === 'string' && identity.displayName.trim().length > 0
+      ? { displayName: identity.displayName.trim() }
+      : {}),
   };
 }
 
-function isValidResolutionStatus(status: unknown): status is AuthResolutionStatus {
-  return (
-    status === 'active' ||
-    status === 'pending' ||
-    status === 'blocked' ||
-    status === 'unregistered'
-  );
-}
-
-function isValidSystemRole(role: unknown): role is SessionSystemRole {
-  return role === 'owner' || role === 'teacher' || role === 'student';
-}
-
-function isValidSessionUserProfile(
-  user: SessionUserProfile,
-  expectedStatus: AccessStatus,
-): boolean {
-  if (typeof user.id !== 'string' || user.id.trim().length === 0) {
+function isValidUserProfile(profile: SessionUserProfile | null): profile is SessionUserProfile {
+  if (!profile || typeof profile !== 'object') {
     return false;
   }
-  if (typeof user.email !== 'string' || !isValidEmail(user.email)) {
+  if (typeof profile.id !== 'string' || profile.id.trim().length === 0) {
     return false;
   }
-  if (typeof user.displayName !== 'string') {
+  if (typeof profile.email !== 'string' || !isValidNormalizedEmail(normalizeEmail(profile.email))) {
     return false;
   }
-  if (!isValidSystemRole(user.role)) {
+  if (typeof profile.displayName !== 'string' || profile.displayName.trim().length === 0) {
     return false;
   }
-  if (user.accessStatus !== expectedStatus) {
+  if (!VALID_ROLES.has(profile.role)) {
     return false;
   }
-  if (!Array.isArray(user.classIds)) {
+  if (!VALID_PERSISTED_STATUSES.has(profile.accessStatus)) {
+    return false;
+  }
+  if (
+    !Array.isArray(profile.classIds) ||
+    !profile.classIds.every((item) => typeof item === 'string')
+  ) {
+    return false;
+  }
+  if (
+    profile.studentCode !== undefined &&
+    (typeof profile.studentCode !== 'string' || profile.studentCode.trim().length === 0)
+  ) {
     return false;
   }
   return true;
 }
 
-function isConsistentAccountState(record: AccountStateRecord | null | undefined): boolean {
-  if (!record || !isValidResolutionStatus(record.status)) {
+function isValidAccountStateRecord(record: AccountStateRecord): boolean {
+  if (!record || typeof record !== 'object') {
     return false;
   }
-
+  if (!VALID_SESSION_STATUSES.has(record.status)) {
+    return false;
+  }
   if (record.status === 'unregistered') {
     return record.user === null;
   }
-
-  if (record.status === 'active') {
-    return record.user !== null && isValidSessionUserProfile(record.user, 'active');
+  if (record.status === 'blocked') {
+    if (record.user === null) {
+      return true;
+    }
+    return isValidUserProfile(record.user) && record.user.accessStatus === 'blocked';
   }
-
-  // 'pending' | 'blocked': user profile may be null (e.g. pending request / pre-profile) or present
-  if (record.user === null) {
-    return true;
+  if (!isValidUserProfile(record.user)) {
+    return false;
   }
-
-  return isValidSessionUserProfile(record.user, record.status);
+  return record.user.accessStatus === record.status;
 }
 
 /**
- * Standalone GET /api/auth/session handler using dependency injection.
- * Strictly supports HTTP GET (returns 405 with `Allow: GET` for all other methods, including HEAD).
+ * Pure read-only handler for `GET /api/auth/session`.
+ *
+ * Security & Concurrency Invariants:
+ * 1. Method guard: only `GET` is allowed (returns 405 with `Allow: GET` otherwise).
+ * 2. Requires a valid `Authorization: Bearer <token>` header.
+ * 3. NAT-safe two-tier rate limiting on `RL_AUTH`:
+ *    - Missing or invalid tokens are charged to the pre-auth IP bucket (`auth-session-unauth:<ip>`)
+ *      so unauthenticated floods from an IP are throttled with 429 without touching valid users' buckets.
+ *    - Valid Firebase ID tokens are verified ONCE and charged to an isolated per-UID bucket
+ *      (`auth-session:user:<firebaseUid>`) so 50+ students behind a shared classroom/campus NAT IP
+ *      never cross-throttle each other.
+ * 4. Performs 100% read-only account state lookup via `accountStateReader.findByIdentity`.
+ * 5. Never writes to D1 and never performs Owner Bootstrap on `GET`.
+ * 6. For `blocked` accounts, enforces the Option B blocked session contract:
+ *    returns HTTP 200 with `{ email, status: 'blocked', user: null }` so no internal user profile is exposed.
+ * 7. All responses include `Cache-Control: no-store` and security headers.
  */
 export function createAuthSessionHandler(deps: AuthSessionDependencies) {
-  return async function handleGetAuthSession(request: Request): Promise<Response> {
-    if (request.method !== 'GET') {
-      return jsonSessionResponse({ error: 'Method Not Allowed' }, 405, {
-        allow: 'GET',
+  if (!deps || !deps.tokenVerifier || !deps.accountStateReader) {
+    throw new Error('createAuthSessionHandler requires both tokenVerifier and accountStateReader');
+  }
+
+  const enforceSessionRateLimit = async (key: string): Promise<Response | null> => {
+    if (!deps.rateLimit?.binding && !deps.rateLimit?.requireBinding) {
+      return null;
+    }
+    try {
+      await enforceRateLimit(deps.rateLimit?.binding, key, {
+        message: 'Quá nhiều yêu cầu xác thực. Vui lòng thử lại sau ít phút.',
+        requireBinding: deps.rateLimit?.requireBinding,
+        bindingName: 'RL_AUTH',
       });
+      return null;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        return apiErrorResponse(err);
+      }
+      throw err;
+    }
+  };
+
+  return async function handleAuthSession(request: Request): Promise<Response> {
+    if (request.method !== 'GET') {
+      return jsonResponse(
+        405,
+        { error: 'Method Not Allowed' },
+        { allow: 'GET' },
+      );
     }
 
+    const clientIpKey = resolveClientIpKey(request);
     const token = extractBearerToken(request.headers.get('authorization'));
     if (!token) {
-      return unauthorizedResponse();
+      const rateLimitErrorRes = await enforceSessionRateLimit(
+        `auth-session-unauth:${clientIpKey}`,
+      );
+      if (rateLimitErrorRes) {
+        return rateLimitErrorRes;
+      }
+      return jsonResponse(
+        401,
+        { error: 'Unauthorized' },
+        { 'www-authenticate': 'Bearer' },
+      );
     }
 
     let rawIdentity: VerifiedTokenIdentity;
     try {
       rawIdentity = await deps.tokenVerifier.verifyIdToken(token);
-    } catch (error) {
-      if (error instanceof InvalidTokenError) {
-        return unauthorizedResponse();
+    } catch (err) {
+      if (err instanceof InvalidTokenError) {
+        const rateLimitErrorRes = await enforceSessionRateLimit(
+          `auth-session-unauth:${clientIpKey}`,
+        );
+        if (rateLimitErrorRes) {
+          return rateLimitErrorRes;
+        }
+        return jsonResponse(
+          401,
+          { error: 'Unauthorized' },
+          { 'www-authenticate': 'Bearer' },
+        );
       }
-      return internalErrorResponse();
+      console.error('[auth/session] Token verification infrastructure error');
+      return jsonResponse(500, { error: 'Internal Server Error' });
     }
 
     const normalizedIdentity = normalizeVerifiedIdentity(rawIdentity);
     if (!normalizedIdentity) {
-      return unauthorizedResponse();
-    }
-
-    let accountState: AccountStateRecord;
-    try {
-      accountState = await deps.accountStateReader.findByIdentity(normalizedIdentity);
-    } catch (error) {
-      if (error instanceof InvalidTokenError) {
-        return unauthorizedResponse();
+      const rateLimitErrorRes = await enforceSessionRateLimit(
+        `auth-session-unauth:${clientIpKey}`,
+      );
+      if (rateLimitErrorRes) {
+        return rateLimitErrorRes;
       }
-      return internalErrorResponse();
+      return jsonResponse(
+        401,
+        { error: 'Unauthorized' },
+        { 'www-authenticate': 'Bearer' },
+      );
     }
 
-    if (!isConsistentAccountState(accountState)) {
-      return internalErrorResponse();
+    // Verified Firebase identity -> isolate rate-limit bucket by immutable Firebase UID
+    const userRateLimitErrorRes = await enforceSessionRateLimit(
+      `auth-session:user:${normalizedIdentity.firebaseUid}`,
+    );
+    if (userRateLimitErrorRes) {
+      return userRateLimitErrorRes;
     }
 
-    const payload: AuthSessionResponseBody = {
-      email: normalizedIdentity.normalizedEmail,
-      status: accountState.status,
-      user:
-        accountState.status === 'unregistered' || accountState.status === 'blocked'
-          ? null
-          : accountState.user,
+    let record: AccountStateRecord;
+    try {
+      record = await deps.accountStateReader.findByIdentity(normalizedIdentity);
+    } catch (err) {
+      if (err instanceof StaleAuthTimeError) {
+        return jsonResponse(
+          401,
+          { error: 'Unauthorized' },
+          { 'www-authenticate': 'Bearer' },
+        );
+      }
+      console.error('[auth/session] Failed to read account state');
+      return jsonResponse(500, { error: 'Internal Server Error' });
+    }
+
+    if (!isValidAccountStateRecord(record)) {
+      console.error('[auth/session] Invalid persisted account record encountered');
+      return jsonResponse(500, { error: 'Internal Server Error' });
+    }
+
+    if (record.status === 'unregistered') {
+      const payload: AuthSessionPayload = {
+        email: normalizedIdentity.normalizedEmail,
+        status: 'unregistered',
+        user: null,
+      };
+      return jsonResponse(200, payload);
+    }
+
+    // Option B blocked session contract: never leak internal user profile when status === 'blocked'
+    if (record.status === 'blocked') {
+      const blockedPayload: AuthSessionPayload = {
+        email: normalizedIdentity.normalizedEmail,
+        status: 'blocked',
+        user: null,
+      };
+      return jsonResponse(200, blockedPayload);
+    }
+
+    const rawUser = record.user!;
+    const userProfile: SessionUserProfile = {
+      id: rawUser.id.trim(),
+      email: normalizeEmail(rawUser.email),
+      displayName: rawUser.displayName.trim(),
+      ...(rawUser.studentCode ? { studentCode: rawUser.studentCode.trim() } : {}),
+      role: rawUser.role,
+      accessStatus: rawUser.accessStatus,
+      classIds: [...rawUser.classIds],
     };
 
-    return jsonSessionResponse(payload, 200);
+    const payload: AuthSessionPayload = {
+      email: normalizedIdentity.normalizedEmail,
+      status: record.status,
+      user: userProfile,
+    };
+
+    return jsonResponse(200, payload);
   };
 }

@@ -1,9 +1,11 @@
-# TdyQuiz — Demo MVP (Giai đoạn A)
+# TdyQuiz — Hệ thống Học tập & Kiểm tra Trắc nghiệm (`https://quiz.tdy.io.vn`)
 
-Ứng dụng web giảng dạy, học tập và kiểm tra trắc nghiệm **TdyQuiz** (giao diện Tiếng Việt, thiết kế Mobile-first · Responsive), xây dựng theo chiến lược **Demo-first · Backend-agnostic · Free-tier-only**.
+Ứng dụng web giảng dạy, học tập và kiểm tra trắc nghiệm **TdyQuiz** (giao diện Tiếng Việt, thiết kế Mobile-first · Responsive, hỗ trợ bảng số liệu GFM Markdown an toàn XSS), vận hành song song ở **Demo Mode** (100% trình duyệt) và **Staging / Production Mode** trên **Firebase Authentication (Spark) + Cloudflare Workers + Cloudflare D1**.
 
 - **Domain mục tiêu (Production):** `https://quiz.tdy.io.vn`
-- **Giai đoạn hiện tại:** Giai đoạn A — Demo MVP hoạt động hoàn toàn trên trình duyệt bằng `MockAuthService`, `MockDataService` và `LocalStorage` (không yêu cầu Supabase, Firebase, Google OAuth Client, Backend server hay API key).
+- **Trạng thái phát hành hiện tại (Phase GL-43):**
+  - **`READY FOR STAGING — CONDITIONAL GO`**
+  - **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**
 
 ---
 
@@ -13,8 +15,9 @@
 - **Styling:** Tailwind CSS v4 (Font `Be Vietnam Pro` + `JetBrains Mono`)
 - **Routing:** React Router v7 (`react-router-dom`)
 - **Icons:** `lucide-react`
+- **Backend & Persistence (Production/Staging):** Cloudflare Workers + Workers Static Assets + Cloudflare D1 (`22` bảng + `7` triggers qua migrations `0001`–`0004`) + Cloudflare Native Rate Limiting (`[[ratelimits]]`)
 - **Persistence (Demo):** LocalStorage có namespace và version (`tdyquiz:demo:v1:*`)
-- **Testing:** Node Test Runner (`node:test`) chạy qua `tsx` cho unit/service tests
+- **Testing:** Node Test Runner (`node:test`) chạy qua `tsx` + Miniflare D1 local + Reproducible Headless Chromium E2E (`playwright-core`)
 
 ---
 
@@ -32,12 +35,15 @@ bun run dev
 # Kiểm tra TypeScript (strict)
 bun run lint
 
-# Áp dụng migrations (0001 + 0002 + 0003 + 0004) lên Cloudflare D1 local
-bun run d1:migrate:local
-
-# Kiểm tra hợp lệ các mẫu cấu hình triển khai (.env.example, wrangler.*.jsonc.example, public/_headers)
+# Kiểm tra hợp lệ các mẫu cấu hình triển khai & cô lập namespace_id Rate Limit (1001..1005 vs 2001..2005)
 bun run verify:config
 bun run verify:staging:config
+
+# Kiểm tra cổng bảo mật phụ thuộc (0 unaccepted/expired advisories, 0 Firestore/gRPC imports)
+bun run verify:audit
+
+# Áp dụng migrations (0001 + 0002 + 0003 + 0004) lên Cloudflare D1 local
+bun run d1:migrate:local
 
 # Chạy toàn bộ unit, service & local D1 integration tests
 bun run test
@@ -48,35 +54,41 @@ bun run restore:drill:local
 # Kiểm thử khói đồng thời cục bộ trên Miniflare (Local Concurrency Smoke)
 bun run load:test:local
 
-# Build Staging / Production Mode và quét cô lập bundle
+# Build Staging / Production Mode và quét cô lập bundle (0 sourcemaps, 0 sentinels, dist/_headers tồn tại)
 bun run build:staging
+bun run verify:bundle:production
 bun run build:production
 bun run verify:bundle:production
 
 # Build Demo Mode (VITE_APP_MODE=demo) và chạy smoke test Worker local
 bun run build:demo
 bun run smoke:worker
+
+# Chạy bộ kiểm thử trình duyệt E2E tự động có thể tái lập (Demo Mode + Production Local Worker/D1)
+bun run test:e2e
 ```
 
 > **Các chế độ chạy song song (`VITE_APP_MODE`):**
-> - **Demo Mode (`VITE_APP_MODE=demo`, `bun run build:demo`):** Hoạt động hoàn toàn trên trình duyệt qua `MockAuthService`, `MockDataService`, `MockDemoStore` và bộ dữ liệu mẫu `src/data/seed/**`, hiển thị `DemoModeBanner` và nút `Reset Demo Data`.
-> - **Staging Mode (`--mode staging-app`, `bun run build:staging`):** Dựng bundle production cô lập (yêu cầu `.env.staging-app.local`) để triển khai lên Worker staging riêng (`wrangler.staging.jsonc.example`) tách biệt hoàn toàn với `quiz.tdy.io.vn`.
-> - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production` / `--mode production-app`):** Yêu cầu cấu hình Firebase Web App công khai tại `.env.production-app.local` (hoặc biến CI tường minh khi build kiểm thử), sử dụng `FirebaseAuthService` + `ApiDataService` (autosave debounce `2000ms` + hàng đợi IndexedDB phân tách theo `userId`) gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**22 bảng + 7 triggers** qua `0001` + `0002` + `0003` + `0004`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
+> - **Demo Mode (`VITE_APP_MODE=demo`, `bun run build:demo`):** Hoạt động hoàn toàn trên trình duyệt qua `MockAuthService`, `MockDataService`, `MockDemoStore` và bộ dữ liệu mẫu `src/data/seed/**` (bao gồm 35 câu Dịch tễ học có bảng số liệu GFM Markdown), hiển thị `DemoModeBanner` và nút `Reset Demo Data`.
+> - **Staging Mode (`--mode staging-app`, `bun run build:staging`):** Dựng bundle production cô lập (yêu cầu `.env.staging-app.local`) để triển khai lên Worker staging riêng (`wrangler.staging.jsonc.example`, `namespace_id` `2001`–`2005`, `REQUIRE_RATE_LIMITS="true"`) tách biệt hoàn toàn với `quiz.tdy.io.vn`.
+> - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production` / `--mode production-app`):** Yêu cầu cấu hình Firebase Web App công khai tại `.env.production-app.local` (hoặc biến CI tường minh khi build kiểm thử), sử dụng `FirebaseAuthService` + `ApiDataService` (autosave debounce `2000ms` + hàng đợi IndexedDB phân tách theo `userId`) gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**22 bảng + 7 triggers** qua `0001` + `0002` + `0003` + `0004`, `namespace_id` `1001`–`1005`, `REQUIRE_RATE_LIMITS="true"`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
 
 ### Tài liệu Triển khai, Go-Live & Vận hành Production (`https://quiz.tdy.io.vn`)
-- [`docs/GO_LIVE_READINESS_REPORT.md`](docs/GO_LIVE_READINESS_REPORT.md) — **Báo cáo Sẵn sàng Go-Live (Go-Live Readiness Report — `CONDITIONAL GO`)**, bảng trạng thái 15 phân hệ và checklist thao tác cho người vận hành.
+- [`docs/GL43_IMPLEMENTATION_REPORT.md`](docs/GL43_IMPLEMENTATION_REPORT.md) — **Báo cáo Hoàn thiện Phase GL-43** (Rate-Limit Namespace Isolation, NAT Burst Safety 50 UID cùng IP, Fail-Closed `503`, Owner Bootstrap `confirmBootstrap: true`, Reproducible Browser E2E, Dependency Advisory Guard & SQL Free-Tier Capacity Model).
+- [`docs/GO_LIVE_RELEASE_GATES.md`](docs/GO_LIVE_RELEASE_GATES.md) — **20 Cổng Kiểm soát Phát hành (`G-01` → `G-20`)**, 5 trạng thái vòng đời phát hành và ngưỡng nghiệm thu định lượng p95 cho Staging Load Test (`50 / 100 / 150` CCU).
+- [`docs/GO_LIVE_READINESS_REPORT.md`](docs/GO_LIVE_READINESS_REPORT.md) — **Báo cáo Sẵn sàng Go-Live (`READY FOR STAGING — CONDITIONAL GO`)**, bảng trạng thái 15 phân hệ và checklist thao tác cho người vận hành.
 - [`docs/GO_LIVE_HARDENING_REPORT.md`](docs/GO_LIVE_HARDENING_REPORT.md) — Báo cáo Hardening Go-Live (Rate Limiting `[[ratelimits]]`, Streaming `413` Body Limits, HTTP Security Headers `public/_headers`, IndexedDB Offline Queue & Fail-Closed Production Guards).
-- [`docs/GO_LIVE_ACCEPTANCE_MATRIX.md`](docs/GO_LIVE_ACCEPTANCE_MATRIX.md) — Ma trận nghiệm thu `GL-01` → `GL-42` liên kết tới kiểm thử và trạng thái thực thi.
+- [`docs/GO_LIVE_ACCEPTANCE_MATRIX.md`](docs/GO_LIVE_ACCEPTANCE_MATRIX.md) — Ma trận nghiệm thu `GL-01` → `GL-42` và `GL43-01` → `GL43-10` liên kết tới kiểm thử và trạng thái thực thi.
 - [`docs/STAGING_DEPLOYMENT_RUNBOOK.md`](docs/STAGING_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấp phát môi trường Staging tách biệt và chạy `load:test:staging`.
 - [`docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấu hình Cloudflare D1, Firebase Auth và triển khai lên `https://quiz.tdy.io.vn`.
 - [`docs/PRODUCTION_RELEASE_RUNBOOK.md`](docs/PRODUCTION_RELEASE_RUNBOOK.md) — Quy trình cắt chuyển phát hành (Cutover), Smoke Check và Rollback cho `quiz.tdy.io.vn`.
 - [`docs/PRODUCTION_BACKUP_RESTORE_RUNBOOK.md`](docs/PRODUCTION_BACKUP_RESTORE_RUNBOOK.md) — Quy trình sao lưu & phục hồi 2 tầng (D1 Time Travel + `wrangler d1 export --remote`).
-- [`docs/PRODUCTION_MONITORING_RUNBOOK.md`](docs/PRODUCTION_MONITORING_RUNBOOK.md) — Quy trình giám sát Workers, hạn mức D1 Free Tier và xử lý cảnh báo `429`/`413`/`5xx`.
+- [`docs/PRODUCTION_MONITORING_RUNBOOK.md`](docs/PRODUCTION_MONITORING_RUNBOOK.md) — Quy trình giám sát Workers, mô hình định lượng hạn mức D1 Free Tier theo SQL và xử lý cảnh báo `429`/`413`/`503`/`5xx`.
 - [`docs/PRODUCTION_OPERATIONS_RUNBOOK.md`](docs/PRODUCTION_OPERATIONS_RUNBOOK.md) — Sổ tay vận hành hàng ngày và thu hồi quyền truy cập.
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) — Đặc tả API backend `/api/*`.
 - [`docs/PHASE_C0_FINAL_HARDENING_REPORT.md`](docs/PHASE_C0_FINAL_HARDENING_REPORT.md), [`docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md`](docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md), [`docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md`](docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md) — Chuỗi báo cáo hardening Phase C.0 → C.0.2.
 
-Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) tự động chạy `bun run lint`, `bun run verify:config`, `bun run verify:staging:config`, advisory `bun audit --audit-level=high`, `bun run d1:migrate:local`, `bun run test`, `LOAD_TEST_STUDENTS=15 bun run load:test:local`, `bun run restore:drill:local`, `bun run build:production && bun run verify:bundle:production` (với `VITE_ALLOW_CI_DUMMY_FIREBASE=true`), và `bun run build:demo && bun run smoke:worker` cho mọi `push` và `pull_request` vào nhánh `main`.
+Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) cộng với job `browser-e2e` trên `ubuntu-latest` tự động chạy `bun run lint`, `bun run verify:config`, `bun run verify:staging:config`, `bun run verify:audit`, `bun run d1:migrate:local`, `bun run test`, `LOAD_TEST_STUDENTS=15 bun run load:test:local`, `bun run restore:drill:local`, `bun run build:staging && bun run verify:bundle:production`, `bun run build:production && bun run verify:bundle:production`, `bun run build:demo && bun run smoke:worker`, và `bun run test:e2e` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 
