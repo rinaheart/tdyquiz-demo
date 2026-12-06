@@ -55,6 +55,11 @@ export function PendingAccessPage() {
       return;
     }
 
+    if (session.status === 'blocked') {
+      setLoading(false);
+      return;
+    }
+
     let active = true;
     Promise.all([
       dataService.listClasses(),
@@ -73,6 +78,14 @@ export function PendingAccessPage() {
           setDisplayName(session.user?.displayName ?? '');
           setSelectedClassId(clsList[0]?.id ?? '');
         }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải thông tin lớp và trạng thái yêu cầu truy cập.',
+        );
       })
       .finally(() => {
         if (active) setLoading(false);

@@ -6,6 +6,8 @@ import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { unstable_splitSqlQuery } from 'wrangler';
 import {
   evaluateAuditOutput,
+  evaluateStructuredAuditResult,
+  verifyGeneratedWorkerBundle,
   verifyZeroFirestoreOrGrpcImports,
 } from '../../scripts/verifyDependencyAudit';
 import {
@@ -688,5 +690,283 @@ test('GL43-06: Dependency advisory verifier confirms zero Firestore/gRPC imports
     'GHSA-m9gg-hp2v-232j',
     'GHSA-f596-whhp-79r4',
   ]);
+});
+
+test('GL44-04: Structured bun audit --json & text evaluator strictly fail closed on errors, empty/unrecognized output, package mismatch, unknown/malformed GHSAs, and verify Wrangler dry-run Worker bundle', () => {
+  // 1. Network/spawn error -> FAIL
+  const netErr = evaluateStructuredAuditResult({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'error: Failed to connect to registry (ECONNREFUSED)',
+    spawnError: null,
+  });
+  assert.equal(netErr.passed, false);
+
+  // 2. Empty stdout -> FAIL
+  assert.equal(
+    evaluateStructuredAuditResult({ exitCode: 0, stdout: '   ' }).passed,
+    false,
+  );
+  assert.equal(evaluateAuditOutput('').passed, false);
+
+  // 3. Clean {} only passes when exitCode === 0, FAILS when exitCode !== 0
+  assert.equal(
+    evaluateStructuredAuditResult({ exitCode: 0, stdout: '{}' }).passed,
+    true,
+  );
+  assert.equal(
+    evaluateStructuredAuditResult({ exitCode: 1, stdout: '{}' }).passed,
+    false,
+  );
+
+  // 4. Unrecognized plain-text output -> FAIL
+  assert.equal(
+    evaluateAuditOutput('Warning: registry temporarily unavailable').passed,
+    false,
+  );
+
+  // 5. Real bun audit --json structure for accepted @grpc/grpc-js -> PASS within window, FAIL after expiry
+  const validStructuredJson = JSON.stringify({
+    '@grpc/grpc-js': [
+      {
+        id: 1240623,
+        url: 'https://github.com/advisories/GHSA-m9gg-hp2v-232j',
+        title: 'gRPC-JS memory allocation',
+        severity: 'high',
+        vulnerable_versions: '<1.13.6',
+      },
+      {
+        id: 1240625,
+        url: 'https://github.com/advisories/GHSA-f596-whhp-79r4',
+        title: 'gRPC-JS error handling',
+        severity: 'low',
+        vulnerable_versions: '<1.13.6',
+      },
+    ],
+  });
+  assert.equal(
+    evaluateStructuredAuditResult(
+      { exitCode: 1, stdout: validStructuredJson },
+      new Date('2026-12-05T12:00:00Z'),
+    ).passed,
+    true,
+  );
+  assert.equal(
+    evaluateStructuredAuditResult(
+      { exitCode: 1, stdout: validStructuredJson },
+      new Date('2027-03-06T00:00:00Z'),
+    ).passed,
+    false,
+  );
+
+  // 6. Package name mismatch on accepted GHSA -> FAIL
+  const pkgMismatch = evaluateStructuredAuditResult(
+    {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        'some-other-runtime-pkg': [
+          {
+            id: 999,
+            url: 'https://github.com/advisories/GHSA-m9gg-hp2v-232j',
+          },
+        ],
+      }),
+    },
+    new Date('2026-12-05T12:00:00Z'),
+  );
+  assert.equal(pkgMismatch.passed, false);
+  assert.equal(pkgMismatch.unacceptedGhsaIds.length, 1);
+
+  // 7. Unknown GHSA or malformed advisory object -> FAIL
+  assert.equal(
+    evaluateStructuredAuditResult({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        jose: [{ id: 1, url: 'https://github.com/advisories/GHSA-1111-2222-3333' }],
+      }),
+    }).passed,
+    false,
+  );
+  assert.equal(
+    evaluateStructuredAuditResult({
+      exitCode: 1,
+      stdout: JSON.stringify({ jose: [{ id: 1, title: 'Missing URL' }] }),
+    }).passed,
+    false,
+  );
+
+  // 8. Wrangler dry-run Worker bundle verification confirms zero Firestore/gRPC/Mock artifacts
+  const workerBundleCheck = verifyGeneratedWorkerBundle(process.cwd());
+  assert.equal(
+    workerBundleCheck.passed,
+    true,
+    `Expected clean Worker dry-run bundle, got errors: ${JSON.stringify(workerBundleCheck.errors)}`,
+  );
+  assert.equal(workerBundleCheck.bundleFileCount >= 1, true);
+  assert.equal(workerBundleCheck.totalBytes > 0, true);
+});
+
+test('GL44-06: POST /api/auth/bootstrap-owner authenticates and rate-limits BEFORE buffering request body (unauth oversize -> 401/429, auth oversize -> 413, NAT multi-UID isolation & same-UID burst 429)', async () => {
+  const h = await createGl43Harness();
+  try {
+    h.tokens.set('tok-owner-1', {
+      uid: 'uid-owner-1',
+      email: 'owner@tdy.local',
+      emailVerified: true,
+      authTime: 1_700_002_000,
+    });
+    h.tokens.set('tok-other-1', {
+      uid: 'uid-other-1',
+      email: 'other1@tdy.local',
+      emailVerified: true,
+      authTime: 1_700_002_000,
+    });
+    h.tokens.set('tok-other-2', {
+      uid: 'uid-other-2',
+      email: 'other2@tdy.local',
+      emailVerified: true,
+      authTime: 1_700_002_000,
+    });
+
+    const rlAuth = createCountingLimiter(2);
+    const rateLimits: RateLimitBindings = {
+      RL_AUTH: rlAuth.binding,
+    };
+
+    // 1. Unauthenticated oversized body (> 128 KiB) must return 401 BEFORE reading/buffering body (never 413)
+    let streamReadCount = 0;
+    const unauthHugeStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          streamReadCount += 1;
+          controller.enqueue(new Uint8Array(100 * 1024));
+          if (streamReadCount >= 3) {
+            controller.close();
+          }
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 }),
+    );
+    const unauthHugeReq = new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+      method: 'POST',
+      headers: {
+        'cf-connecting-ip': '198.51.100.70',
+        'content-type': 'application/json',
+      },
+      body: unauthHugeStream,
+      duplex: 'half',
+    } as RequestInit);
+    const readsBeforeHandler = streamReadCount;
+    const unauthHugeRes = await handleApiRequest(unauthHugeReq, h.env, {
+      tokenVerifier: h.verifier,
+      db: h.db,
+      rateLimits,
+    });
+    assert.equal(unauthHugeRes.status, 401);
+    assert.equal(unauthHugeReq.bodyUsed, false);
+    assert.equal(streamReadCount, readsBeforeHandler);
+
+    // 2. Malformed token -> 401 and charges auth-bootstrap-unauth:198.51.100.70 until 429
+    const badTokRes = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer bad-token',
+          'cf-connecting-ip': '198.51.100.70',
+        },
+      }),
+      h.env,
+      { tokenVerifier: h.verifier, db: h.db, rateLimits },
+    );
+    assert.equal(badTokRes.status, 401);
+
+    const badTokFloodRes = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer bad-token-2',
+          'cf-connecting-ip': '198.51.100.70',
+        },
+      }),
+      h.env,
+      { tokenVerifier: h.verifier, db: h.db, rateLimits },
+    );
+    assert.equal(badTokFloodRes.status, 429);
+    assert.equal(badTokFloodRes.headers.get('retry-after'), '60');
+
+    // 3. Valid token + oversized body (> 128 KiB) -> 413 PAYLOAD_TOO_LARGE
+    const largeValidBody = JSON.stringify({
+      confirmBootstrap: true,
+      displayName: 'Owner',
+      padding: 'x'.repeat(140 * 1024),
+    });
+    const authOversizeRes = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok-owner-1',
+          'cf-connecting-ip': '198.51.100.70',
+          'content-type': 'application/json',
+        },
+        body: largeValidBody,
+      }),
+      h.env,
+      { tokenVerifier: h.verifier, db: h.db, rateLimits },
+    );
+    assert.equal(authOversizeRes.status, 413);
+
+    // 4. Valid token missing confirmBootstrap: true -> 400 VALIDATION_ERROR
+    const missingConfirmRes = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok-owner-1',
+          'cf-connecting-ip': '198.51.100.70',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ displayName: 'Owner' }),
+      }),
+      h.env,
+      { tokenVerifier: h.verifier, db: h.db, rateLimits },
+    );
+    assert.equal(missingConfirmRes.status, 400);
+
+    // 5. Same UID burst exceeding limit (attempt #3 > 2) -> 429 RATE_LIMITED
+    const sameUidBurstRes = await handleApiRequest(
+      new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok-owner-1',
+          'cf-connecting-ip': '198.51.100.70',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirmBootstrap: true }),
+      }),
+      h.env,
+      { tokenVerifier: h.verifier, db: h.db, rateLimits },
+    );
+    assert.equal(sameUidBurstRes.status, 429);
+    assert.equal(sameUidBurstRes.headers.get('retry-after'), '60');
+
+    // 6. Distinct authenticated UIDs on the EXACT SAME throttled NAT IP are NOT blocked (all reach handler -> 409 non-owner, 0 false 429)
+    for (const tok of ['tok-other-1', 'tok-other-2']) {
+      const res = await handleApiRequest(
+        new Request('https://quiz.tdy.io.vn/api/auth/bootstrap-owner', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${tok}`,
+            'cf-connecting-ip': '198.51.100.70',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmBootstrap: true }),
+        }),
+        h.env,
+        { tokenVerifier: h.verifier, db: h.db, rateLimits },
+      );
+      assert.equal(res.status, 409);
+    }
+  } finally {
+    await h.dispose();
+  }
 });
 

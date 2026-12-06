@@ -151,11 +151,11 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const signOut = useCallback(async () => {
     const currentUserId = session?.user?.id ?? prevUserIdRef.current;
     authEpochRef.current += 1;
-    setSession(null);
     if (currentUserId) {
-      void clearUserPendingResponses(currentUserId);
+      await clearUserPendingResponses(currentUserId);
     }
     await authService.signOut();
+    setSession(null);
   }, [authService, session?.user?.id]);
 
   const resetDemoData = useCallback(async () => {

@@ -1009,19 +1009,6 @@ export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependenc
       });
     }
 
-    let rawBodyBytes: Uint8Array;
-    try {
-      rawBodyBytes = await readRequestBodyBytesWithLimit(
-        request,
-        DEFAULT_MAX_JSON_BODY_BYTES,
-      );
-    } catch (err) {
-      if (err instanceof ApiHttpError) {
-        return apiErrorResponse(err);
-      }
-      return jsonBootstrapResponse({ error: 'Internal Server Error' }, 500);
-    }
-
     const clientIpKey = resolveClientIpKey(request);
     const token = extractBearerToken(request.headers.get('authorization'));
     if (!token) {
@@ -1072,6 +1059,19 @@ export function createOwnerBootstrapHandler(deps: OwnerBootstrapHandlerDependenc
     );
     if (userRateLimitErrorRes) {
       return userRateLimitErrorRes;
+    }
+
+    let rawBodyBytes: Uint8Array;
+    try {
+      rawBodyBytes = await readRequestBodyBytesWithLimit(
+        request,
+        DEFAULT_MAX_JSON_BODY_BYTES,
+      );
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        return apiErrorResponse(err);
+      }
+      return jsonBootstrapResponse({ error: 'Internal Server Error' }, 500);
     }
 
     // Parse and validate JSON body: must contain { confirmBootstrap: true }

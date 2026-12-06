@@ -3,8 +3,8 @@
 Ứng dụng web giảng dạy, học tập và kiểm tra trắc nghiệm **TdyQuiz** (giao diện Tiếng Việt, thiết kế Mobile-first · Responsive, hỗ trợ bảng số liệu GFM Markdown an toàn XSS), vận hành song song ở **Demo Mode** (100% trình duyệt) và **Staging / Production Mode** trên **Firebase Authentication (Spark) + Cloudflare Workers + Cloudflare D1**.
 
 - **Domain mục tiêu (Production):** `https://quiz.tdy.io.vn`
-- **Trạng thái phát hành hiện tại (Phase GL-43):**
-  - **`READY FOR STAGING — CONDITIONAL GO`**
+- **Trạng thái phát hành hiện tại (Phase GL-44):**
+  - **`CONDITIONAL GO FOR STAGING PREPARATION`** *(chờ push bản vá GL-44 để xác nhận cổng `G-11` CI `Browser E2E (ubuntu-24.04)` đạt PASS trên `main`)*
   - **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**
 
 ---
@@ -74,21 +74,23 @@ bun run test:e2e
 > - **Production Mode (`VITE_APP_MODE=production`, `bun run build:production` / `--mode production-app`):** Yêu cầu cấu hình Firebase Web App công khai tại `.env.production-app.local` (hoặc biến CI tường minh khi build kiểm thử), sử dụng `FirebaseAuthService` + `ApiDataService` (autosave debounce `2000ms` + hàng đợi IndexedDB phân tách theo `userId`) gọi cùng origin `/api/*` trên Cloudflare Workers & Cloudflare D1 (**22 bảng + 7 triggers** qua `0001` + `0002` + `0003` + `0004`, `namespace_id` `1001`–`1005`, `REQUIRE_RATE_LIMITS="true"`), đồng thời plugin Vite tự động loại bỏ hoàn toàn mã mock/seed khỏi bundle `dist/`.
 
 ### Tài liệu Triển khai, Go-Live & Vận hành Production (`https://quiz.tdy.io.vn`)
-- [`docs/GL43_IMPLEMENTATION_REPORT.md`](docs/GL43_IMPLEMENTATION_REPORT.md) — **Báo cáo Hoàn thiện Phase GL-43** (Rate-Limit Namespace Isolation, NAT Burst Safety 50 UID cùng IP, Fail-Closed `503`, Owner Bootstrap `confirmBootstrap: true`, Reproducible Browser E2E, Dependency Advisory Guard & SQL Free-Tier Capacity Model).
+- [`docs/GL44_IMPLEMENTATION_REPORT.md`](docs/GL44_IMPLEMENTATION_REPORT.md) — **Báo cáo Hoàn thiện Phase GL-44** (Khắc phục CI Browser E2E `ubuntu-24.04`, Rebaseline cổng `G-01` → `G-20`, `bun audit --json` Fail-Closed + Wrangler dry-run Worker scan, Mô hình D1 Free Tier kèm Secondary-Index Writes, Bootstrap Request Ordering & Nghiệm thu 100 câu hỏi Staging).
+- [`docs/QUESTION_BANK_100_STAGING_ACCEPTANCE.md`](docs/QUESTION_BANK_100_STAGING_ACCEPTANCE.md) — **Quy trình Bàn giao & 20 Bước Nghiệm thu Ngân hàng 100 Câu hỏi Trên Staging (`Gate G-15`)**.
+- [`docs/GL43_IMPLEMENTATION_REPORT.md`](docs/GL43_IMPLEMENTATION_REPORT.md) — Báo cáo Phase GL-43 (Snapshot lịch sử về Rate-Limit Isolation, NAT Burst Safety 50 UID cùng IP & Fail-Closed `503`).
 - [`docs/GO_LIVE_RELEASE_GATES.md`](docs/GO_LIVE_RELEASE_GATES.md) — **20 Cổng Kiểm soát Phát hành (`G-01` → `G-20`)**, 5 trạng thái vòng đời phát hành và ngưỡng nghiệm thu định lượng p95 cho Staging Load Test (`50 / 100 / 150` CCU).
-- [`docs/GO_LIVE_READINESS_REPORT.md`](docs/GO_LIVE_READINESS_REPORT.md) — **Báo cáo Sẵn sàng Go-Live (`READY FOR STAGING — CONDITIONAL GO`)**, bảng trạng thái 15 phân hệ và checklist thao tác cho người vận hành.
+- [`docs/GO_LIVE_READINESS_REPORT.md`](docs/GO_LIVE_READINESS_REPORT.md) — **Báo cáo Sẵn sàng Go-Live**, bảng trạng thái 15 phân hệ và checklist thao tác cho người vận hành.
 - [`docs/GO_LIVE_HARDENING_REPORT.md`](docs/GO_LIVE_HARDENING_REPORT.md) — Báo cáo Hardening Go-Live (Rate Limiting `[[ratelimits]]`, Streaming `413` Body Limits, HTTP Security Headers `public/_headers`, IndexedDB Offline Queue & Fail-Closed Production Guards).
-- [`docs/GO_LIVE_ACCEPTANCE_MATRIX.md`](docs/GO_LIVE_ACCEPTANCE_MATRIX.md) — Ma trận nghiệm thu `GL-01` → `GL-42` và `GL43-01` → `GL43-10` liên kết tới kiểm thử và trạng thái thực thi.
+- [`docs/GO_LIVE_ACCEPTANCE_MATRIX.md`](docs/GO_LIVE_ACCEPTANCE_MATRIX.md) — Ma trận nghiệm thu `GL-01` → `GL-42`, `GL43-01` → `GL43-10` và `GL44-01` → `GL44-07`.
 - [`docs/STAGING_DEPLOYMENT_RUNBOOK.md`](docs/STAGING_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấp phát môi trường Staging tách biệt và chạy `load:test:staging`.
 - [`docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md`](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — Hướng dẫn cấu hình Cloudflare D1, Firebase Auth và triển khai lên `https://quiz.tdy.io.vn`.
 - [`docs/PRODUCTION_RELEASE_RUNBOOK.md`](docs/PRODUCTION_RELEASE_RUNBOOK.md) — Quy trình cắt chuyển phát hành (Cutover), Smoke Check và Rollback cho `quiz.tdy.io.vn`.
 - [`docs/PRODUCTION_BACKUP_RESTORE_RUNBOOK.md`](docs/PRODUCTION_BACKUP_RESTORE_RUNBOOK.md) — Quy trình sao lưu & phục hồi 2 tầng (D1 Time Travel + `wrangler d1 export --remote`).
-- [`docs/PRODUCTION_MONITORING_RUNBOOK.md`](docs/PRODUCTION_MONITORING_RUNBOOK.md) — Quy trình giám sát Workers, mô hình định lượng hạn mức D1 Free Tier theo SQL và xử lý cảnh báo `429`/`413`/`503`/`5xx`.
+- [`docs/PRODUCTION_MONITORING_RUNBOOK.md`](docs/PRODUCTION_MONITORING_RUNBOOK.md) — Quy trình giám sát Workers, mô hình định lượng hạn mức D1 Free Tier **kèm secondary-index writes** và xử lý cảnh báo `429`/`413`/`503`/`5xx`.
 - [`docs/PRODUCTION_OPERATIONS_RUNBOOK.md`](docs/PRODUCTION_OPERATIONS_RUNBOOK.md) — Sổ tay vận hành hàng ngày và thu hồi quyền truy cập.
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) — Đặc tả API backend `/api/*`.
 - [`docs/PHASE_C0_FINAL_HARDENING_REPORT.md`](docs/PHASE_C0_FINAL_HARDENING_REPORT.md), [`docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md`](docs/PHASE_C0_1_VERIFICATION_CLOSURE_REPORT.md), [`docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md`](docs/PHASE_C0_2_IMPORT_CONCURRENCY_HARDENING_REPORT.md) — Chuỗi báo cáo hardening Phase C.0 → C.0.2.
 
-Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`ubuntu-latest` và `windows-latest`, `fail-fast: false`) cộng với job `browser-e2e` trên `ubuntu-latest` tự động chạy `bun run lint`, `bun run verify:config`, `bun run verify:staging:config`, `bun run verify:audit`, `bun run d1:migrate:local`, `bun run test`, `LOAD_TEST_STUDENTS=15 bun run load:test:local`, `bun run restore:drill:local`, `bun run build:staging && bun run verify:bundle:production`, `bun run build:production && bun run verify:bundle:production`, `bun run build:demo && bun run smoke:worker`, và `bun run test:e2e` cho mọi `push` và `pull_request` vào nhánh `main`.
+Workflow CI đa nền tảng tại `.github/workflows/ci.yml` (`Verify ubuntu-latest` và `Verify windows-latest`, `fail-fast: false`) cộng với job `Browser E2E (ubuntu-24.04)` tự động chạy `bun run lint`, `bun run verify:config`, `bun run verify:staging:config`, `bun run verify:audit`, `bun run d1:migrate:local`, `bun run test`, `LOAD_TEST_STUDENTS=15 bun run load:test:local`, `bun run restore:drill:local`, `bun run build:staging && bun run verify:bundle:production`, `bun run build:production && bun run verify:bundle:production`, `bun run build:demo && bun run smoke:worker`, và `bun run test:e2e` cho mọi `push` và `pull_request` vào nhánh `main`.
 
 ---
 

@@ -1,12 +1,11 @@
-# BÁO CÁO TRIỂN KHAI PHASE GL-43 (`GL43_IMPLEMENTATION_REPORT`)
+# BÁO CÁO TRIỂN KHAI PHASE GL-43 (`GL43_IMPLEMENTATION_REPORT`) — HISTORICAL SNAPSHOT
+
+> **Lưu ý Đồng bộ Lịch sử (`GL44-03`):** Tài liệu này là **snapshot lịch sử tại thời điểm kết thúc Phase GL-43**. Sau khi push lên nhánh `main`, GitHub Actions Run `#21` (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47606553206`) trên commit `ec8c0c019e15eb94dd0a8f57c52d68f26a954604` đã bị **FAIL** ở job `Browser E2E (ubuntu-latest)` do runner `ubuntu-26.04` không tương thích `playwright-core@1.51.0`. Các mục về CI Browser E2E, Dependency Audit fail-closed, Owner Bootstrap order và D1 Capacity Model đã được cập nhật và thay thế bởi **`docs/GL44_IMPLEMENTATION_REPORT.md`** và **`docs/GO_LIVE_RELEASE_GATES.md`**.
 
 - **Dự án:** TdyQuiz (`https://quiz.tdy.io.vn`)
 - **Repository:** `https://github.com/rinaheart/tdyquiz-demo` (Nhánh: `main`)
-- **Baseline đã xác minh trên GitHub Actions:** Commit `5a416f3b9d4e894c62050d3dcb7abca5c167f5be` — GitHub Actions Run `#19` (`47514875395`, `ubuntu-latest` PASS & `windows-latest` PASS)
-- **Phạm vi Phase GL-43:** Rate-Limit Namespace Isolation, NAT Burst Safety, Fail-Closed Rate-Limit Guards, Owner Bootstrap Contract Enforcement, Reproducible Browser E2E Suite, Dependency Advisory Guard, SQL-Grounded Free-Tier Capacity Model & Release Evidence Sync
-- **Kết luận Phát hành (Final Verdicts):**
-  - **`READY FOR STAGING — CONDITIONAL GO`**
-  - **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**
+- **Baseline tại thời điểm GL-43:** Commit `5a416f3b9d4e894c62050d3dcb7abca5c167f5be` — GitHub Actions Run `#19` (`47514875395`, `ubuntu-latest` PASS & `windows-latest` PASS — chưa có `browser-e2e`).
+- **Trạng thái Vòng đời Hiện tại (xem `docs/GO_LIVE_RELEASE_GATES.md`):** **`CONDITIONAL GO FOR STAGING PREPARATION`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**.
 
 ---
 
@@ -104,10 +103,10 @@ Tệp `tests/e2e/browserE2e.ts` khởi chạy Chromium headless qua `playwright-
 
 | Mã Advisory | Gói bị ảnh hưởng | Mức độ | Đường dẫn phụ thuộc | Lý do Chấp nhận Tạm thời & Biện pháp Cô lập | Ngày hết hạn Rà soát (`expiresOn`) |
 |---|---|---|---|---|---|
-| `GHSA-m9gg-hp2v-232j` | `@grpc/grpc-js < 1.9.16` (hiện tại `1.9.15`) | `high` | `firebase@13.4.0` -> `@firebase/firestore` -> `@grpc/grpc-js` | TdyQuiz chỉ import `firebase/app` và `firebase/auth`, không sử dụng Firestore hay gRPC. `scripts/verifyDependencyAudit.ts` và `scripts/verifyProductionBundle.ts` quét cả `src/`, `worker/` và `dist/` xác nhận `0` tham chiếu tới `firebase/firestore` hay `@grpc/grpc-js`. | `2027-03-05` |
-| `GHSA-f596-whhp-79r4` | `@grpc/grpc-js < 1.9.16` (hiện tại `1.9.15`) | `low` | `firebase@13.4.0` -> `@firebase/firestore` -> `@grpc/grpc-js` | Như trên — mã gRPC thuộc gói con `@firebase/firestore` không bao giờ được nạp vào Worker hay bundle trình duyệt `dist/`. | `2027-03-05` |
+| `GHSA-m9gg-hp2v-232j` | `@grpc/grpc-js < 1.13.6` (trong `bun.lock`: `1.9.16`) | `high` | `firebase@13.4.0` -> `@firebase/firestore` -> `@grpc/grpc-js` | TdyQuiz chỉ import `firebase/app` và `firebase/auth`, không sử dụng Firestore hay gRPC. `scripts/verifyDependencyAudit.ts` và `scripts/verifyProductionBundle.ts` quét cả `src/`, `worker/`, `dist/`, và Worker bundle từ `wrangler --dry-run` xác nhận `0` tham chiếu tới `firebase/firestore` hay `@grpc/grpc-js`. | `2027-03-05` |
+| `GHSA-f596-whhp-79r4` | `@grpc/grpc-js < 1.13.6` (trong `bun.lock`: `1.9.16`) | `low` | `firebase@13.4.0` -> `@firebase/firestore` -> `@grpc/grpc-js` | Như trên — mã gRPC thuộc gói con `@firebase/firestore` không bao giờ được nạp vào Worker hay bundle trình duyệt `dist/`. | `2027-03-05` |
 
-- Lệnh `bun run verify:audit` đã thay thế `bun audit --audit-level=high || true` trong `.github/workflows/ci.yml`. Bất kỳ GHSA mới nào ngoài 2 mã trên hoặc khi thời gian hệ thống vượt quá `2027-03-05` sẽ làm CI fail ngay lập tức.
+- Lệnh `bun run verify:audit` đã thay thế `bun audit --audit-level=high || true` trong `.github/workflows/ci.yml` (và được gia cố sang `bun audit --json` fail-closed trong Phase `GL-44`). Bất kỳ GHSA mới nào ngoài 2 mã trên hoặc khi thời gian hệ thống vượt quá `2027-03-05` sẽ làm CI fail ngay lập tức.
 
 ---
 
@@ -155,7 +154,7 @@ Với một đề thi có **$Q$ câu hỏi** (mặc định $Q = 20$) và **$S$ 
 
 ---
 
-## 8. Kết luận & Điều kiện Chuyển Trạng thái
+## 8. Kết luận & Điều kiện Chuyển Trạng thái (Cập nhật bởi `GL-44`)
 
-1. **Trạng thái hiện tại của Repository:** **`READY FOR STAGING — CONDITIONAL GO`** (Cổng `G-01` → `G-11` đã PASS hoàn toàn ở local; cổng `G-12` sẽ xác nhận trên GitHub Actions ngay khi người vận hành push commit Phase `GL-43` lên `main`).
-2. **Trạng thái đối với Public Production (`https://quiz.tdy.io.vn`):** **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`** (Bắt buộc người vận hành hoàn tất cổng `G-13` → `G-20` trong `docs/GO_LIVE_RELEASE_GATES.md` trên hạ tầng Firebase và Cloudflare thật).
+1. **Snapshot tại GL-43 đã bị thay thế bởi `docs/GL44_IMPLEMENTATION_REPORT.md`:** Run `#21` (`ec8c0c0`) fail ở job `browser-e2e` trên `ubuntu-26.04`, và các ước tính D1 ở Mục 6 bên trên đã được hiệu chỉnh để tính đủ **secondary-index writes** tại `docs/PRODUCTION_MONITORING_RUNBOOK.md` (`GL44-05`).
+2. **Trạng thái Phát hành Chính thức Hiện tại:** **`CONDITIONAL GO FOR STAGING PREPARATION`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`** (chỉ chuyển sang `READY FOR STAGING` sau khi `G-11` PASS trên GitHub Actions với bản vá `GL-44`).

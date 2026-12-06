@@ -66,6 +66,8 @@ interface PlaywrightLocator {
   waitFor(options?: { state?: 'visible' | 'attached'; timeout?: number }): Promise<void>;
   count(): Promise<number>;
   textContent(): Promise<string | null>;
+  getAttribute(name: string): Promise<string | null>;
+  evaluate<T>(pageFunction: (el: Element) => T | Promise<T>): Promise<T>;
 }
 
 interface PlaywrightPage {
@@ -92,32 +94,85 @@ interface PlaywrightPage {
   url(): string;
 }
 
-function loadPlaywrightChromium(): {
-  launch(options: { headless: boolean; executablePath?: string; args?: string[] }): Promise<PlaywrightBrowser>;
-} {
+interface PlaywrightChromiumApi {
+  launch(options: {
+    headless: boolean;
+    executablePath?: string;
+    args?: string[];
+  }): Promise<PlaywrightBrowser>;
+  executablePath?(): string;
+}
+
+interface ResolvedPlaywrightRuntime {
+  chromium: PlaywrightChromiumApi;
+  modulePath: string;
+  version: string;
+  executablePath: string | undefined;
+  isolatedMode: boolean;
+}
+
+function loadPlaywrightChromium(): ResolvedPlaywrightRuntime {
   const req = createRequire(import.meta.url);
-  const candidateModulePaths = [
-    'playwright-core',
-    'playwright',
-    '/usr/local/share/bun-global/node_modules/playwright-core',
-  ];
+  const isolatedMode =
+    process.env.CI === 'true' || process.env.REQUIRE_ISOLATED_PLAYWRIGHT === 'true';
+
+  const candidateModulePaths = isolatedMode
+    ? ['playwright-core']
+    : [
+        'playwright-core',
+        'playwright',
+        '/usr/local/share/bun-global/node_modules/playwright-core',
+      ];
 
   for (const modPath of candidateModulePaths) {
     try {
-      const pw = req(modPath) as {
-        chromium: {
-          launch(options: {
-            headless: boolean;
-            executablePath?: string;
-            args?: string[];
-          }): Promise<PlaywrightBrowser>;
-        };
-      };
-      if (pw?.chromium) {
-        return pw.chromium;
+      const resolvedPath = req.resolve(modPath);
+      if (
+        isolatedMode &&
+        process.env.NODE_PATH?.includes('/tmp/tdyquiz-pw') &&
+        !resolvedPath.startsWith('/tmp/tdyquiz-pw/')
+      ) {
+        throw new Error(
+          `Isolated CI Playwright mode requires resolution under /tmp/tdyquiz-pw, got ${resolvedPath}`,
+        );
       }
-    } catch {
-      // Try next candidate path
+
+      const pw = req(modPath) as { chromium?: PlaywrightChromiumApi };
+      if (!pw?.chromium) {
+        continue;
+      }
+
+      let version = 'unknown';
+      try {
+        const pkgPath = req.resolve(`${modPath}/package.json`);
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (pkg.version) version = pkg.version;
+      } catch {
+        // Fallback when package.json subpath export is restricted
+        const dirParts = resolvedPath.split(path.sep);
+        const idx = dirParts.lastIndexOf('playwright-core');
+        if (idx >= 0) {
+          const fallbackPkgPath = path.join(dirParts.slice(0, idx + 1).join(path.sep), 'package.json');
+          if (fs.existsSync(fallbackPkgPath)) {
+            const pkg = JSON.parse(fs.readFileSync(fallbackPkgPath, 'utf8')) as { version?: string };
+            if (pkg.version) version = pkg.version;
+          }
+        }
+      }
+
+      const executablePath = resolveChromiumExecutable(pw.chromium, isolatedMode);
+      return {
+        chromium: pw.chromium,
+        modulePath: resolvedPath,
+        version,
+        executablePath,
+        isolatedMode,
+      };
+    } catch (err) {
+      if (isolatedMode) {
+        throw err;
+      }
+      // Try next candidate path in local container mode
     }
   }
 
@@ -126,9 +181,33 @@ function loadPlaywrightChromium(): {
   );
 }
 
-function resolveChromiumExecutable(): string | undefined {
-  const candidates = [
+function resolveChromiumExecutable(
+  chromium: PlaywrightChromiumApi,
+  isolatedMode: boolean,
+): string | undefined {
+  const pwManagedExecutable =
+    typeof chromium.executablePath === 'function' ? chromium.executablePath() : undefined;
+
+  if (isolatedMode) {
+    const isolatedCandidates = [
+      process.env.CHROMIUM_EXECUTABLE_PATH,
+      pwManagedExecutable,
+    ].filter((p): p is string => Boolean(p));
+
+    for (const candidate of isolatedCandidates) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    throw new Error(
+      `Isolated CI Playwright Chromium binary missing. Checked: ${JSON.stringify(isolatedCandidates)}`,
+    );
+  }
+
+  const localCandidates = [
     process.env.CHROMIUM_EXECUTABLE_PATH,
+    pwManagedExecutable,
+    '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
     '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
     '/usr/bin/google-chrome-stable',
     '/usr/bin/google-chrome',
@@ -136,7 +215,7 @@ function resolveChromiumExecutable(): string | undefined {
     '/usr/bin/chromium-browser',
   ].filter((p): p is string => Boolean(p));
 
-  for (const candidate of candidates) {
+  for (const candidate of localCandidates) {
     if (fs.existsSync(candidate)) {
       return candidate;
     }
@@ -432,10 +511,47 @@ async function runDemoModeBrowserE2e(browser: PlaywrightBrowser): Promise<void> 
       .first()
       .waitFor({ state: 'visible' });
 
-    // 4. Student Demo Login -> Student Dashboard -> Topic -> Start/Resume Attempt
+    // 4. Student Demo Login -> Student Dashboard -> Topic (GFM Table) -> Start/Resume Attempt -> Autosave Reload -> Submit -> Result
     await page.getByText('sv01@example.test').first().click();
     await page.waitForURL(/\/student/);
     await assertZeroHorizontalOverflow(page, 'Demo /student');
+
+    await page.goto(`${server.baseUrl}/topic/topic-dth-test-table`, {
+      waitUntil: 'networkidle',
+    });
+    await assertZeroHorizontalOverflow(page, 'Demo /topic/topic-dth-test-table');
+
+    const startOrResumeBtn = page
+      .getByRole('button', { name: /Bắt đầu làm bài|Tiếp tục làm bài/i })
+      .first();
+    await startOrResumeBtn.waitFor({ state: 'visible' });
+    await startOrResumeBtn.click();
+    await page.waitForURL(/\/attempt\//);
+    await assertZeroHorizontalOverflow(page, 'Demo /attempt/:id');
+
+    const firstOptionBtn = page.locator('[role="radio"][data-option-id]').first();
+    await firstOptionBtn.waitFor({ state: 'visible' });
+    const chosenOptionId = await firstOptionBtn.evaluate((el) =>
+      el.getAttribute('data-option-id'),
+    );
+    await firstOptionBtn.click();
+    await page.waitForTimeout(2300);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    const persistedChecked = await page
+      .locator(`[role="radio"][data-option-id="${chosenOptionId}"]`)
+      .first()
+      .evaluate((el) => el.getAttribute('aria-checked'));
+    assert.equal(
+      persistedChecked,
+      'true',
+      'Expected Demo Mode autosaved choice to persist across page reload',
+    );
+
+    await page.getByRole('button', { name: /^Nộp bài/i }).first().click();
+    await page.getByRole('button', { name: /Xác nhận nộp bài/i }).first().click();
+    await page.waitForURL(/\/result\//);
+    await assertZeroHorizontalOverflow(page, 'Demo /result/:id');
 
     assert.deepEqual(
       consoleErrors,
@@ -482,6 +598,38 @@ async function runProductionWorkerBrowserE2e(
     true,
     'Expected dist/_headers to exist after build:production',
   );
+
+  // Verify zero test-only auth bypass or mock artifacts inside Production dist/
+  const walkFiles = (dir: string): string[] => {
+    const files: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...walkFiles(full));
+      } else if (/\.(js|mjs|html)$/i.test(entry.name)) {
+        files.push(full);
+      }
+    }
+    return files;
+  };
+  for (const distFile of walkFiles(prodDistDir)) {
+    const content = fs.readFileSync(distFile, 'utf8');
+    for (const forbidden of [
+      '__TEST_AUTH_BYPASS__',
+      '__TDYQUIZ_E2E__',
+      'seedFirebaseAuthUserInBrowser',
+      'MockAuthService',
+      'MockDataService',
+      'MockDemoStore',
+      'Tài khoản kiểm thử nhanh',
+    ]) {
+      assert.equal(
+        content.includes(forbidden),
+        false,
+        `Production bundle file ${distFile} unexpectedly contains ${forbidden}`,
+      );
+    }
+  }
 
   // Start local D1 via Miniflare and apply all 4 migrations (0001..0004)
   const mf = new Miniflare(
@@ -1167,7 +1315,22 @@ async function runProductionWorkerBrowserE2e(
     });
     assert.equal(pendingCatalog.status, 403);
 
-    // C4. Blocked user browser screen, Option B session contract (`user: null`), & API 403
+    // C4. Blocked user browser screen (`Bị khóa (blocked)` on /pending), Option B session contract (`user: null`), & API 403
+    activeBrowserUser = {
+      uid: 'uid-e2e-blocked',
+      email: 'blocked@tdy.local',
+      displayName: 'Sinh viên Blocked',
+      token: 'tok-e2e-blocked',
+    };
+    await seedFirebaseAuthUserInBrowser(page, {
+      apiKey: dummyApiKey,
+      ...activeBrowserUser,
+    });
+    await page.goto(`${server.baseUrl}/login`, { waitUntil: 'networkidle' });
+    await page.waitForURL(/\/pending/);
+    await page.getByText(/Bị khóa \(blocked\)/i).first().waitFor({ state: 'visible' });
+    await assertZeroHorizontalOverflow(page, 'Production /pending (blocked user)');
+
     const blockedSession = await callWorkerJson('/api/auth/session', {
       method: 'GET',
       token: 'tok-e2e-blocked',
@@ -1181,6 +1344,27 @@ async function runProductionWorkerBrowserE2e(
       token: 'tok-e2e-blocked',
     });
     assert.equal(blockedCatalog.status, 403);
+
+    // C5. Teacher A browser workflow (`/teacher`, `/teacher/allowlist`, `/teacher/questions`)
+    activeBrowserUser = {
+      uid: 'uid-e2e-teacher-a',
+      email: 'teachera@tdy.local',
+      displayName: 'Giảng viên A',
+      token: 'tok-e2e-teacher-a',
+    };
+    await seedFirebaseAuthUserInBrowser(page, {
+      apiKey: dummyApiKey,
+      ...activeBrowserUser,
+    });
+    await page.goto(`${server.baseUrl}/login`, { waitUntil: 'networkidle' });
+    await page.waitForURL(/\/teacher/);
+    await assertZeroHorizontalOverflow(page, 'Production /teacher (Teacher A)');
+
+    await page.goto(`${server.baseUrl}/teacher/allowlist`, { waitUntil: 'networkidle' });
+    await assertZeroHorizontalOverflow(page, 'Production /teacher/allowlist (Teacher A)');
+
+    await page.goto(`${server.baseUrl}/teacher/questions`, { waitUntil: 'networkidle' });
+    await assertZeroHorizontalOverflow(page, 'Production /teacher/questions (Teacher A)');
 
     assert.deepEqual(
       consoleErrors,
@@ -1200,11 +1384,10 @@ async function runProductionWorkerBrowserE2e(
 }
 
 async function main(): Promise<void> {
-  const chromium = loadPlaywrightChromium();
-  const executablePath = resolveChromiumExecutable();
-  const browser = await chromium.launch({
+  const pw = loadPlaywrightChromium();
+  const browser = await pw.chromium.launch({
     headless: true,
-    ...(executablePath ? { executablePath } : {}),
+    ...(pw.executablePath ? { executablePath: pw.executablePath } : {}),
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
   });
 
@@ -1216,10 +1399,18 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           status: 'PASS',
+          playwrightRuntime: {
+            modulePath: pw.modulePath,
+            version: pw.version,
+            chromiumExecutablePath: pw.executablePath ?? 'playwright-default',
+            isolatedMode: pw.isolatedMode,
+          },
+          authBoundaryNotice:
+            'Browser E2E uses real unmodified Production bundle with Firebase Auth IndexedDB seeding + googleapis endpoint stubbing; real Google Sign-In Popup and Authorized Domain remain pending Staging verification (Gate G-15).',
           suites: [
-            'A. Demo Mode Browser E2E (Teacher, Student, Reset Demo Data, Desktop/Mobile 0px overflow)',
-            'B. Production Local Worker + D1 Browser E2E (Route guards, Security Headers, One-Time Owner Bootstrap, GFM Table Attempt, Submit, Result)',
-            'C. Security Invariants (Student IDOR 403, Teacher Class Scope 403, Pending/Blocked 403, Zero Answer Key Leak, Owner-Only RBAC 403)',
+            'A. Demo Mode Browser E2E (Teacher, Allowlist, Questions, Reset Demo Data, Student Topic -> Attempt -> 2000ms Autosave Reload -> Submit -> Result, Desktop/Mobile 0px overflow)',
+            'B. Production Local Worker + D1 Browser E2E (Route guards, Security Headers, Zero-Bypass Dist Scan, One-Time Owner Bootstrap, Teacher Console, GFM Table Attempt, Submit, Result)',
+            'C. Security Invariants (Student IDOR 403, Teacher Class Scope 403, Pending & Blocked Browser Screens + 403, Zero Answer Key Leak, Owner-Only RBAC 403)',
             'D. Autosave Browser Cases (2000ms debounce, reload persistence, offline IndexedDB queue -> online reconciliation flush, flush-before-submit, sign-out queue cleanup)',
             'E. Responsive & Runtime Quality (1440x900 Desktop & 390x844 Mobile scrollWidth <= innerWidth, 0 console/page errors)',
           ],

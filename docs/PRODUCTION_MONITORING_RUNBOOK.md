@@ -13,39 +13,68 @@
 
 ---
 
-## 2. Mô hình Dung lượng Free Tier theo Câu lệnh SQL (`GL43-10`) & Ngưỡng Cảnh báo
+## 2. Mô hình Dung lượng Free Tier Kèm Secondary-Index Writes (`GL44-05`) & Ngưỡng Cảnh báo
 
-### 2.1. Hạn mức Cloudflare Workers Free & D1 Free Chính thức
-| Tài nguyên | Giới hạn Gói Free | Ngưỡng Cảnh báo Sớm (70%) | Hành động khi Chạm Ngưỡng |
-|---|---|---|---|
-| **D1 Rows Written / ngày** | `100.000` rows/ngày | `>= 70.000` rows/ngày | Kiểm tra đợt import câu hỏi lặp lại hoặc retry autosave bất thường; thực hiện import câu hỏi ngoài ngày thi cao điểm. |
-| **D1 Rows Read / ngày** | `5.000.000` rows/ngày | `>= 3.500.000` rows/ngày | Kiểm tra log API xem có polling `/api/catalog` hoặc `/api/teacher/questions` lặp bất thường không. |
-| **D1 Storage** | `5 GB` tổng tài khoản (tối đa `500 MB` / database trên Free; khuyến nghị giữ `< 350 MB` / DB) | `>= 350 MB` | Kiểm tra dung lượng `audit_logs`, `attempt_items` (`question_snapshot_json`), `attempt_results`; xuất `.sql` lưu trữ các học kỳ cũ. |
-| **Workers Requests / ngày** | `100.000` requests/ngày (`10 ms` CPU time / invocation) | `>= 70.000` requests/ngày | Static Assets (`ASSETS`) phục vụ trực tiếp từ tầng asset không tiêu tốn Worker script invocation trừ các đường dẫn `run_worker_first` (`/api/*`, `/api`). |
-| **Firebase Auth Spark** | Standard Spark miễn phí (`$0`) | Spike lỗi `auth/*` | Kiểm tra **Firebase Console → Authentication → Usage** và cấu hình Authorized Domains (`quiz.tdy.io.vn`). |
+> **Trạng thái Nhãn Số liệu:** **`CALCULATED ESTIMATE — PENDING STAGING MEASUREMENT`**  
+> Mọi con số dưới đây được tính toán tĩnh từ schema D1 `migrations/0001`–`0004` (`22` bảng + `7` triggers) và SQL thực tế trong `worker/`, **đã cộng đầy đủ ghi bảng gốc (`base table rows`) lẫn ghi chỉ mục phụ / khóa chính (`sqlite_autoindex` & `CREATE INDEX`)**. Số liệu `meta.rows_written` thực tế từ Cloudflare D1 engine trên mạng Staging phải được đo trực tiếp khi chạy cổng `G-16` (`bun run load:test:staging`).
 
-### 2.2. Định lượng Chi phí D1 SQL trên Mỗi Thao tác Nghiệp vụ (Bài làm `20` câu, Debounce `2000ms`)
-| Thao tác Nghiệp vụ | Số Request Worker | Các bảng D1 tham gia (SQL thực tế trong `businessRepository.ts`) | Dòng đọc D1 (`Rows Read` ước tính) | Dòng ghi D1 (`Rows Written` thực tế) |
+### 2.1. Hạn mức Chính thức Tách Biệt: Cloudflare Workers Free vs. Cloudflare D1 Free
+| Dịch vụ | Tài nguyên | Giới hạn Gói Free | Ngưỡng Cảnh báo Sớm (70%) | Hành động khi Chạm Ngưỡng |
 |---|---|---|---|---|
-| **1. Đăng nhập & Khởi tạo phiên** (`POST /api/auth/initialize` + `GET /api/auth/session`) | `2` | `user_identities`, `app_users`, `email_allowlist`, `class_memberships`, `system_settings` | ~`12` rows | `0` rows (đã liên kết) hoặc `2`–`3` rows (lần đầu liên kết allowlist) |
-| **2. Tải Dashboard & Danh mục chủ đề** (`GET /api/student/dashboard` + `GET /api/catalog` + `GET /api/topics/:id`) | `3` | `class_memberships`, `course_classes`, `courses`, `chapters`, `lessons`, `topics`, `questions` (`GROUP BY`), `attempts`, `attempt_results` | ~`180` rows | `0` rows |
-| **3. Bắt đầu lượt làm bài `20` câu** (`POST /api/attempts/start`) | `1` | Đọc `topics`, `questions`, `question_options`; Ghi `1` dòng `attempts` + `20` dòng `attempt_items` (đóng băng `question_snapshot_json`) + `1` dòng `audit_logs` | ~`120` rows | **`22` rows** (`1 + 20 + 1`) |
-| **4. Autosave `20` câu trả lời** (`PUT /api/attempts/:id/responses`, debounce `2000ms`, hệ số đổi đáp án `1,25×` = `25` lượt lưu) | `25` | Kiểm tra `attempts` + `attempt_items`; Upsert đơn điệu `attempt_responses` (`1` row written / lần lưu) | ~`75` rows (`3 × 25`) | **`25` rows** (`1 × 25`) |
-| **5. Nộp bài & Chấm điểm** (`POST /api/attempts/:id/submit`) | `1` | Claim lease trên `attempts` (`1` write) + đọc `20` `attempt_items` & `20` `attempt_responses` + ghi `1` dòng `attempt_results` + cập nhật `attempts.status='submitted'` (`1` write) + `1` dòng `audit_logs` | ~`45` rows | **`4` rows** (`1 + 1 + 1 + 1`) |
-| **6. Xem kết quả & giải thích** (`GET /api/attempts/:id/result`) | `1` | Đọc `attempts`, `attempt_results`, `attempt_items`, `attempt_responses` | ~`42` rows | `0` rows |
-| **Tổng cộng cho 1 lượt làm bài hoàn chỉnh (`20` câu)** | **`33` req** | — | **~`474` rows read** | **~`51` rows written** |
+| **Cloudflare Workers Free** | **Requests / ngày** | `100.000` requests/ngày | `>= 70.000` requests/ngày | Static Assets (`ASSETS`) không tiêu tốn Worker request trừ các đường dẫn `run_worker_first` (`/api/*`, `/api`). |
+| **Cloudflare Workers Free** | **CPU Time / invocation** | `10 ms` CPU time / request | Theo dõi `exceededCpu` trong `wrangler tail` | Chunk import giới hạn `<= 40` câu/request (sub-batch 8 câu) và `128 KiB`/`512 KiB` streaming body guard. |
+| **Cloudflare D1 Free** | **Rows Written / ngày** | **`100.000` rows written/ngày** | **`>= 70.000` rows written/ngày** | **Điểm nghẽn chính của gói Free.** Theo dõi D1 Analytics (`rows_written`), giới hạn số câu/lượt hoặc nâng lên **Workers Paid (`$5/tháng`)** trước khi đạt `>= 300` SV thi `2–3` lượt × `20` câu/ngày. |
+| **Cloudflare D1 Free** | **Rows Read / ngày** | `5.000.000` rows read/ngày | `>= 3.500.000` rows read/ngày | Kiểm tra log xem có polling lặp bất thường vào `/api/catalog` hoặc `/api/teacher/questions` không. |
+| **Cloudflare D1 Free** | **Database Storage** | `500 MB` / DB (`5 GB` tổng tài khoản Free) | `>= 350 MB` / DB | Xuất `.sql` và dọn dữ liệu lưu trữ các học kỳ cũ nếu `attempt_items` / `attempt_results` phình lớn. |
+| **Firebase Auth Spark** | **Google Sign-In** | Standard Spark miễn phí (`$0`) | Spike lỗi `auth/*` | Kiểm tra **Firebase Console → Authentication → Usage** và Authorized Domains (`quiz.tdy.io.vn`). |
 
-### 2.3. Bảng Dự phóng Tải Hàng ngày (100 / 300 / 500 Sinh viên/ngày) & Biên An toàn Free Tier
-*(Giả định mỗi sinh viên thực hiện trung bình **`2` lượt làm bài `20` câu/ngày** = `66` Worker API requests, ~`948` D1 rows read, ~`102` D1 rows written/sinh viên/ngày):*
+### 2.2. Kiểm toán Ghi D1 Theo Từng Lệnh SQL (`Base Table Rows` + `Secondary / PK Index Writes`)
 
-| Kịch bản Quy mô | Tổng Lượt làm bài / ngày | Worker API Requests / ngày (Trần Free: `100.000`) | D1 Rows Read / ngày (Trần Free: `5.000.000`) | D1 Rows Written / ngày (Trần Free: `100.000`) | Đánh giá So với Free Tier |
+*(Nguyên tắc SQLite/D1: Bảng rowid có `PRIMARY KEY (TEXT)` luôn tạo thêm `sqlite_autoindex_*`. Một `INSERT` ghi `1 base row + N index entries`; một `UPDATE` ghi `1 base row + K index entries` cho mỗi index có cột bị thay đổi hoặc bị tác động bởi partial index predicate).*
+
+| Thao tác Nghiệp vụ & Endpoint | Base Table Rows Written | Secondary / PK Index Writes | Tổng Rows Written Ước tính | Bằng chứng Mã nguồn & Schema (`migrations/0001`–`0004` + `worker/`) |
+|---|---|---|---|---|
+| **1a. Kiểm tra phiên (`GET /api/auth/session`)** | `0` | `0` | **`0`** | `worker/auth/d1AccountStateReader.ts`: 100% `SELECT` read-only. |
+| **1b. Khởi tạo phiên tài khoản đã liên kết (`POST /api/auth/initialize`)** | `1` | `0` | **`1`** | `worker/auth/accountLifecycle.ts` (line 326): `UPDATE app_users SET last_login_at = ? WHERE id = ?` (cột `last_login_at` không thuộc index nào). *(Lần đăng nhập tạo user mới hoàn toàn tốn ~`9`–`14` rows do insert `app_users` + `user_identities` + `class_memberships`, chỉ xảy ra 1 lần mỗi SV).* |
+| **2. Tải Dashboard & Danh mục (`GET /api/student/dashboard`, `/api/catalog`, `/api/topics/:id`)** | `0` | `0` | **`0`** | `worker/repositories/businessRepository.ts`: chỉ thực thi `SELECT`. |
+| **3. Bắt đầu lượt làm bài $Q$ câu (`POST /api/attempts/start`)** | `1 + Q` | `4 + 2Q` | **`5 + 3Q`**<br>(`Q=10`: **`35`**)<br>(`Q=20`: **`65`**) | `businessRepository.ts` (lines 5253–5298, **không ghi `audit_logs`**):<br>• `1` `INSERT attempts`: `1` base + `4` index (`PK`, `UQ_attempts_active_practice`, `IDX_attempts_user_started`, `IDX_attempts_finalization_lease`).<br>• $Q$ `INSERT attempt_items`: $Q \times$ (`1` base + `2` index: `PK(attempt_id, question_id)` autoindex + `IDX_attempt_items_order`).<br>*(Nếu resume lượt `in_progress` hiện có: `0` rows written).* |
+| **4a. Autosave câu trả lời lần đầu (`PUT /api/attempts/:id/responses`, $Q$ câu)** | `Q` | `Q` | **`2Q`**<br>(`Q=10`: **`20`**)<br>(`Q=20`: **`40`**) | `businessRepository.ts` (lines 5488–5515): `INSERT INTO attempt_responses` ghi `1` base + `1` `PK(attempt_id, question_id)` autoindex mỗi câu. |
+| **4b. Autosave khi đổi đáp án sau debounce `2000ms` (`ON CONFLICT DO UPDATE`)** | $R - Q$ | `0` | **`R - Q`**<br>(Bình thường `1,25×`: +`3`..`5`;<br>Đổi nhiều `2,0×`: +`10`..`20`) | `businessRepository.ts` (lines 5495–5505): `DO UPDATE SET selected_option_id, revision, saved_at` không sửa cột khóa chính `(attempt_id, question_id)` và không có index phụ trên `attempt_responses`. *(Flag câu hỏi `POST .../flag` ghi `1` base + `0` index = `1` row/lần).* |
+| **5. Nộp bài & Chấm điểm (`POST /api/attempts/:id/submit`)** | `3` | `6` | **`9`** | `businessRepository.ts` (lines 5830–6048, **không ghi `audit_logs`**):<br>• Claim lease `UPDATE attempts`: `1` base + `1` index (`IDX_attempts_finalization_lease`).<br>• Finalize `UPDATE attempts` (`status='submitted'`): `1` base + `2` index (xóa entry partial `UQ_attempts_active_practice` + cập nhật `IDX_attempts_finalization_lease`).<br>• `INSERT attempt_results`: `1` base + `3` index (`PK`, `IDX_attempt_results_user_submitted`, `IDX_attempt_results_user_topic`). |
+| **6. Xem kết quả & giải thích (`GET /api/attempts/:id/result`)** | `0` | `0` | **`0`** | `readStoredAttemptResultPayload`: 100% `SELECT`. |
+| **7. Import ngân hàng câu hỏi ($N$ câu `4` options, chunk $\le 40$, sub-batch $8$)** | `~5N + 7·⌈N/40⌉` | `~7N + 9·⌈N/40⌉` | **`~1.255`** (`100` câu)<br>**`~6.270`** (`500` câu) | `businessRepository.ts` (`commitQuestionsImport`): mỗi câu ghi `1` `questions` (+`3` index khi có `external_code`) + `4` `question_options` (+`4` PK autoindex) = `12` rows/câu; cộng `~21` rows/chunk cho `question_import_jobs`, `question_import_job_chunks` & `audit_logs`. |
+
+**Tổng hợp Chi phí cho 1 Lượt làm bài Hoàn chỉnh (chưa tính login `1` row/SV):**
+- **$Q = 10$ câu, đổi đáp án bình thường ($R = 13$, `1,25×`):** `35 + 23 + 9 = 67` rows written (`24` base + `43` index writes; `16` Worker requests).
+- **$Q = 20$ câu, đổi đáp án bình thường ($R = 25$, `1,25×`):** `65 + 45 + 9 = 119` rows written (`49` base + `70` index writes; `28` Worker requests).
+- **$Q = 20$ câu, đổi đáp án nhiều ($R = 40$, `2,0×`):** `65 + 60 + 9 = 134` rows written (`64` base + `70` index writes; `43` Worker requests).
+
+### 2.3. Ma trận Dự phóng Tải Hàng ngày (100 / 300 / 500 Sinh viên/ngày — Có Tính Index Writes)
+
+| Kịch bản Quy mô & Tần suất | Tổng Lượt / ngày | Worker API Requests / ngày (Trần Free: `100.000`) | D1 Rows Written / ngày (Trần Free: `100.000`) | % Trần D1 Writes | Đánh giá So với Gói Free (`CALCULATED ESTIMATE`) |
 |---|---|---|---|---|---|
-| **`100` sinh viên / ngày** (`2` bài/SV) | `200` bài | **~`6.600` req** (`6,6%`) | **~`94.800` rows** (`1,9%`) | **~`10.200` rows** (`10,2%`) | **An toàn rất cao** (dư `~89,8%` quota ghi). |
-| **`300` sinh viên / ngày — Mục tiêu MVP** (`2` bài/SV) | `600` bài | **~`19.800` req** (`19,8%`) | **~`284.400` rows** (`5,7%`) | **~`30.600` rows** (`30,6%`) | **An toàn trong chuẩn MVP** (dư `~69,4%` quota ghi; chịu được cả ngày thi cao điểm `3` bài/SV = `~45.900` rows written). |
-| **`500` sinh viên / ngày — Mở rộng** (`2` bài/SV) | `1.000` bài | **~`33.000` req** (`33,0%`) | **~`474.000` rows** (`9,5%`) | **~`51.000` rows** (`51,0%`) | **Khả thi ở mức `<= 2` bài/SV/ngày**; nếu thi đồng loạt `>= 3` bài/SV/ngày (`~76.500` rows written) sẽ chạm ngưỡng cảnh báo `70%` và cần nâng lên gói Workers Paid (`$5/tháng`). |
+| **`100` SV/ngày** · `2` lượt × `10` Qs (normal `1,25×`) | `200` | `~3.400` (`3,4%`) | **`~13.500`** | `13,5%` | **AN TOÀN CAO** |
+| **`100` SV/ngày** · `2` lượt × `20` Qs (normal `1,25×`) | `200` | `~5.800` (`5,8%`) | **`~23.900`** | `23,9%` | **AN TOÀN** |
+| **`100` SV/ngày** · `3` lượt × `20` Qs (high change `2,0×`) | `300` | `~13.100` (`13,1%`) | **`~40.300`** | `40,3%` | **AN TOÀN** (dưới ngưỡng 70%) |
+| **`300` SV/ngày (MVP)** · `2` lượt × `10` Qs (normal `1,25×`) | `600` | `~10.200` (`10,2%`) | **`~40.500`** | `40,5%` | **AN TOÀN** (dư `~59,5%` cho import câu hỏi) |
+| **`300` SV/ngày (MVP)** · `2` lượt × `20` Qs (normal `1,25×`) | `600` | `~17.400` (`17,4%`) | **`~71.700`** | **`71,7%`** | **CHẠM NGƯỠNG CẢNH BÁO 70%** (nếu thêm import `500` câu `+6.270` -> `~78%`) |
+| **`300` SV/ngày (MVP)** · `2` lượt × `20` Qs (high change `2,0×`) | `600` | `~26.400` (`26,4%`) | **`~80.700`** | **`80,7%`** | **BIÊN MỎNG** (tránh chạy import lớn trong ngày thi) |
+| **`300` SV/ngày (MVP)** · `3` lượt × `20` Qs (normal `1,25×`) | `900` | `~25.800` (`25,8%`) | **`~107.400`** | **`107,4%`** | **VƯỢT TRẦN D1 FREE** -> Bắt buộc giảm còn `10–15` câu/lượt hoặc nâng cấp **Workers Paid (`$5/tháng`)** |
+| **`500` SV/ngày** · `1` lượt × `20` Qs hoặc `2` lượt × `10` Qs | `500–1.000` | `~15.000–17.000` | **`~60.000–67.500`** | `60%–67,5%` | **KHẢ THI CẬN NGƯỠNG** (chỉ khi giữ `<= 20` câu làm bài/SV/ngày) |
+| **`500` SV/ngày** · `2` lượt × `20` Qs (normal `1,25×`) | `1.000` | `~29.000` (`29,0%`) | **`~119.500`** | **`119,5%`** | **KHÔNG ĐỦ TRÊN D1 FREE** -> **BẮT BUỘC NÂNG LÊN WORKERS PAID (`$5/tháng`)** |
 
-> **Lưu ý về Khuếch đại Ghi khi Nhập Ngân hàng Câu hỏi (`Question Import Write Amplification`):**
-> Mỗi câu hỏi SBA `4` phương án khi commit qua `POST /api/teacher/questions/import/commit` ghi `1` dòng `questions` + `4` dòng `question_options` = `5` rows, cộng thêm cập nhật ledger `question_import_job_chunks` theo từng sub-batch `8` câu, tổng hợp `question_import_jobs` và `audit_logs` (~`6` rows written/câu). Như vậy một đợt nhập **`500` câu hỏi** tiêu tốn chỉ khoảng **`~3.000` rows written** (`3%` hạn mức ngày), hoàn toàn an toàn ngay cả khi chạy cùng ngày với `300` sinh viên làm bài.
+> **Kết luận Vận hành Hạn mức Free Tier:**
+> - **Workers Free (`100.000` req/ngày)** không phải điểm nghẽn ở cả `100`–`500` SV/ngày (mức cao nhất chỉ ~`29%`).
+> - **D1 Free (`100.000` rows written/ngày)** đủ an toàn cho `100` SV/ngày mọi cấu hình và `300` SV/ngày với `10` câu/lượt (`40,5%`), nhưng chạm ngưỡng cảnh báo `71,7%` khi `300` SV làm `2` lượt × `20` câu/ngày và **vượt trần** ở `300` SV × `3` lượt × `20` câu (`107,4%`) hoặc `500` SV × `2` lượt × `20` câu (`119,5%`).
+> - Với các đợt **Import 100 (`~1.255` rows)** hoặc **500 câu (`~6.270` rows)**, giảng viên nên thực hiện **trước ngày thi chính thức** để không cộng dồn vào đỉnh ghi của sinh viên.
+
+### 2.4. Quy trình Đo Kiểm Định lượng Trên Staging (`Gate G-16`)
+Để thay thế nhãn `CALCULATED ESTIMATE` bằng số liệu đo thật từ Cloudflare D1 engine:
+1. Trước khi chạy `bun run load:test:staging` (mức `50`, `100`, `150` CCU), ghi nhận mốc **`Rows Written` hiện tại trong ngày** tại **Cloudflare Dashboard → Storage & Databases → D1 → `tdyquiz-staging` → Metrics**.
+2. Thực hiện lần lượt 3 lượt đo tách biệt (hoặc ghi nhận `wrangler d1 insights tdyquiz-staging` / D1 Analytics sau mỗi lần):
+   - Nhập `100` câu hỏi qua `/teacher/questions` và đo chênh lệch `rows_written` thực tế (`kỳ vọng ~1.255 ± 15%`).
+   - Chạy `LOAD_TEST_STUDENTS=50`, `100`, `150` với `bun run load:test:staging`, đo tổng `rows_written` phát sinh chia cho tổng số lượt làm bài hoàn tất.
+3. Đối chiếu `observed_rows_written_per_attempt` với dự phóng `67` (`Q=10`) / `119` (`Q=20`). Nếu chênh lệch `> +15%` do hành vi tối ưu B-tree nội bộ của D1 hoặc tỷ lệ retry/autosave, cập nhật lại ngưỡng cảnh báo `70%` và quyết định bật **Workers Paid (`$5/tháng`)** trước khi mở rộng lên `300–500` sinh viên/ngày.
 
 ---
 

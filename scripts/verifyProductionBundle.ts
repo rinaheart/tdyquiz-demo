@@ -50,6 +50,9 @@ const FORBIDDEN_SENTINELS: readonly string[] = [
   'firebase-adminsdk',
   '@grpc/grpc-js',
   'initializeFirestore',
+  '__TEST_AUTH_BYPASS__',
+  '__TDYQUIZ_E2E__',
+  'seedFirebaseAuthUserInBrowser',
 ];
 
 function collectFiles(dir: string): string[] {

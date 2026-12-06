@@ -86,8 +86,8 @@ jobs:
         run: bun run smoke:worker
 
   browser-e2e:
-    name: Browser E2E (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Browser E2E (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     needs: verify
 
     steps:
@@ -109,13 +109,20 @@ jobs:
 
       - name: Provision isolated Playwright Chromium runner
         run: |
+          rm -rf /tmp/tdyquiz-pw
           mkdir -p /tmp/tdyquiz-pw
           cd /tmp/tdyquiz-pw
-          npm init -y
-          npm install --no-save playwright-core@1.51.0
-          npx playwright-core install chromium --with-deps
+          npm init -y >/dev/null
+          npm install --no-save --no-package-lock playwright-core@1.51.0
+          ./node_modules/.bin/playwright-core install chromium --with-deps
+          NODE_PATH=/tmp/tdyquiz-pw/node_modules bun -e "const p=require.resolve('playwright-core'); const pkg=require('/tmp/tdyquiz-pw/node_modules/playwright-core/package.json'); const {chromium}=require('playwright-core'); const exe=chromium.executablePath(); if(!p.startsWith('/tmp/tdyquiz-pw/')) throw new Error('Unexpected bun playwright-core resolution: '+p); console.log('bun playwright-core:', p, 'version:', pkg.version, 'chromium:', exe);"
+          NODE_PATH=/tmp/tdyquiz-pw/node_modules bunx tsx -e "const p=require.resolve('playwright-core'); const pkg=require('/tmp/tdyquiz-pw/node_modules/playwright-core/package.json'); const {chromium}=require('playwright-core'); const exe=chromium.executablePath(); if(!p.startsWith('/tmp/tdyquiz-pw/')) throw new Error('Unexpected tsx playwright-core resolution: '+p); console.log('tsx playwright-core:', p, 'version:', pkg.version, 'chromium:', exe);"
+          CHROMIUM_BIN="$(NODE_PATH=/tmp/tdyquiz-pw/node_modules bun -e "console.log(require('playwright-core').chromium.executablePath())")"
+          test -x "$CHROMIUM_BIN"
+          "$CHROMIUM_BIN" --version
 
       - name: Run Browser E2E Suite (Demo Mode + Production Local Worker + Security Invariants + Autosave + Responsive)
         env:
           NODE_PATH: /tmp/tdyquiz-pw/node_modules
+          REQUIRE_ISOLATED_PLAYWRIGHT: "true"
         run: bun run test:e2e

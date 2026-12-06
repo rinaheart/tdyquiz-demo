@@ -7,14 +7,17 @@
 
 ## 1. Danh mục Kiểm tra Trước Phát hành (Pre-Release Gate)
 
-1. Toàn bộ CI trên `main` đạt **PASS** trên cả `ubuntu-latest` và `windows-latest`:
+1. Toàn bộ CI trên `main` đạt **PASS** trên `Verify (ubuntu-latest)`, `Verify (windows-latest)` và `Browser E2E (ubuntu-24.04)` (`Gate G-11` trong `docs/GO_LIVE_RELEASE_GATES.md`):
    - `bun run lint` (`0` lỗi TypeScript)
    - `bun run verify:config` & `bun run verify:staging:config`
-   - `bun run d1:migrate:local` & `bun run test` (`108/108` PASS)
+   - `bun run verify:audit` (fail-closed `bun audit --json` + quét Wrangler dry-run Worker bundle)
+   - `bun run d1:migrate:local` & `bun run test` (`121/121` PASS)
    - `LOAD_TEST_STUDENTS=15 bun run load:test:local`
    - `bun run restore:drill:local`
+   - `bun run build:staging && bun run verify:bundle:production`
    - `bun run build:production && bun run verify:bundle:production`
    - `bun run build:demo && bun run smoke:worker`
+   - `bun run test:e2e` (`Browser E2E (ubuntu-24.04)`)
 2. Môi trường **Staging** riêng biệt (`wrangler.staging.jsonc`) đã được triển khai, chạy `load:test:staging` ở mức tải mục tiêu (`50 / 100 / 150` CCU), và xác nhận không có lỗi `5xx`/D1 overload.
 3. Đã cấu hình đầy đủ Firebase Auth (**Google Sign-In**, Authorized Domain `quiz.tdy.io.vn`), D1 `tdyquiz-prod`, `wrangler.production.jsonc`, `.env.production-app.local`, và Worker secret `INITIAL_OWNER_EMAIL`.
 
