@@ -44,6 +44,9 @@ backups/*.sql
 .dev.vars
 .dev.vars.*
 .dev.vars.staging
+.staging-tokens*
+*.staging-tokens.json
+staging-tokens*.json
 !.dev.vars.example
 .firebase/
 *firebase-adminsdk*.json

@@ -7,18 +7,18 @@
 
 ## 1. Danh mục Kiểm tra Trước Phát hành (Pre-Release Gate)
 
-1. Toàn bộ CI trên `main` đạt **PASS** trên `Verify (ubuntu-latest)`, `Verify (windows-latest)` và `Browser E2E (ubuntu-24.04)` (`Gate G-11` trong `docs/GO_LIVE_RELEASE_GATES.md`):
+1. Toàn bộ CI trên `main` (**GitHub Actions Run `#23`**: `https://github.com/rinaheart/tdyquiz-demo/actions/runs/47617440623`, commit `dcf66bca98269a645af548aa5ea75cd4682add50`) đã đạt **PASS** trên cả `Verify (ubuntu-latest)`, `Verify (windows-latest)` và `Browser E2E (ubuntu-24.04)` (**`Gate G-11 = PASS`** trong `docs/GO_LIVE_RELEASE_GATES.md`):
    - `bun run lint` (`0` lỗi TypeScript)
    - `bun run verify:config` & `bun run verify:staging:config`
-   - `bun run verify:audit` (fail-closed `bun audit --json` + quét Wrangler dry-run Worker bundle)
-   - `bun run d1:migrate:local` & `bun run test` (`121/121` PASS)
+   - `bun run verify:audit` (fail-closed `bun audit --json` gắn đúng version `bun.lock` + quét Wrangler dry-run Worker bundle)
+   - `bun run d1:migrate:local` & `bun run test`
    - `LOAD_TEST_STUDENTS=15 bun run load:test:local`
    - `bun run restore:drill:local`
    - `bun run build:staging && bun run verify:bundle:production`
    - `bun run build:production && bun run verify:bundle:production`
    - `bun run build:demo && bun run smoke:worker`
    - `bun run test:e2e` (`Browser E2E (ubuntu-24.04)`)
-2. Môi trường **Staging** riêng biệt (`wrangler.staging.jsonc`) đã được triển khai, chạy `load:test:staging` ở mức tải mục tiêu (`50 / 100 / 150` CCU), và xác nhận không có lỗi `5xx`/D1 overload.
+2. Môi trường **Staging** riêng biệt (`wrangler.staging.jsonc`) đã được triển khai (`G-12`–`G-15`), chạy `load:test:staging` ở mức tải mục tiêu (`50 / 100 / 150` CCU) (`G-16`), và xác nhận không có lỗi `5xx`/D1 overload.
 3. Đã cấu hình đầy đủ Firebase Auth (**Google Sign-In**, Authorized Domain `quiz.tdy.io.vn`), D1 `tdyquiz-prod`, `wrangler.production.jsonc`, `.env.production-app.local`, và Worker secret `INITIAL_OWNER_EMAIL`.
 
 ---
@@ -89,3 +89,18 @@
 2. **Rollback Database (nếu sự cố có thay đổi dữ liệu hoặc schema):**
    - Thực hiện theo `docs/PRODUCTION_BACKUP_RESTORE_RUNBOOK.md` (Mục 3 — D1 Time Travel hoặc Mục 4 — Restore từ file `pre-release-*.sql`).
 3. Kiểm tra lại `/api/health`, `/api/ready` và nhật ký `wrangler tail`.
+
+---
+
+## 5. Khuyến nghị Quản trị Nhánh & Bảo vệ Phát hành (`GL45-06`)
+
+- **Hiện trạng xác minh trên GitHub:** Nhánh `main` hiện có trạng thái **`protected: false`** (không bắt buộc check trạng thái hoặc chặn force-push ở cấp GitHub Branch Protection). Quy trình làm việc hiện tại của nhóm vận hành là thao tác trực tiếp trên `main`.
+- **Khuyến nghị kiểm soát trước Production Go-Live *(không chặn việc triển khai Staging hiện tại)*:**
+  1. **Giữ nguyên mô hình làm việc trên `main`** nhưng bật GitHub Branch Protection tối thiểu cho `main`:
+     - Chặn force-push (`Allow force pushes: false`) và chặn xóa nhánh `main`.
+     - Khai báo **Required status checks** bắt buộc 3 job CI:
+       - `Verify (ubuntu-latest)`
+       - `Verify (windows-latest)`
+       - `Browser E2E (ubuntu-24.04)`
+  2. **Giữ cổng triển khai thủ công (Manual Operator Gates):** Tiếp tục yêu cầu người vận hành tự chạy tường minh `d1:migrate:staging`, `deploy:staging`, `d1:migrate:remote` và `wrangler deploy --config wrangler.production.jsonc` cùng kiểm chứng `G-11` → `G-20`. **Tuyệt đối không bật tự động deploy lên Production (`quiz.tdy.io.vn`) mỗi khi push vào `main`.**
+  3. **Bảo toàn bí mật ngoại biên:** Không lưu `wrangler.staging.jsonc`, `wrangler.production.jsonc`, `.env.production-app.local`, hay `.dev.vars.staging.tokens.json` vào Git hoặc GitHub Actions Secrets nếu chưa có chính sách Environment Approval riêng biệt.

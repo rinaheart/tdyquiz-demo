@@ -2,9 +2,10 @@
 
 > **Phạm vi:** Repository `https://github.com/rinaheart/tdyquiz-demo` (branch `main`, baseline đã push trên GitHub trước GL-44: `ec8c0c019e15eb94dd0a8f57c52d68f26a954604`, GitHub Actions Run `#21`: `https://github.com/rinaheart/tdyquiz-demo/actions/runs/47606553206`).
 > **Mục tiêu đích:** `TdyQuiz` — `https://quiz.tdy.io.vn`
-> **Trạng thái kết luận:**
-> - **Staging:** **`CONDITIONAL GO FOR STAGING PREPARATION`** *(chờ push commit GL-44 lên `main` và xác nhận GitHub Actions `Verify ubuntu-latest`, `Verify windows-latest`, `Browser E2E (ubuntu-24.04)` đều PASS tại Gate `G-11`)*
-> - **Public Production:** **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`** *(bắt buộc hoàn tất `G-11` trên CI và `G-12..G-16` trên Staging Cloudflare + Firebase thật)*
+> **Lưu ý đồng bộ sau GL-44 (`Run #23` & Phase `GL-45`):** Báo cáo này là bản ghi triển khai tại thời điểm hoàn thiện GL-44 trên local trước khi push. Sau khi push lên `main` (`dcf66bca98269a645af548aa5ea75cd4682add50`), **GitHub Actions Run `#23`** (`47617440623`) đã **PASS toàn phần** cả 3 job (`Verify ubuntu-latest`, `Verify windows-latest`, `Browser E2E ubuntu-24.04`), đưa cổng **`G-11` = PASS** và chuyển trạng thái `main` sang **`READY FOR STAGING (CI GREEN ON MAIN)`**. Các điều chỉnh tiếp theo xem tại **`docs/GL45_IMPLEMENTATION_REPORT.md`** và **`docs/GO_LIVE_RELEASE_GATES.md`**.
+> **Trạng thái hiện hành (Phase GL-45 / Run `#23`):**
+> - **Repository / Main Branch:** **`READY FOR STAGING (CI GREEN ON MAIN)`**
+> - **Public Production:** **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES G-12..G-16 PASS`**
 
 ---
 
@@ -85,7 +86,7 @@ Các con số sau gắn nhãn **`CALCULATED ESTIMATE — PENDING STAGING MEASURE
 | **Tổng 1 lượt bài `10` câu (normal `1.25×`)** | — | — | **`~67` rows** |
 | **Tổng 1 lượt bài `20` câu (normal `1.25×`)** | — | — | **`~119` rows** |
 | **Tổng 1 lượt bài `20` câu (đổi đáp án `2.0×`)** | — | — | **`~134` rows** |
-| **Import 100 câu (3 chunks, chunk 40)** | — | — | **`~1.255` rows** |
+| **Import 100 câu (3 chunks, chunk 40)** | `526` | `727` | **`1.253` rows** *(đã đối soát SQL thật trong `GL45-04`; xem `scripts/d1CapacityModel.ts`)* |
 
 **Ngưỡng vận hành Free Tier (`100.000` rows written/ngày):**
 - **`100` SV/ngày (`1–3` lượt, `10`–`20` câu):** `13,5% – 40,3%` hạn mức → **An toàn trên D1 Free**.
@@ -126,11 +127,11 @@ Thứ tự thực thi mới trong `worker/auth/ownerBootstrap.ts`:
 
 ## 6. Trạng thái 20 Release Gates & Kết luận cuối cùng
 
-- **Gates `G-01` → `G-10`:** **PASS (Verified Locally)** — toàn bộ code, bảo mật tầng Worker/D1, E2E cục bộ, fail-closed audit và cấu hình đã đạt chuẩn trên máy cục bộ.
-- **Gate `G-11` (`Multi-OS CI + Browser E2E`):** **`FAIL / BLOCKED AT RUN #21 -> GL-44 FIX READY FOR PUSH`** — bản vá trong `.github/workflows/ci.yml` và `tests/e2e/browserE2e.ts` đã được chuẩn bị và kiểm chứng trên local; người vận hành cần commit/push lên `main` để xác nhận CI xanh trên GitHub Actions.
+- **Gates `G-01` → `G-10`:** **PASS (Verified Locally + Run `#23`)**.
+- **Gate `G-11` (`Multi-OS CI + Browser E2E`):** **PASS** — đã được xác minh trên GitHub Actions Run `#23` (`47617440623`, commit `dcf66bca98269a645af548aa5ea75cd4682add50`). *(Trạng thái tại thời điểm viết GL-44 trước push từng là `FAIL AT RUN #21 -> READY FOR PUSH`).*
 - **Gates `G-12` → `G-16` (Staging Remote):** **`PENDING OPERATOR`** — cấp phát Firebase/Cloudflare Staging, deploy Staging, kiểm tra live runtime, test Google Sign-In Popup thật, chạy quy trình `docs/QUESTION_BANK_100_STAGING_ACCEPTANCE.md` với 100 câu hỏi, chạy `bun run load:test:staging` (`50/100/150` CCU) và đo `rows_written` thực tế trên D1 Analytics.
-- **Gates `G-17` → `G-20` (Production Remote):** **`PENDING OPERATOR / LOCKED`** — chỉ được mở sau khi `G-11..G-16` PASS toàn bộ.
+- **Gates `G-17` → `G-20` (Production Remote):** **`PENDING OPERATOR / LOCKED`** — chỉ được mở sau khi `G-12..G-16` PASS toàn bộ.
 
-### Kết luận chính thức
-- **Staging:** **`CONDITIONAL GO FOR STAGING PREPARATION`**
-- **Public Production:** **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**
+### Kết luận chính thức (đã đồng bộ sang Run `#23` / GL-45)
+- **Repository / Main Branch:** **`READY FOR STAGING (CI GREEN ON MAIN)`**
+- **Public Production:** **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES G-12..G-16 PASS`**

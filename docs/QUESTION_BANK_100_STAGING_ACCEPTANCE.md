@@ -36,22 +36,41 @@
 
 ---
 
+## Luồng Thực thi Song song & Phụ thuộc Bộ 100 Câu hỏi (`GL45-05`)
+
+Người vận hành có thể cấp phát và kiểm thử hạ tầng Staging **ngay lập tức** (`G-11` đã **PASS** tại Run `#23`) mà không phải chờ hoàn thiện xong toàn bộ 100 câu hỏi, theo bảng phụ thuộc sau:
+
+| Hoạt động Staging | Cần sẵn bộ `100` câu hỏi? | Ghi chú Vận hành |
+|---|---|---|
+| **1. Tạo Firebase Project Staging (`G-12`)** | **Không** | Thực hiện độc lập ngay trên Firebase Console (thêm exact `<worker>.<sub >.workers.dev`, không dùng `*.workers.dev`). |
+| **2. Tạo Cloudflare D1 Staging & chạy migration `0001..0004` (`G-13`)** | **Không** | Chạy `wrangler d1 create` và `bun run d1:migrate:staging`. |
+| **3. Đặt `INITIAL_OWNER_EMAIL` & deploy Worker Staging (`G-14`)** | **Không** | Chạy `bun run verify:staging:config`, `build:staging`, `deploy:staging` và kiểm tra `/api/health`, `/api/ready`. |
+| **4. One-Time Owner Bootstrap (`/login`)** | **Không** | Đăng nhập Google thật bằng `INITIAL_OWNER_EMAIL` với `{ "confirmBootstrap": true }`. |
+| **5. Khởi tạo cấu trúc Khóa, Lớp học & phân quyền Giảng viên** | **Không** | Tạo lớp `STG-CLS-01`, khóa học, chương, bài học và gán giảng viên qua `/teacher/setup`. |
+| **6. Kiểm thử Accept List & duyệt yêu cầu truy cập** | **Không** | Nạp danh sách email sinh viên thử nghiệm (bao gồm chuẩn bị `50/100/150` tài khoản test). |
+| **7. Smoke kiểm thử luồng thi thử quy mô nhỏ / Pilot** | **Không** | Có thể thử trước luồng làm bài, autosave `2000ms` & chống lộ đáp án với tập câu hỏi mẫu nhỏ trên Staging (nếu chỉ thử smoke hạ tầng). |
+| **8. Nghiệm thu chính thức 20 bước Ngân hàng câu hỏi (`Gate G-15`)** | **CÓ (BẮT BUỘC)** | Bắt buộc nạp đủ `100` câu thật qua 3 chunks (`40 + 40 + 20`), kiểm tra UTF-8, bảng GFM, idempotency và đo `rows_written` D1 (`dự kiến 1.253 rows`). |
+| **9. Chạy Remote Staging Load Test `50 / 100 / 150 CCU` (`Gate G-16`)** | **CÓ (BẮT BUỘC)** | Bắt buộc chạy trên topic đã xuất bản đủ `100` câu hỏi để kiểm tra trộn đề, snapshot và đo `rows_written` thực tế. |
+| **10. Mở khóa chuyển sang Production (`Gates G-17`..`G-20`)** | **CÓ (BẮT BUỘC)** | Bị chặn hoàn toàn (`NO-GO`) cho tới khi cả `G-15` và `G-16` đạt PASS. |
+
+---
+
 ## Phần B — Quy trình 20 Bước Chuẩn bị, Nạp & Nghiệm thu trên Staging (`Gate G-15`)
 
 | # | Hạng mục Kiểm tra / Thao tác | Tiêu chí Đạt (Acceptance Criteria) | Trạng thái |
 |---|---|---|---|
-| **1** | **Xác nhận `G-11`..`G-14` đã đạt** | CI mới nhất sau `GL-44` PASS; Firebase Staging có đúng `<worker-name>.<account-subdomain>.workers.dev` (không dùng `*.workers.dev`); `/api/ready` trả `200` (`22` bảng, `7` triggers). | [ ] Chờ Staging |
+| **1** | **Xác nhận `G-11`..`G-14` đã đạt** | CI mới nhất trên `main` (`Run #23`, `dcf66bc`) PASS (`G-11` **PASS**); Firebase Staging có đúng `<worker-name>.<account-subdomain>.workers.dev` (không dùng `*.workers.dev`); `/api/ready` trả `200` (`22` bảng, `7` triggers). | **G-11 PASS / G-12..14 Chờ Operator** |
 | **2** | **Hoàn tất One-Time Owner Bootstrap** | Đăng nhập Google thật bằng `INITIAL_OWNER_EMAIL` trên URL Staging, xác nhận màn hình bootstrap gửi `{ "confirmBootstrap": true }` và vào được `/teacher`. | [ ] Chờ Staging |
 | **3** | **Khởi tạo Cấu trúc Lớp & Khóa học Thử nghiệm** | Tạo tối thiểu `1` lớp thử nghiệm (ví dụ `STG-CLS-01`), `1` khóa học gắn lớp đó, `1` chương, `1` bài học và các `topics` đích (đặt rõ `default_question_count` & `default_pass_threshold_percent`). | [ ] Chờ Staging |
 | **4** | **Phân quyền Giảng viên Theo Lớp (Option B)** | Gán `1` tài khoản Google giảng viên phụ trách đúng lớp `STG-CLS-01` qua `/teacher/setup`; xác nhận giảng viên thấy đúng topic thuộc lớp mình. | [ ] Chờ Staging |
 | **5** | **Kiểm tra Tệp 100 Câu hỏi Cục bộ Trước Khi Upload** | Rà soát tệp CSV/JSON có đủ `100` dòng hợp lệ, UTF-8 sạch (không lỗi font tiếng Việt), không trùng `external_code`, đủ 4 phương án A/B/C/D và `explanation` không rỗng. | [ ] Chờ Staging |
-| **6** | **Kiểm tra Chỉ số D1 Baseline Trước Đợt Import** | Ghi nhận tổng `Rows Written` hiện tại của `tdyquiz-staging` trên Cloudflare Dashboard → D1 Metrics để đối chiếu chi phí import 100 câu (`dự kiến ~1.255 rows`). | [ ] Chờ Staging |
+| **6** | **Kiểm tra Chỉ số D1 Baseline Trước Đợt Import** | Ghi nhận tổng `Rows Written` hiện tại của `tdyquiz-staging` trên Cloudflare Dashboard → D1 Metrics để đối chiếu chi phí import 100 câu (**`1.253` rows** = `526` base + `727` index, `CALCULATED ESTIMATE — PENDING STAGING MEASUREMENT`). | [ ] Chờ Staging |
 | **7** | **Chạy Dry-Run Preview (`/teacher/questions`)** | Tải tệp 100 câu vào chức năng Import -> Preview; xác nhận hiển thị đúng tổng `100` câu hợp lệ, `0` lỗi parse, và xem trước bảng GFM (nếu có câu chứa bảng). | [ ] Chờ Staging |
 | **8** | **Xác nhận Chia Chunk `40 + 40 + 20` & Trạng thái Xuất bản** | Chọn chủ đề đích thuộc phạm vi lớp `STG-CLS-01`, chọn trạng thái mục tiêu (`published` hoặc `draft` rồi publish), bắt đầu Commit Import. | [ ] Chờ Staging |
 | **9** | **Kiểm chứng Tiến trình Commit 3 Chunks & `question_import_jobs`** | Cả 3 chunks hoàn tất trả `200`, job chuyển trạng thái `completed`, `importedCount === 100`, `skippedInvalidCount === 0`, `chunksCommitted === 3`. | [ ] Chờ Staging |
 | **10** | **Kiểm chứng Idempotency & Chống Trùng Lặp Dữ Liệu** | Nếu thử retry lại đúng cùng `idempotencyKey` + payload (hoặc kiểm tra DB sau import): tổng số câu thuộc topic đích vẫn đúng **`100`**, không thành `200`, `0` lỗi trùng `external_code`. | [ ] Chờ Staging |
 | **11** | **Kiểm tra Hiển thị Bảng Số liệu GFM & Tiếng Việt Trên UI** | Mở danh sách câu hỏi tại `/teacher/questions` trên Desktop (`1440px`) và Mobile (`390px`), kiểm tra câu hỏi dài và câu có bảng Markdown render đúng `<table>`, có thanh cuộn ngang nội bộ trên mobile, `0px` tràn trang. | [ ] Chờ Staging |
-| **12** | **Đo Chi phí D1 `rows_written` Thực tế Sau Import** | Đối chiếu số `Rows Written` tăng thêm trên Cloudflare D1 Metrics của `tdyquiz-staging` cho 100 câu so với ước tính tĩnh **`~1.255` rows** (`sai số chấp nhận ±15%`). | [ ] Chờ Staging |
+| **12** | **Đo Chi phí D1 `rows_written` Thực tế Sau Import** | Đối chiếu số `Rows Written` tăng thêm trên Cloudflare D1 Metrics của `tdyquiz-staging` cho 100 câu so với ước tính tĩnh **`1.253` rows** (`526` base + `727` index, `CALCULATED ESTIMATE`, sai số chấp nhận `±15%`). | [ ] Chờ Staging |
 | **13** | **Cấp quyền Sinh viên Test qua Accept List** | Thêm tài khoản Google sinh viên test (và danh sách `50/100/150` token chuẩn bị cho `G-16`) vào lớp `STG-CLS-01` ở trạng thái `active`. | [ ] Chờ Staging |
 | **14** | **Kiểm thử Luồng Sinh viên Làm Bài Thật (`Google Sign-In Popup`)** | Sinh viên đăng nhập Google thật trên Staging -> vào `/topic/:id` -> bấm **Bắt đầu làm bài** -> kiểm tra sinh đề đủ tỷ lệ độ khó và tổng câu hỏi. | [ ] Chờ Staging |
 | **15** | **Xác minh Không Lộ Đáp án Khi Đang Làm Bài (`Network Tab`)** | Mở DevTools → Network trên `POST /api/attempts/start` & `GET /api/attempts/:id`: payload JSON tuyệt đối không chứa `correctOptionId` hoặc `explanation`. | [ ] Chờ Staging |

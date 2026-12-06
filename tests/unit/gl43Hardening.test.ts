@@ -7,6 +7,8 @@ import { unstable_splitSqlQuery } from 'wrangler';
 import {
   evaluateAuditOutput,
   evaluateStructuredAuditResult,
+  parseBunLockInventory,
+  readBunLockInventory,
   verifyGeneratedWorkerBundle,
   verifyZeroFirestoreOrGrpcImports,
 } from '../../scripts/verifyDependencyAudit';
@@ -989,4 +991,151 @@ test('GL44-06: POST /api/auth/bootstrap-owner authenticates and rate-limits BEFO
     await h.dispose();
   }
 });
+
+test('GL45-03: Dependency audit tightly binds accepted @grpc/grpc-js exceptions to exact bun.lock version 1.9.16 and transitive chain firebase@13.4.0 > @firebase/firestore-compat@0.4.18 > @firebase/firestore@4.20.0 > @grpc/grpc-js@1.9.16', () => {
+  // 1. Parse real bun.lock and confirm resolved @grpc/grpc-js === 1.9.16 + transitive chain
+  const realLock = readBunLockInventory(process.cwd());
+  assert.deepEqual(realLock.versionsByPackage['@grpc/grpc-js'], ['1.9.16']);
+  assert.deepEqual(realLock.versionsByPackage['firebase'], ['13.4.0']);
+
+  const acceptedAuditJson = JSON.stringify({
+    '@grpc/grpc-js': [
+      {
+        id: 1240623,
+        url: 'https://github.com/advisories/GHSA-m9gg-hp2v-232j',
+        severity: 'high',
+      },
+      {
+        id: 1240625,
+        url: 'https://github.com/advisories/GHSA-f596-whhp-79r4',
+        severity: 'low',
+      },
+    ],
+  });
+
+  // 2. Exact match on real bun.lock within window -> PASS with lockfileVersion & chain verified
+  const passEval = evaluateStructuredAuditResult(
+    { exitCode: 1, stdout: acceptedAuditJson },
+    new Date('2026-12-06T00:00:00Z'),
+    { lockInventory: realLock },
+  );
+  assert.equal(passEval.passed, true);
+  assert.equal(passEval.matchedPackages.length, 2);
+  assert.equal(passEval.matchedPackages[0].lockfileVersion, '1.9.16');
+  assert.equal(passEval.matchedPackages[0].transitiveChainVerified, true);
+
+  // 3. Version drift in bun.lock (@grpc/grpc-js@1.9.17 or 1.10.0 or dual resolution) -> FAIL CLOSED
+  const driftedLock = parseBunLockInventory(
+    JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '@grpc/grpc-js': ['@grpc/grpc-js@1.9.17', '', {}, 'sha512-x'],
+        '@firebase/firestore': [
+          '@firebase/firestore@4.20.0',
+          '',
+          { dependencies: { '@grpc/grpc-js': '~1.9.0' } },
+          'sha512-x',
+        ],
+        '@firebase/firestore-compat': [
+          '@firebase/firestore-compat@0.4.18',
+          '',
+          { dependencies: { '@firebase/firestore': '4.20.0' } },
+          'sha512-x',
+        ],
+        firebase: [
+          'firebase@13.4.0',
+          '',
+          {
+            dependencies: {
+              '@firebase/firestore': '4.20.0',
+              '@firebase/firestore-compat': '0.4.18',
+            },
+          },
+          'sha512-x',
+        ],
+      },
+    }),
+  );
+  const driftEval = evaluateStructuredAuditResult(
+    { exitCode: 1, stdout: acceptedAuditJson },
+    new Date('2026-12-06T00:00:00Z'),
+    { lockInventory: driftedLock },
+  );
+  assert.equal(driftEval.passed, false);
+  assert.equal(
+    driftEval.failureReasons.some((r) => r.includes('Version drift') && r.includes('1.9.17')),
+    true,
+  );
+
+  // 4. Missing @grpc/grpc-js entry in bun.lock -> FAIL CLOSED
+  const missingPkgLock = parseBunLockInventory(
+    JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        firebase: ['firebase@13.4.0', '', { dependencies: {} }, 'sha512-x'],
+      },
+    }),
+  );
+  const missingPkgEval = evaluateStructuredAuditResult(
+    { exitCode: 1, stdout: acceptedAuditJson },
+    new Date('2026-12-06T00:00:00Z'),
+    { lockInventory: missingPkgLock },
+  );
+  assert.equal(missingPkgEval.passed, false);
+  assert.equal(
+    missingPkgEval.failureReasons.some((r) => r.includes('does not contain package')),
+    true,
+  );
+
+  // 5. Broken transitive chain in bun.lock (e.g., firebase stops depending on @firebase/firestore-compat or version drifted) -> FAIL CLOSED
+  const brokenChainLock = parseBunLockInventory(
+    JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '@grpc/grpc-js': ['@grpc/grpc-js@1.9.16', '', {}, 'sha512-x'],
+        '@firebase/firestore': [
+          '@firebase/firestore@4.20.0',
+          '',
+          { dependencies: { '@grpc/grpc-js': '~1.9.0' } },
+          'sha512-x',
+        ],
+        '@firebase/firestore-compat': [
+          '@firebase/firestore-compat@0.4.18',
+          '',
+          { dependencies: { '@firebase/firestore': '4.20.0' } },
+          'sha512-x',
+        ],
+        firebase: [
+          'firebase@13.5.0',
+          '',
+          { dependencies: { '@firebase/firestore-compat': '0.4.18' } },
+          'sha512-x',
+        ],
+      },
+    }),
+  );
+  const brokenChainEval = evaluateStructuredAuditResult(
+    { exitCode: 1, stdout: acceptedAuditJson },
+    new Date('2026-12-06T00:00:00Z'),
+    { lockInventory: brokenChainLock },
+  );
+  assert.equal(brokenChainEval.passed, false);
+  assert.equal(
+    brokenChainEval.failureReasons.some((r) => r.includes('transitive lockfile node')),
+    true,
+  );
+
+  // 6. Missing bun.lock directory -> FAIL CLOSED
+  const missingLockEval = evaluateStructuredAuditResult(
+    { exitCode: 1, stdout: acceptedAuditJson },
+    new Date('2026-12-06T00:00:00Z'),
+    { rootDir: path.join(process.cwd(), '__nonexistent_lock_dir__') },
+  );
+  assert.equal(missingLockEval.passed, false);
+  assert.equal(
+    missingLockEval.failureReasons.some((r) => r.includes('bun.lock')),
+    true,
+  );
+});
+
 

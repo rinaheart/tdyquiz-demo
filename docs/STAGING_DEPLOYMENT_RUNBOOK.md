@@ -1,6 +1,9 @@
 # HƯỚNG DẪN TRIỂN KHAI STAGING (STAGING DEPLOYMENT RUNBOOK)
 
-Tài liệu này hướng dẫn người vận hành tự cấp phát và kiểm thử môi trường **Staging** hoàn toàn tách biệt với Production (`quiz.tdy.io.vn`), sử dụng tên miền tạm Cloudflare Workers (`https://<worker>.workers.dev`).
+Tài liệu này hướng dẫn người vận hành tự cấp phát và kiểm thử môi trường **Staging** hoàn toàn tách biệt với Production (`quiz.tdy.io.vn`), sử dụng tên miền tạm Cloudflare Workers (`https://<worker>.<account-subdomain>.workers.dev`).
+
+- **Điều kiện tiên quyết (`Gate G-11`):** **PASS** trên GitHub Actions Run `#23` (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47617440623`, commit `dcf66bca98269a645af548aa5ea75cd4682add50`). Repository ở trạng thái **`READY FOR STAGING`**.
+- **Quy trình nghiệm thu ngân hàng câu hỏi (`Gate G-15`):** Thực hiện song song hoặc tiếp nối theo [`docs/QUESTION_BANK_100_STAGING_ACCEPTANCE.md`](QUESTION_BANK_100_STAGING_ACCEPTANCE.md) trước khi khóa tải 100 câu trên `G-16`.
 
 ---
 
@@ -77,25 +80,91 @@ VITE_FIREBASE_APP_ID=<STAGING_APP_ID>
 
 ## 5. Smoke Test & Load Test trên Staging (`50 / 100 / 150 CCU`)
 
-1. Kiểm tra health & readiness trên URL Staging (`https://tdyquiz-staging.<account-subdomain>.workers.dev`):
+### 5.1. Smoke Test Hạ tầng & Thiết lập Dữ liệu Ban đầu
+1. Kiểm tra health & readiness trên URL Staging (`https://<worker-name>.<account-subdomain>.workers.dev`):
    ```bash
-   curl -i https://tdyquiz-staging.<account-subdomain>.workers.dev/api/health
-   curl -i https://tdyquiz-staging.<account-subdomain>.workers.dev/api/ready
+   curl -i https://<worker-name>.<account-subdomain>.workers.dev/api/health
+   curl -i https://<worker-name>.<account-subdomain>.workers.dev/api/ready
    ```
    Kỳ vọng `/api/ready` trả `HTTP/2 200` với `"infrastructureReady": true`, `"presentTablesCount": 22`, `"presentTriggersCount": 7`.
-2. Truy cập `/login` trên Staging, đăng nhập Google bằng `INITIAL_OWNER_EMAIL` để xác nhận **Owner Bootstrap** (`confirmBootstrap: true`), tạo khóa học/lớp học mẫu và nhập câu hỏi từ `/teacher/questions`.
-3. Chuẩn bị file danh sách sinh viên test Staging (`LOAD_TEST_STAGING_TOKENS_FILE` với tối thiểu `50` / `100` / `150` tài khoản độc lập về `user.id`, trạng thái `active`, đã có quyền vào chủ đề mục tiêu), khai báo `LOAD_TEST_STAGING_ALLOWLIST` chỉ chứa hostname Staging, rồi chạy:
-   ```bash
-   LOAD_TEST_STAGING_URL=https://tdyquiz-staging.<account-subdomain>.workers.dev \
-   LOAD_TEST_STAGING_ALLOWLIST=tdyquiz-staging.<account-subdomain>.workers.dev \
-   LOAD_TEST_STAGING_TOPIC_ID=<TOPIC_ID> \
-   LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging \
-   LOAD_TEST_STAGING_CONFIRM=STAGING_ONLY \
-   LOAD_TEST_STAGING_CCU=50 \
-   bun run load:test:staging
+2. Truy cập `/login` trên Staging, đăng nhập Google thật bằng `INITIAL_OWNER_EMAIL` để xác nhận **Owner Bootstrap** (`confirmBootstrap: true`), tạo khóa học/lớp học mẫu và nghiệm thu bộ 100 câu hỏi theo [`docs/QUESTION_BANK_100_STAGING_ACCEPTANCE.md`](QUESTION_BANK_100_STAGING_ACCEPTANCE.md) (`Gate G-15`).
+
+### 5.2. Chuẩn bị Tệp Token Cục bộ & Hợp đồng Biến Môi trường (`scripts/loadTestStaging.ts`)
+1. Tạo tối thiểu `50` / `100` / `150` tài khoản sinh viên Staging **độc lập về `user.id`**, ở trạng thái `active`, đã thuộc lớp học gắn với `LOAD_TEST_TOPIC_ID`.
+2. Lưu danh sách Firebase Staging ID tokens vào tệp JSON cục bộ **được `.gitignore` bảo vệ** tại `.dev.vars.staging.tokens.json` (hoặc `.staging-tokens.json`; tuyệt đối **không** commit lên Git và **không** truyền danh sách token thô qua lịch sử shell):
+   ```json
+   [
+     "<STAGING_STUDENT_1_ID_TOKEN>",
+     "<STAGING_STUDENT_2_ID_TOKEN>"
+   ]
    ```
-4. **Ngưỡng Nghiệm thu Định lượng Bắt buộc (`Gate G-16` trong `docs/GO_LIVE_RELEASE_GATES.md`):**
-   Lặp lại với `LOAD_TEST_STAGING_CCU=100` và `150`. Chỉ chuyển sang triển khai Production khi cả 3 mức đều đạt:
-   - `0` lỗi `5xx`, `0` lỗi `429` sai khi nhiều sinh viên cùng IP NAT truy cập `/api/auth/session`.
-   - Đúng `1` dòng `attempt_results` cho mỗi lượt nộp bài (`0` bản ghi trùng).
-   - Độ trễ `p95`: `GET /api/auth/session <= 400 ms`, `POST /api/attempts/start <= 800 ms`, `PUT /api/attempts/:id/responses <= 450 ms`, `POST /api/attempts/:id/submit <= 900 ms`, `GET /api/attempts/:id/result <= 450 ms`.
+   *(Cảnh báo bảo mật: xóa `.dev.vars.staging.tokens.json` ngay sau khi hoàn tất phiên kiểm thử tải `G-16`).*
+3. Bộ biến môi trường chuẩn duy nhất của `scripts/loadTestStaging.ts`:
+   - `LOAD_TEST_TARGET=staging` *(bắt buộc đúng giá trị `staging`)*
+   - `LOAD_TEST_CONFIRM=STAGING_ONLY` *(bắt buộc xác nhận tường minh; script từ chối nếu thiếu hoặc khác `STAGING_ONLY`)*
+   - `LOAD_TEST_BASE_URL=https://<worker-name>.<account-subdomain>.workers.dev` *(bắt buộc HTTPS, cấm tuyệt đối `quiz.tdy.io.vn`, `tdy.io.vn` và mọi `*.tdy.io.vn`)*
+   - `LOAD_TEST_STAGING_ALLOWLIST=<worker-name>.<account-subdomain>.workers.dev` *(bắt buộc khớp hostname đích)*
+   - `LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging.tokens.json` *(đường dẫn tệp JSON chứa `>= LOAD_TEST_CCU` token độc lập)*
+   - `LOAD_TEST_CCU=50` *(chỉ nhận `50`, `100`, hoặc `150`)*
+   - `LOAD_TEST_TOPIC_ID=<STAGING_TOPIC_ID>` *(ID chủ đề đã xuất bản bộ câu hỏi nghiệm thu)*
+   - `LOAD_TEST_TIMEOUT_MS=10000` *(mặc định `10000` ms)*
+   - `LOAD_TEST_MAX_AUTOSAVES=5` *(số lượt autosave mỗi bài thử: `1..10`, mặc định `5`)*
+
+### 5.3. Lệnh Chạy Lần lượt `50 / 100 / 150 CCU` & Lưu Báo cáo Kết quả
+*(Lưu thư mục báo cáo đầu ra vào `./backups/` — đã nằm trong `.gitignore` — trước khi ghi nhận D1 `Rows Written` thực tế theo Mục 2.4 của [`docs/PRODUCTION_MONITORING_RUNBOOK.md`](PRODUCTION_MONITORING_RUNBOOK.md)).*
+
+**Mức 1 — `50 CCU`:**
+```bash
+mkdir -p backups
+LOAD_TEST_TARGET=staging \
+LOAD_TEST_CONFIRM=STAGING_ONLY \
+LOAD_TEST_BASE_URL=https://<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_ALLOWLIST=<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging.tokens.json \
+LOAD_TEST_TOPIC_ID=<STAGING_TOPIC_ID> \
+LOAD_TEST_TIMEOUT_MS=10000 \
+LOAD_TEST_MAX_AUTOSAVES=5 \
+LOAD_TEST_CCU=50 \
+bun run load:test:staging | tee backups/staging-load-50ccu.json
+```
+
+**Mức 2 — `100 CCU`:**
+```bash
+LOAD_TEST_TARGET=staging \
+LOAD_TEST_CONFIRM=STAGING_ONLY \
+LOAD_TEST_BASE_URL=https://<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_ALLOWLIST=<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging.tokens.json \
+LOAD_TEST_TOPIC_ID=<STAGING_TOPIC_ID> \
+LOAD_TEST_TIMEOUT_MS=10000 \
+LOAD_TEST_MAX_AUTOSAVES=5 \
+LOAD_TEST_CCU=100 \
+bun run load:test:staging | tee backups/staging-load-100ccu.json
+```
+
+**Mức 3 — `150 CCU`:**
+```bash
+LOAD_TEST_TARGET=staging \
+LOAD_TEST_CONFIRM=STAGING_ONLY \
+LOAD_TEST_BASE_URL=https://<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_ALLOWLIST=<worker-name>.<account-subdomain>.workers.dev \
+LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging.tokens.json \
+LOAD_TEST_TOPIC_ID=<STAGING_TOPIC_ID> \
+LOAD_TEST_TIMEOUT_MS=10000 \
+LOAD_TEST_MAX_AUTOSAVES=5 \
+LOAD_TEST_CCU=150 \
+bun run load:test:staging | tee backups/staging-load-150ccu.json
+```
+
+### 5.4. So sánh Ngưỡng Nghiệm thu Định lượng Bắt buộc (`Gate G-16`)
+Đối chiếu trực tiếp JSON trong `backups/staging-load-{50,100,150}ccu.json` với `docs/GO_LIVE_RELEASE_GATES.md` (Mục 3). Chỉ đánh dấu `G-16 PASS` khi **cả 3 mức** đạt đồng thời:
+- `status === "PASS"`, `failureCount === 0`, `timeoutErrors === 0`, `networkErrors === 0`, `dataIntegrityErrors === 0`, `foreignKeyErrorCount === 0`.
+- `distinctUserIdsVerified === ccu`, `attemptsCreated === ccu`, `attemptsSubmitted === ccu`, `validResultsCount === ccu`.
+- `0` lỗi `5xx`, `0` lỗi `429` giả trên `/api/auth/initialize` hoặc `/api/auth/session` khi chạy đồng thời từ cùng IP.
+- So sánh độ trễ `p95` thực đo trong `stepLatencyMs` với ngưỡng trần:
+  - `GET /api/auth/session`: `p95 <= 400 ms` *(kiểm tra đồng thời trong smoke/browser hoặc burst test cùng NAT IP)*
+  - `stepLatencyMs.start.p95Ms`: `<= 800 ms` (`POST /api/attempts/start`)
+  - `stepLatencyMs.autosave.p95Ms`: `<= 450 ms` (`PUT /api/attempts/:id/responses`)
+  - `stepLatencyMs.submit.p95Ms`: `<= 900 ms` (`POST /api/attempts/:id/submit`)
+  - `stepLatencyMs.result.p95Ms`: `<= 450 ms` (`GET /api/results/:attemptId` / `GET /api/attempts/:id/result`)
+- Ghi nhận `Rows Written` thực tế trên D1 Staging Metrics để thay nhãn `CALCULATED ESTIMATE` trước khi xét Production (`G-17`..`G-20`).

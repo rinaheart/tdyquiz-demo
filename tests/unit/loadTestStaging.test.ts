@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  CANONICAL_STAGING_LOAD_TEST_ENV_VARS,
   formatStagingCliError,
   isForbiddenProductionHostname,
   runStagingLoadTest,
@@ -18,6 +22,7 @@ function makeSyntheticTokens(count: number, prefix = 'synthetic-staging-tok-'): 
 function makeBaseEnv(overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
   return {
     LOAD_TEST_TARGET: 'staging',
+    LOAD_TEST_CONFIRM: 'STAGING_ONLY',
     LOAD_TEST_BASE_URL: 'https://tdyquiz-staging.example.workers.dev',
     LOAD_TEST_STAGING_ALLOWLIST: 'tdyquiz-staging.example.workers.dev',
     LOAD_TEST_CCU: '50',
@@ -756,4 +761,183 @@ test('Phase C.0.2: Staging runner executes 50, 100, and 150 CCU mock staging wor
   assert.equal(timeoutReport.attemptsCreated, 50);
   assert.equal(timeoutReport.attemptsSubmitted, 0);
   assert.equal(JSON.stringify(timeoutReport).includes('synthetic-staging-tok-'), false);
+});
+
+test('GL45-02: Staging runner enforces LOAD_TEST_CONFIRM=STAGING_ONLY, validates LOAD_TEST_STAGING_TOKENS_FILE safely, makes 0 network calls on guard failure, and matches STAGING_DEPLOYMENT_RUNBOOK contract', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdyquiz-gl45-tokens-'));
+  try {
+    const fileEnv = (filePath: string | undefined, overrides: Record<string, string | undefined> = {}) =>
+      makeBaseEnv({
+        LOAD_TEST_TOKENS_JSON: undefined,
+        LOAD_TEST_STAGING_TOKENS_FILE: filePath,
+        ...overrides,
+      });
+
+    // 1. Missing or invalid LOAD_TEST_CONFIRM -> refused with 0 network calls
+    let networkCalls = 0;
+    const spyFetch: FetchLike = async () => {
+      networkCalls += 1;
+      return new Response('{}', { status: 200 });
+    };
+
+    const guardFailureCases: Array<{
+      name: string;
+      env: Record<string, string | undefined>;
+      expectedCode: string;
+    }> = [
+      {
+        name: 'missing confirm',
+        env: makeBaseEnv({ LOAD_TEST_CONFIRM: undefined }),
+        expectedCode: 'MISSING_CONFIRM',
+      },
+      {
+        name: 'invalid confirm',
+        env: makeBaseEnv({ LOAD_TEST_CONFIRM: 'PRODUCTION' }),
+        expectedCode: 'INVALID_CONFIRM',
+      },
+      {
+        name: 'missing base url',
+        env: makeBaseEnv({ LOAD_TEST_BASE_URL: undefined }),
+        expectedCode: 'MISSING_BASE_URL',
+      },
+      {
+        name: 'missing allowlist',
+        env: makeBaseEnv({ LOAD_TEST_STAGING_ALLOWLIST: undefined }),
+        expectedCode: 'MISSING_ALLOWLIST',
+      },
+      {
+        name: 'url with embedded credentials',
+        env: makeBaseEnv({ LOAD_TEST_BASE_URL: 'https://user:secret@tdyquiz-staging.example.workers.dev' }),
+        expectedCode: 'URL_CREDENTIALS_FORBIDDEN',
+      },
+      {
+        name: 'missing token file env',
+        env: fileEnv(undefined),
+        expectedCode: 'MISSING_TOKENS_FILE',
+      },
+      {
+        name: 'non-existent token file',
+        env: fileEnv(path.join(tmpDir, 'does-not-exist.json')),
+        expectedCode: 'TOKENS_FILE_NOT_FOUND',
+      },
+      {
+        name: 'directory instead of token file',
+        env: fileEnv(tmpDir),
+        expectedCode: 'INVALID_TOKENS_FILE',
+      },
+    ];
+
+    for (const testCase of guardFailureCases) {
+      await assert.rejects(
+        () => runStagingLoadTest({ env: testCase.env, fetchImpl: spyFetch }),
+        (err: unknown) =>
+          err instanceof StagingGuardError && err.code === testCase.expectedCode,
+        `Expected ${testCase.name} to fail with ${testCase.expectedCode}`,
+      );
+    }
+    assert.equal(networkCalls, 0, 'Guard failures must execute 0 HTTP requests');
+
+    // 2. Conflicting both LOAD_TEST_STAGING_TOKENS_FILE and LOAD_TEST_TOKENS_JSON -> refused
+    const tokens50Path = path.join(tmpDir, 'tokens-50.json');
+    fs.writeFileSync(tokens50Path, JSON.stringify(makeSyntheticTokens(50, 'file-tok-50-')), 'utf-8');
+    assert.throws(
+      () =>
+        validateStagingLoadTestConfig(
+          makeBaseEnv({ LOAD_TEST_STAGING_TOKENS_FILE: tokens50Path }),
+        ),
+      (err: unknown) =>
+        err instanceof StagingGuardError && err.code === 'CONFLICTING_TOKENS_SOURCE',
+    );
+
+    // 3. Malformed token file containing sensitive synthetic JWT does NOT leak token on error/CLI output
+    const secretLeakedJwt =
+      'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzZWNyZXRfdXNlciJ9.fileLeakGuardSig9999';
+    const malformedFilePath = path.join(tmpDir, 'malformed.json');
+    fs.writeFileSync(malformedFilePath, `["${secretLeakedJwt}", invalid_json_trailing`, 'utf-8');
+    const malformedEnv = fileEnv(malformedFilePath);
+    try {
+      validateStagingLoadTestConfig(malformedEnv);
+      assert.fail('Expected malformed token file to throw');
+    } catch (err) {
+      assert.ok(err instanceof StagingGuardError);
+      assert.equal(err.code, 'INVALID_TOKENS_JSON');
+      assert.equal(err.message.includes(secretLeakedJwt), false);
+      assert.equal(formatStagingCliError(err, malformedEnv).includes(secretLeakedJwt), false);
+    }
+
+    // 4. Duplicate tokens in file reducing distinct count below CCU -> refused cleanly
+    const dupFilePath = path.join(tmpDir, 'dup-50.json');
+    fs.writeFileSync(
+      dupFilePath,
+      JSON.stringify([...makeSyntheticTokens(49, 'file-dup-'), 'file-dup-1']),
+      'utf-8',
+    );
+    assert.throws(
+      () => validateStagingLoadTestConfig(fileEnv(dupFilePath, { LOAD_TEST_CCU: '50' })),
+      (err: unknown) =>
+        err instanceof StagingGuardError && err.code === 'INSUFFICIENT_DISTINCT_TOKENS',
+    );
+
+    // 5. Valid 50 / 100 / 150 token files execute cleanly with tokenSource='file' & 0 token leaks
+    for (const ccu of [50, 100, 150] as const) {
+      const ccuFilePath = path.join(tmpDir, `tokens-${ccu}.json`);
+      const fileTokens = makeSyntheticTokens(ccu, `file-ccu${ccu}-tok-`);
+      fs.writeFileSync(ccuFilePath, JSON.stringify(fileTokens), 'utf-8');
+
+      const cfg = validateStagingLoadTestConfig(
+        fileEnv(ccuFilePath, {
+          LOAD_TEST_CCU: String(ccu),
+          LOAD_TEST_TOPIC_ID: 'topic-staging-1',
+        }),
+      );
+      assert.equal(cfg.tokenSource, 'file');
+      assert.equal(cfg.confirm, 'STAGING_ONLY');
+      assert.equal(cfg.ccu, ccu);
+      assert.equal(cfg.tokens.length, ccu);
+      assert.equal(cfg.topicId, 'topic-staging-1');
+
+      const mock = createMockStagingFetch();
+      const report = await runStagingLoadTest({
+        env: fileEnv(ccuFilePath, {
+          LOAD_TEST_CCU: String(ccu),
+          LOAD_TEST_TOPIC_ID: 'topic-staging-1',
+        }),
+        fetchImpl: mock.fetchImpl,
+      });
+      assert.equal(report.status, 'PASS');
+      assert.equal(report.distinctUserIdsVerified, ccu);
+      assert.equal(JSON.stringify(report).includes(`file-ccu${ccu}-tok-`), false);
+    }
+
+    // 6. Contract assertion: STAGING_DEPLOYMENT_RUNBOOK uses 100% canonical env vars and zero legacy names
+    const runbookPath = path.resolve(process.cwd(), 'docs', 'STAGING_DEPLOYMENT_RUNBOOK.md');
+    const runbookContent = fs.readFileSync(runbookPath, 'utf-8');
+    for (const envVar of CANONICAL_STAGING_LOAD_TEST_ENV_VARS) {
+      assert.equal(
+        runbookContent.includes(envVar),
+        true,
+        `Expected docs/STAGING_DEPLOYMENT_RUNBOOK.md to document canonical env var ${envVar}`,
+      );
+    }
+    const legacyMismatchedNames = [
+      'LOAD_TEST_STAGING_URL',
+      'LOAD_TEST_STAGING_CCU',
+      'LOAD_TEST_STAGING_TOPIC_ID',
+      'LOAD_TEST_STAGING_CONFIRM',
+    ];
+    for (const legacyVar of legacyMismatchedNames) {
+      assert.equal(
+        runbookContent.includes(legacyVar),
+        false,
+        `Found obsolete mismatched env var ${legacyVar} in docs/STAGING_DEPLOYMENT_RUNBOOK.md`,
+      );
+    }
+
+    // 7. Confirm gitignore protects staging token files
+    const gitignoreContent = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf-8');
+    assert.equal(gitignoreContent.includes('.dev.vars.*'), true);
+    assert.equal(gitignoreContent.includes('.staging-tokens*'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

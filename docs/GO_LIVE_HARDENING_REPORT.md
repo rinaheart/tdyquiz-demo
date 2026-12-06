@@ -1,7 +1,7 @@
 # BÁO CÁO HARDENING SẴN SÀNG GO-LIVE (`GO_LIVE_HARDENING_REPORT`)
 
 - **Hệ thống:** TdyQuiz (`https://quiz.tdy.io.vn`)
-- **Phạm vi:** Giai đoạn Go-Live Readiness Completion (Phase G1 → G4), Phase `GL-43` & Phase `GL-44` (CI Browser E2E Fix, Fail-Closed Audit, Bootstrap Request Ordering & D1 Index-Aware Capacity Model)
+- **Phạm vi:** Giai đoạn Go-Live Readiness Completion (Phase G1 → G4), Phase `GL-43`, `GL-44` & `GL-45` (Rebaseline Run `#23`, Canonical Staging Load Contract, Lockfile-Bound Dependency Audit & SQL-Reconciled D1 Capacity Model)
 - **Kiến trúc:** Firebase Auth (Spark) + Cloudflare Workers (`ASSETS` + Worker API) + Cloudflare D1 (`22` bảng + `7` triggers, migrations `0001`–`0004`)
 - **Ghi chú:** Không sửa đổi `migrations/0001`–`0004`; giữ `ADR-001` ở trạng thái `Proposed`; giữ nguyên độc lập Demo Mode.
 
@@ -53,17 +53,17 @@
 
 ---
 
-## 2. Kết quả Kiểm chứng Tự động Sau Hardening (Bao gồm Phase GL-44)
+## 2. Kết quả Kiểm chứng Tự động Sau Hardening (Bao gồm Phase GL-45 & Run `#23`)
 
 | Hạng mục kiểm chứng | Lệnh thực thi | Kết quả |
 |---|---|---|
-| TypeScript strict check | `bun run lint` | **PASS (0 lỗi)** |
-| Deployment Config & Cross-Env Rate-Limit Isolation | `bun run verify:config && bun run verify:staging:config` | **PASS (`1001..1005` vs `2001..2005` disjoint)** |
-| Dependency Advisory (`bun audit --json`) & Wrangler Worker Bundle Guard | `bun run verify:audit` | **PASS (`0` unaccepted/expired advisories, `0` Firestore/gRPC in `src/`/`worker/`/`dist/` & dry-run Worker bundle)** |
-| Unit + D1 Local Integration Tests | `bun run test` | **PASS (121/121 tests)** |
-| Local D1 Restore Drill | `bun run restore:drill:local` | **PASS (22 bảng, 7 triggers, 0 FK violations)** |
-| Miniflare Concurrency Load Smoke (`15 / 30 / 50` CCU) | `LOAD_TEST_STUDENTS={15,30,50} bun run load:test:local` | **PASS (0 errors, 0 duplicate results, 0 FK errors)** |
-| Staging & Production Bundle Isolation Scan | `bun run build:staging && bun run verify:bundle:production && bun run build:production && bun run verify:bundle:production` | **PASS (0 sourcemaps, 0 sentinel violations, `dist/_headers` present)** |
-| Worker Smoke Test | `bun run build:demo && bun run smoke:worker` | **PASS** |
-| Reproducible Automated Browser E2E Suite | `bun run test:e2e` | **PASS locally (Demo + Production Local Worker/D1 + Security Invariants + Offline Queue + Mobile `390x844` `0px` overflow; `G-11` CI run chờ push GL-44)** |
+| TypeScript strict check | `bun run lint` | **PASS (Run `#23` + Local, `0` lỗi)** |
+| Deployment Config & Cross-Env Rate-Limit Isolation | `bun run verify:config && bun run verify:staging:config` | **PASS (Run `#23` + Local, `1001..1005` vs `2001..2005` disjoint)** |
+| Dependency Advisory (`bun audit --json` + khóa `bun.lock`) & Wrangler Worker Bundle Guard | `bun run verify:audit` | **PASS (Run `#23` + Local, ràng buộc `@grpc/grpc-js@1.9.16` + chuỗi bắc cầu, `0` unaccepted/expired advisories)** |
+| Unit + D1 Local Integration Tests | `bun run test` | **PASS (Run `#23` + Local; chi tiết số lượng test sau GL-45 tại `docs/GL45_IMPLEMENTATION_REPORT.md`)** |
+| Local D1 Restore Drill | `bun run restore:drill:local` | **PASS (Run `#23` + Local, `22` bảng, `7` triggers, `0` FK violations)** |
+| Miniflare Concurrency Load Smoke (`15 / 50` CCU) | `LOAD_TEST_STUDENTS={15,50} bun run load:test:local` | **PASS (Run `#23` + Local, `0` errors, `0` duplicate results, `0` FK errors)** |
+| Staging & Production Bundle Isolation Scan | `bun run build:staging && bun run verify:bundle:production && bun run build:production && bun run verify:bundle:production` | **PASS (Run `#23` + Local, `0` sourcemaps, `0` sentinel violations, `dist/_headers` present)** |
+| Worker Smoke Test | `bun run build:demo && bun run smoke:worker` | **PASS (Run `#23` + Local)** |
+| Reproducible Automated Browser E2E Suite | `bun run test:e2e` | **PASS (Run `#23` `Browser E2E ubuntu-24.04` + Local; Demo + Production Local Worker/D1 + Security Invariants + Offline Queue + Mobile `390x844` `0px` overflow)** |
 

@@ -1,11 +1,11 @@
 # BÁO CÁO TRIỂN KHAI PHASE GL-43 (`GL43_IMPLEMENTATION_REPORT`) — HISTORICAL SNAPSHOT
 
-> **Lưu ý Đồng bộ Lịch sử (`GL44-03`):** Tài liệu này là **snapshot lịch sử tại thời điểm kết thúc Phase GL-43**. Sau khi push lên nhánh `main`, GitHub Actions Run `#21` (`https://github.com/rinaheart/tdyquiz-demo/actions/runs/47606553206`) trên commit `ec8c0c019e15eb94dd0a8f57c52d68f26a954604` đã bị **FAIL** ở job `Browser E2E (ubuntu-latest)` do runner `ubuntu-26.04` không tương thích `playwright-core@1.51.0`. Các mục về CI Browser E2E, Dependency Audit fail-closed, Owner Bootstrap order và D1 Capacity Model đã được cập nhật và thay thế bởi **`docs/GL44_IMPLEMENTATION_REPORT.md`** và **`docs/GO_LIVE_RELEASE_GATES.md`**.
+> **Lưu ý Đồng bộ Lịch sử (`GL45-01`):** Tài liệu này là **snapshot lịch sử tại thời điểm kết thúc Phase GL-43**. Sự cố Run `#21` (`ec8c0c0`, fail `Browser E2E` trên `ubuntu-26.04`) và Run `#22` (`ab6d977`, fail `verify:audit` trước `dist/`) đã được khắc phục và **PASS toàn phần tại Run `#23`** (`47617440623`, commit `dcf66bca98269a645af548aa5ea75cd4682add50`). Toàn bộ cổng phát hành hiện hành, công thức D1 và hợp đồng Staging xem tại **`docs/GL45_IMPLEMENTATION_REPORT.md`** và **`docs/GO_LIVE_RELEASE_GATES.md`**.
 
 - **Dự án:** TdyQuiz (`https://quiz.tdy.io.vn`)
 - **Repository:** `https://github.com/rinaheart/tdyquiz-demo` (Nhánh: `main`)
 - **Baseline tại thời điểm GL-43:** Commit `5a416f3b9d4e894c62050d3dcb7abca5c167f5be` — GitHub Actions Run `#19` (`47514875395`, `ubuntu-latest` PASS & `windows-latest` PASS — chưa có `browser-e2e`).
-- **Trạng thái Vòng đời Hiện tại (xem `docs/GO_LIVE_RELEASE_GATES.md`):** **`CONDITIONAL GO FOR STAGING PREPARATION`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`**.
+- **Trạng thái Vòng đời Hiện hành (xem `docs/GO_LIVE_RELEASE_GATES.md`):** **`READY FOR STAGING (CI GREEN ON MAIN)`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES G-12..G-16 PASS`**.
 
 ---
 
@@ -154,7 +154,7 @@ Với một đề thi có **$Q$ câu hỏi** (mặc định $Q = 20$) và **$S$ 
 
 ---
 
-## 8. Kết luận & Điều kiện Chuyển Trạng thái (Cập nhật bởi `GL-44`)
+## 8. Kết luận & Điều kiện Chuyển Trạng thái (Cập nhật bởi `GL-44` & `GL-45`)
 
-1. **Snapshot tại GL-43 đã bị thay thế bởi `docs/GL44_IMPLEMENTATION_REPORT.md`:** Run `#21` (`ec8c0c0`) fail ở job `browser-e2e` trên `ubuntu-26.04`, và các ước tính D1 ở Mục 6 bên trên đã được hiệu chỉnh để tính đủ **secondary-index writes** tại `docs/PRODUCTION_MONITORING_RUNBOOK.md` (`GL44-05`).
-2. **Trạng thái Phát hành Chính thức Hiện tại:** **`CONDITIONAL GO FOR STAGING PREPARATION`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES PASS`** (chỉ chuyển sang `READY FOR STAGING` sau khi `G-11` PASS trên GitHub Actions với bản vá `GL-44`).
+1. **Snapshot tại GL-43 đã được cập nhật tiếp bởi `docs/GL44_IMPLEMENTATION_REPORT.md` và `docs/GL45_IMPLEMENTATION_REPORT.md`:** Cổng `G-11` đã đạt **PASS** tại Run `#23` (`dcf66bc`), và mô hình ước tính D1 ở Mục 6 đã được đối soát SQL đầy đủ trong `docs/PRODUCTION_MONITORING_RUNBOOK.md` (`GL45-04`).
+2. **Trạng thái Phát hành Chính thức Hiện tại:** **`READY FOR STAGING (CI GREEN ON MAIN)`** / **`NO-GO FOR PUBLIC PRODUCTION UNTIL REAL STAGING GATES G-12..G-16 PASS`**.

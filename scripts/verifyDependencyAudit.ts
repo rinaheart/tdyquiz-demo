@@ -71,7 +71,24 @@ export interface AuditEvaluationResult {
   unacceptedGhsaIds: string[];
   expiredGhsaIds: string[];
   failureReasons: string[];
-  matchedPackages: Array<{ packageName: string; ghsaId: string }>;
+  matchedPackages: Array<{
+    packageName: string;
+    ghsaId: string;
+    lockfileVersion?: string | null;
+    transitiveChainVerified?: boolean;
+  }>;
+}
+
+export interface BunLockPackageEntry {
+  lockKey: string;
+  packageName: string;
+  version: string;
+  dependencies: Record<string, string>;
+}
+
+export interface BunLockInventory {
+  entries: BunLockPackageEntry[];
+  versionsByPackage: Record<string, string[]>;
 }
 
 const GHSA_REGEX = /GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/i;
@@ -81,6 +98,206 @@ const NETWORK_OR_AUDIT_ERROR_PATTERN =
 function normalizeGhsaId(raw: string): string {
   const trimmed = raw.trim();
   return `GHSA-${trimmed.slice(5).toLowerCase()}`;
+}
+
+function stripJsonTrailingCommasAndComments(input: string): string {
+  let out = '';
+  let inString = false;
+  let stringChar = '';
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+    const next = input[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === stringChar) {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stringChar = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < input.length && input[i] !== '\n') i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j += 1;
+      if (input[j] === '}' || input[j] === ']') {
+        i += 1;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function splitPackageNameAndVersion(spec: string): { packageName: string; version: string } | null {
+  const trimmed = spec.trim();
+  const lastAt = trimmed.lastIndexOf('@');
+  if (lastAt <= 0 || lastAt >= trimmed.length - 1) return null;
+  return {
+    packageName: trimmed.slice(0, lastAt),
+    version: trimmed.slice(lastAt + 1),
+  };
+}
+
+export function parseBunLockInventory(lockText: string): BunLockInventory {
+  const cleaned = stripJsonTrailingCommasAndComments(lockText);
+  const parsed = JSON.parse(cleaned) as { packages?: Record<string, unknown> };
+  if (!parsed || typeof parsed !== 'object' || !parsed.packages || typeof parsed.packages !== 'object') {
+    throw new Error('bun.lock missing top-level "packages" map.');
+  }
+
+  const entries: BunLockPackageEntry[] = [];
+  const versionsMap = new Map<string, Set<string>>();
+
+  for (const [lockKey, rawTuple] of Object.entries(parsed.packages)) {
+    if (!Array.isArray(rawTuple) || typeof rawTuple[0] !== 'string') continue;
+    const split = splitPackageNameAndVersion(rawTuple[0]);
+    if (!split) continue;
+
+    const meta =
+      rawTuple[2] && typeof rawTuple[2] === 'object' && !Array.isArray(rawTuple[2])
+        ? (rawTuple[2] as Record<string, unknown>)
+        : {};
+    const rawDeps =
+      meta.dependencies && typeof meta.dependencies === 'object' && !Array.isArray(meta.dependencies)
+        ? (meta.dependencies as Record<string, unknown>)
+        : {};
+
+    const dependencies: Record<string, string> = {};
+    for (const [depName, depRange] of Object.entries(rawDeps)) {
+      if (typeof depRange === 'string') {
+        dependencies[depName] = depRange;
+      }
+    }
+
+    entries.push({
+      lockKey,
+      packageName: split.packageName,
+      version: split.version,
+      dependencies,
+    });
+
+    const vSet = versionsMap.get(split.packageName) ?? new Set<string>();
+    vSet.add(split.version);
+    versionsMap.set(split.packageName, vSet);
+  }
+
+  const versionsByPackage: Record<string, string[]> = {};
+  for (const [pkg, vSet] of versionsMap.entries()) {
+    versionsByPackage[pkg] = Array.from(vSet).sort();
+  }
+
+  return { entries, versionsByPackage };
+}
+
+export function readBunLockInventory(rootDir = process.cwd()): BunLockInventory {
+  const lockPath = resolve(rootDir, 'bun.lock');
+  if (!existsSync(lockPath)) {
+    throw new Error(`Missing required lockfile at ${lockPath}.`);
+  }
+  return parseBunLockInventory(readFileSync(lockPath, 'utf-8'));
+}
+
+function verifyAcceptedAdvisoryAgainstLockfile(
+  accepted: AcceptedTransitiveAdvisory,
+  inventory: BunLockInventory,
+): { valid: boolean; resolvedVersion: string | null; transitiveChainVerified: boolean; reason?: string } {
+  const versions = inventory.versionsByPackage[accepted.packageName] ?? [];
+  if (versions.length === 0) {
+    return {
+      valid: false,
+      resolvedVersion: null,
+      transitiveChainVerified: false,
+      reason: `Lockfile does not contain package "${accepted.packageName}" referenced by accepted advisory ${accepted.ghsaId}.`,
+    };
+  }
+
+  if (versions.length !== 1 || versions[0] !== accepted.lockfileVersion) {
+    return {
+      valid: false,
+      resolvedVersion: versions.join(', '),
+      transitiveChainVerified: false,
+      reason: `Version drift in bun.lock for "${accepted.packageName}" (${accepted.ghsaId}): expected exact version "${accepted.lockfileVersion}", found [${versions.join(', ')}].`,
+    };
+  }
+
+  const chainLinks = accepted.transitivePath
+    .split('>')
+    .map((s) => splitPackageNameAndVersion(s))
+    .filter((x): x is { packageName: string; version: string } => Boolean(x));
+
+  if (chainLinks.length < 2) {
+    return {
+      valid: false,
+      resolvedVersion: versions[0],
+      transitiveChainVerified: false,
+      reason: `Invalid transitivePath metadata for ${accepted.ghsaId}.`,
+    };
+  }
+
+  for (let i = 0; i < chainLinks.length; i += 1) {
+    const link = chainLinks[i];
+    const matchedEntry = inventory.entries.find(
+      (e) => e.packageName === link.packageName && e.version === link.version,
+    );
+    if (!matchedEntry) {
+      return {
+        valid: false,
+        resolvedVersion: versions[0],
+        transitiveChainVerified: false,
+        reason: `Expected transitive lockfile node "${link.packageName}@${link.version}" for ${accepted.ghsaId} is missing in bun.lock.`,
+      };
+    }
+
+    if (i < chainLinks.length - 1) {
+      const nextLink = chainLinks[i + 1];
+      if (!(nextLink.packageName in matchedEntry.dependencies)) {
+        return {
+          valid: false,
+          resolvedVersion: versions[0],
+          transitiveChainVerified: false,
+          reason: `Expected transitive dependency edge "${link.packageName}@${link.version} -> ${nextLink.packageName}" for ${accepted.ghsaId} is missing in bun.lock.`,
+        };
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    resolvedVersion: versions[0],
+    transitiveChainVerified: true,
+  };
 }
 
 function collectFiles(dir: string, extensions: string[]): string[] {
@@ -257,12 +474,13 @@ export function evaluateStructuredAuditResult(
     spawnError?: string | null;
   },
   nowDate = new Date(),
+  options?: { lockInventory?: BunLockInventory; rootDir?: string },
 ): AuditEvaluationResult {
   const failureReasons: string[] = [];
   const foundGhsaSet = new Set<string>();
   const unacceptedGhsaIds: string[] = [];
   const expiredGhsaIds: string[] = [];
-  const matchedPackages: Array<{ packageName: string; ghsaId: string }> = [];
+  const matchedPackages: AuditEvaluationResult['matchedPackages'] = [];
 
   if (input.spawnError) {
     failureReasons.push(`Failed to execute bun audit --json: ${input.spawnError}`);
@@ -274,6 +492,25 @@ export function evaluateStructuredAuditResult(
       failureReasons,
       matchedPackages,
     };
+  }
+
+  let lockInventory: BunLockInventory | null = options?.lockInventory ?? null;
+  if (!lockInventory) {
+    try {
+      lockInventory = readBunLockInventory(options?.rootDir ?? process.cwd());
+    } catch (err) {
+      failureReasons.push(
+        `Failed to parse bun.lock for exact version verification: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return {
+        passed: false,
+        foundGhsaIds: [],
+        unacceptedGhsaIds,
+        expiredGhsaIds,
+        failureReasons,
+        matchedPackages,
+      };
+    }
   }
 
   const trimmedStdout = input.stdout.trim();
@@ -357,17 +594,30 @@ export function evaluateStructuredAuditResult(
 
       const ghsaId = normalizeGhsaId(match[0]);
       foundGhsaSet.add(ghsaId);
-      matchedPackages.push({ packageName, ghsaId });
 
       const accepted = ACCEPTED_UNUSED_TRANSITIVE_ADVISORIES[ghsaId];
       if (!accepted) {
+        matchedPackages.push({ packageName, ghsaId });
         unacceptedGhsaIds.push(ghsaId);
         continue;
       }
 
       if (packageName !== accepted.packageName) {
+        matchedPackages.push({ packageName, ghsaId });
         unacceptedGhsaIds.push(`${ghsaId} (unexpected package: ${packageName})`);
         continue;
+      }
+
+      const lockCheck = verifyAcceptedAdvisoryAgainstLockfile(accepted, lockInventory);
+      matchedPackages.push({
+        packageName,
+        ghsaId,
+        lockfileVersion: lockCheck.resolvedVersion,
+        transitiveChainVerified: lockCheck.transitiveChainVerified,
+      });
+
+      if (!lockCheck.valid && lockCheck.reason) {
+        failureReasons.push(lockCheck.reason);
       }
 
       const expiry = new Date(`${accepted.expiresOnIsoDate}T23:59:59Z`);
@@ -394,13 +644,14 @@ export function evaluateStructuredAuditResult(
 
 /**
  * Fail-closed evaluator for either structured JSON or plain-text `bun audit` output.
- * Empty output, network errors, unrecognized non-clean text, unknown GHSAs, or expired
- * review windows all fail closed (`passed: false`).
+ * Empty output, network errors, unrecognized non-clean text, unknown GHSAs, lockfile
+ * version drift, broken transitive chains, or expired review windows all fail closed.
  */
 export function evaluateAuditOutput(
   rawAuditText: string,
   nowDate = new Date(),
   exitCode: number | null = 0,
+  options?: { lockInventory?: BunLockInventory; rootDir?: string },
 ): AuditEvaluationResult {
   const cleanText = rawAuditText.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim();
 
@@ -419,12 +670,24 @@ export function evaluateAuditOutput(
     return evaluateStructuredAuditResult(
       { exitCode, stdout: cleanText },
       nowDate,
+      options,
     );
   }
 
   const failureReasons: string[] = [];
   if (NETWORK_OR_AUDIT_ERROR_PATTERN.test(cleanText)) {
     failureReasons.push('bun audit output indicates network or command error (fail-closed).');
+  }
+
+  let lockInventory: BunLockInventory | null = options?.lockInventory ?? null;
+  if (!lockInventory) {
+    try {
+      lockInventory = readBunLockInventory(options?.rootDir ?? process.cwd());
+    } catch (err) {
+      failureReasons.push(
+        `Failed to parse bun.lock for exact version verification: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   const ghsaMatches = cleanText.match(/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/gi) ?? [];
@@ -439,13 +702,31 @@ export function evaluateAuditOutput(
 
   const unacceptedGhsaIds: string[] = [];
   const expiredGhsaIds: string[] = [];
+  const matchedPackages: AuditEvaluationResult['matchedPackages'] = [];
 
   for (const id of foundGhsaIds) {
     const accepted = ACCEPTED_UNUSED_TRANSITIVE_ADVISORIES[id];
     if (!accepted) {
       unacceptedGhsaIds.push(id);
+      matchedPackages.push({ packageName: 'unknown', ghsaId: id });
       continue;
     }
+
+    if (lockInventory) {
+      const lockCheck = verifyAcceptedAdvisoryAgainstLockfile(accepted, lockInventory);
+      matchedPackages.push({
+        packageName: accepted.packageName,
+        ghsaId: id,
+        lockfileVersion: lockCheck.resolvedVersion,
+        transitiveChainVerified: lockCheck.transitiveChainVerified,
+      });
+      if (!lockCheck.valid && lockCheck.reason) {
+        failureReasons.push(lockCheck.reason);
+      }
+    } else {
+      matchedPackages.push({ packageName: accepted.packageName, ghsaId: id });
+    }
+
     const expiry = new Date(`${accepted.expiresOnIsoDate}T23:59:59Z`);
     if (nowDate.getTime() > expiry.getTime()) {
       expiredGhsaIds.push(id);
@@ -461,10 +742,7 @@ export function evaluateAuditOutput(
     unacceptedGhsaIds,
     expiredGhsaIds,
     failureReasons,
-    matchedPackages: foundGhsaIds.map((ghsaId) => ({
-      packageName: ACCEPTED_UNUSED_TRANSITIVE_ADVISORIES[ghsaId]?.packageName ?? 'unknown',
-      ghsaId,
-    })),
+    matchedPackages,
   };
 }
 

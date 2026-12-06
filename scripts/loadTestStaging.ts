@@ -6,40 +6,55 @@
  *   - Remote staging load test     : `bun run load:test:staging` (this script, HTTPS against allowlisted staging only)
  *   - Production test              : STRICTLY FORBIDDEN (quiz.tdy.io.vn, tdy.io.vn, *.tdy.io.vn are unconditionally refused)
  *
- * Required environment variables:
- *   LOAD_TEST_TARGET=staging
- *   LOAD_TEST_BASE_URL=https://staging-quiz.example.workers.dev
- *   LOAD_TEST_STAGING_ALLOWLIST=staging-quiz.example.workers.dev
- *   LOAD_TEST_TOKENS_JSON='["<staging-student-token-1>", "..."]'  (>= LOAD_TEST_CCU distinct non-empty strings)
- *
- * Optional environment variables:
- *   LOAD_TEST_CCU=50                (allowed values: 50 | 100 | 150; default: 50)
- *   LOAD_TEST_TOPIC_ID=<topic-id>   (pre-provisioned staging topic with published questions)
- *   LOAD_TEST_TIMEOUT_MS=10000      (per-request HTTP timeout in milliseconds; default: 10000)
- *   LOAD_TEST_MAX_AUTOSAVES=5       (valid autosave requests per student attempt; 1..10, default: 5)
+ * Canonical environment variables:
+ *   LOAD_TEST_TARGET=staging                                  (required; must equal 'staging')
+ *   LOAD_TEST_CONFIRM=STAGING_ONLY                            (required; explicit operator confirmation)
+ *   LOAD_TEST_BASE_URL=https://<worker>.<sub >.workers.dev    (required; HTTPS only, in allowlist)
+ *   LOAD_TEST_STAGING_ALLOWLIST=<worker>.<sub>.workers.dev    (required; exact staging hostname allowlist)
+ *   LOAD_TEST_STAGING_TOKENS_FILE=.dev.vars.staging.tokens.json (required; local JSON array of >= CCU distinct tokens)
+ *   LOAD_TEST_CCU=50                                          (optional; strictly 50 | 100 | 150; default: 50)
+ *   LOAD_TEST_TOPIC_ID=<topic-id>                             (optional; pre-provisioned staging topic ID)
+ *   LOAD_TEST_TIMEOUT_MS=10000                                (optional; 100..120000 ms; default: 10000)
+ *   LOAD_TEST_MAX_AUTOSAVES=5                                 (optional; 1..10 autosaves per attempt; default: 5)
  *
  * Security invariants:
  *   - Refuses missing or non-'staging' LOAD_TEST_TARGET.
+ *   - Refuses missing or non-'STAGING_ONLY' LOAD_TEST_CONFIRM.
  *   - Refuses HTTP, malformed URLs, or credentials embedded in URL.
  *   - Unconditionally blocks quiz.tdy.io.vn, tdy.io.vn, and ALL *.tdy.io.vn subdomains.
  *   - Requires exact hostname membership in LOAD_TEST_STAGING_ALLOWLIST.
+ *   - Reads tokens from local UTF-8 JSON file (LOAD_TEST_STAGING_TOKENS_FILE) and never prints tokens.
  *   - Uses `redirect: 'manual'` and refuses any 3xx redirect (preventing cross-host token leakage).
  *   - Never creates an Owner account, never bootstraps the system, never seeds admin data.
- *   - Never prints Firebase ID tokens to stdout, stderr, or error messages.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 
 export const ALLOWED_STAGING_CCU_LEVELS = [50, 100, 150] as const;
 export type StagingCcuLevel = (typeof ALLOWED_STAGING_CCU_LEVELS)[number];
 
+export const CANONICAL_STAGING_LOAD_TEST_ENV_VARS = [
+  'LOAD_TEST_TARGET',
+  'LOAD_TEST_CONFIRM',
+  'LOAD_TEST_BASE_URL',
+  'LOAD_TEST_STAGING_ALLOWLIST',
+  'LOAD_TEST_STAGING_TOKENS_FILE',
+  'LOAD_TEST_CCU',
+  'LOAD_TEST_TOPIC_ID',
+  'LOAD_TEST_TIMEOUT_MS',
+  'LOAD_TEST_MAX_AUTOSAVES',
+] as const;
+
 export interface StagingLoadTestConfig {
   target: 'staging';
+  confirm: 'STAGING_ONLY';
   baseUrl: string;
   hostname: string;
   allowlistedHosts: string[];
   ccu: StagingCcuLevel;
   tokens: string[];
+  tokenSource: 'file' | 'env_json';
   topicId?: string;
   timeoutMs: number;
   maxAutosavesPerAttempt: number;
@@ -132,14 +147,12 @@ export function parseAllowlist(raw: string): string[] {
   );
 }
 
-export function extractTokensFromEnvForRedaction(
-  env: Record<string, string | undefined>,
-): string[] {
-  const raw = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
-  if (!raw) return [];
+function extractTokensFromRawText(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
   const extracted: string[] = [];
   try {
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = JSON.parse(trimmed) as unknown;
     if (Array.isArray(parsed)) {
       for (const item of parsed) {
         if (typeof item === 'string' && item.trim().length > 0) {
@@ -149,13 +162,43 @@ export function extractTokensFromEnvForRedaction(
     }
   } catch {
     // Best-effort quoted string extraction for malformed JSON so partial tokens never leak
-    const matches = raw.match(/"([^"\\]{6,})"/g) ?? [];
+    const matches = trimmed.match(/"([^"\\]{6,})"/g) ?? [];
     for (const m of matches) {
       const inner = m.slice(1, -1).trim();
       if (inner.length > 0) extracted.push(inner);
     }
   }
   return Array.from(new Set(extracted));
+}
+
+export function extractTokensFromEnvForRedaction(
+  env: Record<string, string | undefined>,
+): string[] {
+  const extracted = new Set<string>();
+  const tokensFile = (env.LOAD_TEST_STAGING_TOKENS_FILE ?? '').trim();
+  if (tokensFile) {
+    try {
+      const resolvedPath = path.resolve(process.cwd(), tokensFile);
+      const stat = fs.statSync(resolvedPath);
+      if (stat.isFile()) {
+        const fileContent = fs.readFileSync(resolvedPath, 'utf-8');
+        for (const tok of extractTokensFromRawText(fileContent)) {
+          extracted.add(tok);
+        }
+      }
+    } catch {
+      // Ignore unreadable file during redaction gathering
+    }
+  }
+
+  const rawEnvJson = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
+  if (rawEnvJson) {
+    for (const tok of extractTokensFromRawText(rawEnvJson)) {
+      extracted.add(tok);
+    }
+  }
+
+  return Array.from(extracted);
 }
 
 export function sanitizeErrorMessage(raw: string, tokens: readonly string[]): string {
@@ -218,9 +261,28 @@ export function validateStagingLoadTestConfig(
     );
   }
 
+  const confirm = (env.LOAD_TEST_CONFIRM ?? '').trim();
+  if (!confirm) {
+    throw createGuardError(
+      'MISSING_CONFIRM',
+      'Refusing to execute remote load test: LOAD_TEST_CONFIRM is not set. Set LOAD_TEST_CONFIRM=STAGING_ONLY explicitly.',
+      redactionTokens,
+      'Remote staging load tests require explicit operator confirmation: LOAD_TEST_CONFIRM=STAGING_ONLY.',
+    );
+  }
+  if (confirm !== 'STAGING_ONLY') {
+    throw createGuardError(
+      'INVALID_CONFIRM',
+      `Refusing to execute remote load test: LOAD_TEST_CONFIRM="${confirm}" is invalid. Must equal "STAGING_ONLY".`,
+      redactionTokens,
+      'Set LOAD_TEST_CONFIRM=STAGING_ONLY when targeting an allowlisted staging environment.',
+    );
+  }
+
   const baseUrlRaw = (env.LOAD_TEST_BASE_URL ?? '').trim();
   const allowlistRaw = (env.LOAD_TEST_STAGING_ALLOWLIST ?? '').trim();
-  const tokensRaw = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
+  const tokensFileRaw = (env.LOAD_TEST_STAGING_TOKENS_FILE ?? '').trim();
+  const tokensJsonRaw = (env.LOAD_TEST_TOKENS_JSON ?? '').trim();
 
   if (!baseUrlRaw) {
     throw createGuardError(
@@ -236,11 +298,19 @@ export function validateStagingLoadTestConfig(
       redactionTokens,
     );
   }
-  if (!tokensRaw) {
+  if (tokensFileRaw && tokensJsonRaw) {
     throw createGuardError(
-      'MISSING_TOKENS',
-      'Missing required environment variable LOAD_TEST_TOKENS_JSON.',
+      'CONFLICTING_TOKENS_SOURCE',
+      'Provide only one token source: prefer LOAD_TEST_STAGING_TOKENS_FILE and unset LOAD_TEST_TOKENS_JSON.',
       redactionTokens,
+    );
+  }
+  if (!tokensFileRaw && !tokensJsonRaw) {
+    throw createGuardError(
+      'MISSING_TOKENS_FILE',
+      'Missing required environment variable LOAD_TEST_STAGING_TOKENS_FILE.',
+      redactionTokens,
+      'Create a local git-ignored JSON array file (e.g. .dev.vars.staging.tokens.json) containing at least LOAD_TEST_CCU distinct staging student ID tokens.',
     );
   }
 
@@ -354,13 +424,48 @@ export function validateStagingLoadTestConfig(
     );
   }
 
+  let tokensRawText: string;
+  let tokenSource: 'file' | 'env_json';
+  const tokenSourceLabel = tokensFileRaw
+    ? 'LOAD_TEST_STAGING_TOKENS_FILE'
+    : 'LOAD_TEST_TOKENS_JSON';
+
+  if (tokensFileRaw) {
+    tokenSource = 'file';
+    const resolvedTokensPath = path.resolve(process.cwd(), tokensFileRaw);
+    try {
+      const stat = fs.statSync(resolvedTokensPath);
+      if (!stat.isFile()) {
+        throw createGuardError(
+          'INVALID_TOKENS_FILE',
+          'LOAD_TEST_STAGING_TOKENS_FILE must point to a readable JSON file (not a directory).',
+          redactionTokens,
+        );
+      }
+      tokensRawText = fs.readFileSync(resolvedTokensPath, 'utf-8');
+    } catch (err) {
+      if (err instanceof StagingGuardError) {
+        throw err;
+      }
+      throw createGuardError(
+        'TOKENS_FILE_NOT_FOUND',
+        `Unable to read LOAD_TEST_STAGING_TOKENS_FILE at "${tokensFileRaw}".`,
+        redactionTokens,
+        'Verify the local staging tokens JSON file exists and is readable before running load:test:staging.',
+      );
+    }
+  } else {
+    tokenSource = 'env_json';
+    tokensRawText = tokensJsonRaw;
+  }
+
   let parsedTokens: unknown;
   try {
-    parsedTokens = JSON.parse(tokensRaw);
+    parsedTokens = JSON.parse(tokensRawText);
   } catch {
     throw createGuardError(
       'INVALID_TOKENS_JSON',
-      'LOAD_TEST_TOKENS_JSON must be a valid JSON array of non-empty staging ID token strings.',
+      `${tokenSourceLabel} must contain a valid JSON array of non-empty staging ID token strings.`,
       redactionTokens,
     );
   }
@@ -368,7 +473,7 @@ export function validateStagingLoadTestConfig(
   if (!Array.isArray(parsedTokens) || parsedTokens.length === 0) {
     throw createGuardError(
       'INVALID_TOKENS_JSON',
-      'LOAD_TEST_TOKENS_JSON must be a non-empty JSON array of staging test account tokens.',
+      `${tokenSourceLabel} must contain a non-empty JSON array of staging test account tokens.`,
       redactionTokens,
     );
   }
@@ -379,7 +484,7 @@ export function validateStagingLoadTestConfig(
     if (typeof item !== 'string' || item.trim().length === 0) {
       throw createGuardError(
         'INVALID_TOKEN_ELEMENT',
-        `LOAD_TEST_TOKENS_JSON contains an invalid or empty token at index ${i}. Every entry must be a non-empty string.`,
+        `${tokenSourceLabel} contains an invalid or empty token at index ${i}. Every entry must be a non-empty string.`,
         redactionTokens,
       );
     }
@@ -391,8 +496,8 @@ export function validateStagingLoadTestConfig(
     throw createGuardError(
       'INSUFFICIENT_DISTINCT_TOKENS',
       `Insufficient distinct staging test accounts: LOAD_TEST_CCU=${ccu} requires at least ${ccu} distinct test tokens, received ${distinctTokens.length}.`,
-      distinctTokens,
-      `Provision at least ${ccu} dedicated staging student accounts in Firebase Staging + D1 staging email_allowlist and pass their distinct tokens in LOAD_TEST_TOKENS_JSON.`,
+      Array.from(new Set([...redactionTokens, ...distinctTokens])),
+      `Provision at least ${ccu} dedicated staging student accounts in Firebase Staging + D1 staging email_allowlist and store their distinct tokens in LOAD_TEST_STAGING_TOKENS_FILE.`,
     );
   }
 
@@ -401,11 +506,13 @@ export function validateStagingLoadTestConfig(
 
   return {
     target: 'staging',
+    confirm: 'STAGING_ONLY',
     baseUrl: normalizedBaseUrl,
     hostname,
     allowlistedHosts,
     ccu,
     tokens: distinctTokens.slice(0, ccu),
+    tokenSource,
     topicId,
     timeoutMs,
     maxAutosavesPerAttempt,
